@@ -9,17 +9,13 @@ publish.workspace = true
 [[bin]]
 name = "dpdk-bench-server"
 path = "src/server.rs"
-required-features = ["dpdk"]
-
-[features]
-dpdk = ["dep:ctrlc", "dep:dpdk-net", "dep:dpdk-net-util", "dep:tokio-util"]
 
 [dependencies]
 bench-common.workspace = true
 clap.workspace = true
-ctrlc = { workspace = true, optional = true }
-dpdk-net = { workspace = true, optional = true }
-dpdk-net-util = { workspace = true, optional = true }
+ctrlc.workspace = true
+dpdk-net.workspace = true
+dpdk-net-util.workspace = true
 tokio.workspace = true
-tokio-util = { workspace = true, features = ["rt"], optional = true }
+tokio-util = { workspace = true, features = ["rt"] }
 tracing-subscriber.workspace = true

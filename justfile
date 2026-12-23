@@ -56,10 +56,10 @@ build:
     python3 bench/cli.py build
 
 build-dpdk:
-    cargo build --locked --release --target-dir build/target -p dpdk-net-bench --features dpdk
+    cargo build --locked --release --target-dir build/target -p dpdk-net-bench
 
 test-dpdk:
-    cargo test --locked --release -p dpdk-net-bench --features dpdk
+    cargo test --locked --release -p dpdk-net-bench
 
 deploy: build
     ansible-playbook -i {{quote(inventory)}} infra/ansible/deploy.yml

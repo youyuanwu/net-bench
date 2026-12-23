@@ -3,7 +3,7 @@
 Compare network transports under the same load. Pick a **flavor** rather than
 combining backend, provider, polling and threading flags. The collector owns
 planning, execution and reports. The [Rust workspace](Cargo.toml) owns both
-endpoint pairs and an optional [DPDK echo server](crates/dpdk-bench).
+endpoint pairs and the [DPDK echo server](crates/dpdk-bench).
 
 See [benchmark results and methodology](docs/bench/README.md) for the
 historical Azure MANA and local RXE studies, how to read their tables,
@@ -36,13 +36,14 @@ root [Cargo.lock](Cargo.lock). Local collection builds only the required pairs.
 Local builds with rustup and CI use the Rust version pinned in
 [rust-toolchain.toml](rust-toolchain.toml).
 
-[CI](.github/workflows/ci.yml) builds the Rust workspace in release mode, runs
-Clippy with warnings treated as errors, and runs a one-second TCP echo smoke
-test on loopback for pushes and pull requests to `main`. No RDMA device is
-required.
+[CI](.github/workflows/ci.yml) builds the entire workspace in release mode on
+Ubuntu 26.04, runs Clippy with warnings denied, and runs the DPDK virtual-ring
+echo test and a one-second TCP loopback smoke test. Neither test requires a
+physical NIC or hugepages.
 
 Run `just init` to initialize all three submodules for Cargo dependency
-resolution. The DPDK SDK is not needed for the default workspace build.
+resolution. Full workspace builds and tests require the [DPDK SDK](#dpdk-tcp-echo).
+Without it, build the RDMA or libfabric package individually.
 For benchmark measurements, build one package at a time to avoid enabling the
 other backend's dependency features. Only the selected backend needs its native
 development libraries.
@@ -50,6 +51,7 @@ development libraries.
 ```sh
 cargo build --locked --release -j 2 -p rdma-io-bench
 cargo build --locked --release -j 2 -p libfabric-io-bench
+cargo build --locked --release -j 2 -p dpdk-net-bench
 cargo test --locked --release -j 2 --workspace
 ```
 
@@ -57,8 +59,8 @@ cargo test --locked --release -j 2 --workspace
   native RDMA, rsocket and TCP, including the TLS gRPC and HTTP/1.1 workloads.
 - [libfabric-bench](crates/libfabric-bench) builds `libfabric-bench-{client,server}`
   for verbs echo. It owns the LocalSet and shared Tokio driver lifetimes.
-- [dpdk-bench](crates/dpdk-bench) builds `dpdk-bench-server` with the `dpdk`
-  feature. It uses the same raw TCP echo workload and kernel TCP client.
+- [dpdk-bench](crates/dpdk-bench) builds `dpdk-bench-server`. It uses the
+  same raw TCP echo workload and kernel TCP client.
 - [bench-common](crates/bench-common) shares the stream echo loop, request
   schedule, histogram, client CPU/RSS sampler and measurement fields.
 
