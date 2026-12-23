@@ -1,0 +1,86 @@
+# Benchmark results and methodology
+
+For new measurements, use the [net-bench CLI](../../README.md#quick-start).
+The [historical reports](#historical-reports) below came from rust-rdma-io.
+They document the software, hardware and sampling methods used at the time.
+Their commands and defaults are not instructions for the standalone runner.
+
+## Reading a comparison
+
+- **Echo** measures a complete request and reply without TLS or application
+  framing. **gRPC** adds TLS and HTTP/2 multiplexing. **HTTP/1.1** uses TLS
+  and one outstanding request per connection. Compare the same workload,
+  payload, worker count, connections and per-connection depth.
+- **Throughput** counts completed requests per measured second. **p99**
+  is the 99th percentile of client latency in microseconds. In paced runs,
+  latency starts at the scheduled issue time. Check achieved throughput
+  before interpreting a target rate.
+- **CPU us/op** is client CPU seconds divided by measured requests times
+  one million. Average client cores are CPU seconds divided by elapsed
+  measurement seconds. Neither includes server CPU. Peak RSS is a process
+  high-water mark, not average memory usage.
+- **Peak vs matched TCP:** the [standalone two-stage report](../../README.md#peak-discovery)
+  uses TCP at the winning flavor's load. The December 22 regular scoreboard
+  used each side's own best confirmed load. The earlier exhaustive scoreboard
+  ranked individual samples. These ratios answer different questions.
+
+Use [FD comparisons](../../README.md#dedicated-fd-vs-sharedfd) to isolate
+completion mode and [fixed rates](../../README.md#fixed-rates-and-loaded-latency)
+to compare cost at a common achieved rate. For a regression check, compare
+[two compatible net-bench archives](../../README.md#compare-a-collection-with-a-baseline).
+Published Markdown tables are not raw archives and cannot be passed to
+`just bench report` or `--resume`.
+
+## Historical reports
+
+### Azure MANA, single core per host
+
+| Collection | Results | Interpretation |
+|---|---|---|
+| 2026-12-22 regular | [Scoreboard](archive/rdma-io/azure-mana-rocev2-small/2026-12-22-regular/scoreboard.md) · [Confirmed loads](archive/rdma-io/azure-mana-rocev2-small/2026-12-22-regular/details.md) · [Method](archive/rdma-io/azure-mana-rocev2-small/2026-12-22-regular/README.md) | 594 samples; SharedFd, busy-poll echo and TCP; rsocket excluded. |
+| 2026-12-21 to 22 exhaustive | [Scoreboard](archive/rdma-io/azure-mana-rocev2-small/2026-12-22-full/scoreboard.md) · [Workloads and exclusions](archive/rdma-io/azure-mana-rocev2-small/2026-12-22-full/README.md) | 1,860 accepted samples; dedicated FD, SharedFd and TCP. |
+| 2026-12-21 OS migration | [Ubuntu 24.04 vs 26.04](archive/rdma-io/azure-mana-rocev2-small/2026-12-21/ubuntu-26-04.md) | Matched loads, selected peaks and locked-memory requirements. |
+| 2026-12-19 stream experiments | [Stream APIs and completion queues](archive/rdma-io/azure-mana-rocev2-small/2026-12-19/stream-apis.md) | Matched v1 and v3 measurements, including dedicated vs shared FD. |
+
+### Local RXE and retired transports
+
+- [Local RXE stream studies](archive/rdma-io/local-rxe-streams.md):
+  CPU profiles, retries, completion modes and rsocket experiments.
+- [Single-core MANA](archive/rdma-io/v1/azure-mana-rocev2-small/README.md)
+  and [64-vCPU MANA](archive/rdma-io/v1/azure-mana-rocev2/README.md):
+  v1 scoreboards, scenario tables and [collection protocol](archive/rdma-io/v1/collection.md).
+- [July 2026 fixed-grid results](archive/rdma-io/v1/fixed-grid/README.md):
+  throughput, loaded latency and matched CPU. **Bench v3 was the grid name**;
+  these measurements used the v1 transport API. Its raw echo counted
+  messages, not complete byte-stream replies. Do not pool the samples.
+
+### Source and scope
+
+The [archived benchmark guide](archive/rdma-io/README.md) and
+[fixed-grid documentation](archive/rdma-io/fixed-grid/README.md) accompany
+the tables. The snapshot comes from
+[rust-rdma-io at a90e8df](https://github.com/youyuanwu/rust-rdma-io/tree/a90e8dfdb736e3ffe2620202bc7a1f02f21c03bf/docs)
+under the [same MIT license](../../LICENSE). The snapshot revision identifies
+the documentation, **not** the binaries measured in each study. See each
+report for its build revision. Links to code and design notes point to
+upstream revisions. The former `current/` collection is dated
+`2026-12-22-regular/` here. References to "current" within the archive
+refer to the original publication.
+
+## Publishing a standalone collection
+
+1. Keep `plan.json`, `environment.json`, samples, logs and failures together
+   in the ignored [collection archive](../../README.md#results). Regenerate
+   the report from the raw data before preparing a table.
+2. Publish curated Markdown under `docs/bench/<environment>/current/`.
+   When replacing it, move the previous collection to a dated
+   `<environment>/archive/` directory and update this index. Keep the
+   imported rust-rdma-io studies separate.
+3. Record the UTC date, host sizes and CPU allocation, OS and kernel,
+   RDMA device, provider versions and any private backport. Include the
+   controller and both endpoint revisions, deployment hashes, command
+   without private inventory details, timing, queue settings and repeats.
+4. State the selection rule and TCP denominator. Include exclusions,
+   failed attempts, warnings, missed rates and any recovery actions.
+   A skipped load is not zero throughput. If the fastest point is at the
+   grid boundary, describe it as the best tested load, not a hardware limit.

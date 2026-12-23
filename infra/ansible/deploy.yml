@@ -25,7 +25,7 @@
     - name: Install runtime dependencies
       become: true
       ansible.builtin.apt:
-        name: [libfabric1, libfabric-bin, ibverbs-providers, librdmacm1, openssl]
+        name: [libfabric1, libfabric-bin, ibverbs-providers, ibverbs-utils, iproute2, librdmacm1, openssl]
         state: present
         update_cache: true
         cache_valid_time: 3600

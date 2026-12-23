@@ -82,6 +82,20 @@
       register: hardware
       changed_when: false
 
+    - name: Probe active RDMA devices and the route to the server
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - "{{ lookup('ansible.builtin.file', playbook_dir + '/../../bench/probe.py') }}"
+          - "{{ hostvars['vm1'].rdma_ip | default(hostvars['vm1'].ansible_host) }}"
+          - "{{ bench_families | join(',') }}"
+      environment:
+        BENCH_MANA_FIX: "{{ (bench_mana_fix | default(false) | bool) | ternary('1', '0') }}"
+      when: bench_rdma | default(false)
+      register: limits
+      changed_when: false
+
     - name: Read only the VM size on Azure inventory hosts
       ansible.builtin.uri:
         url: http://169.254.169.254/metadata/instance/compute/vmSize?api-version=2021-02-01&format=text
@@ -94,7 +108,11 @@
 
     - name: Save only benchmark metadata on the controller
       ansible.builtin.copy:
-        content: "{{ hardware.stdout | from_json | combine({'sku': bench_sku | default(azure.content | default('unknown'))}) | to_json }}"
+        content: >-
+          {{ hardware.stdout | from_json | combine({
+            'sku': bench_sku | default(azure.content | default('unknown')),
+            'limits': limits.stdout | default('{}') | from_json
+          }) | to_json }}
         dest: "{{ bench_facts_dir }}/{{ inventory_hostname }}.json"
         mode: '0600'
       delegate_to: localhost

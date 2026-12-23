@@ -81,6 +81,48 @@ class SSHRunnerTests(unittest.TestCase):
         self.assertFalse(list((self.root / "results").iterdir()))
         self.assertEqual(len(list(self.root.glob("failures/*/server.log"))), 2)
 
+    def test_ansible_debug_run_requires_shutdown_and_always_preserves_failure_logs(self):
+        self.cfg, (self.point,) = grid.plan(cli.parser().parse_args(["run", "--flavor", "rsocket"]))
+        self.measure = ssh_runner.ansible_launcher("inventory", "192.0.2.1", None, "debug")
+        with patch.object(subprocess, "run") as playbook:
+            def result(cmd, **kwargs):
+                extra = json.loads(cmd[-1])
+                out = Path(extra["bench_out"])
+                (out / "server.log").write_text(marker)
+                (out / "client.log").write_text("debug")
+                collect.save(out / "bench-client.json", dict(
+                    self.point, payload_bytes=64, duration_secs=3, total_requests=30, throughput_rps=10,
+                    errors=0, latency_us=dict(p50=1, p99=2), cpu_us_per_op=10, peak_rss_kb=1024))
+                return subprocess.CompletedProcess(cmd, 0)
+
+            playbook.side_effect = result
+            marker = ""
+            with self.assertRaisesRegex(RuntimeError, "missing graceful server shutdown"):
+                self.run_point()
+            self.assertFalse(list((self.root / "results").iterdir()))
+            self.assertEqual(next(self.root.glob("failures/*/client.log")).read_text(), "debug")
+            marker = "shutdown signal received; draining connections"
+            self.run_point()
+            self.assertFalse((self.root / "logs").exists())
+            self.assertTrue((self.root / "results/00000-1.json").is_file())
+
+    def test_ansible_forwards_provider_devices_and_client_only_rate(self):
+        _, (point,) = grid.plan(cli.parser().parse_args(["run", "--flavor", "fabric", "--rate", "100"]))
+        point.update(server_device="server0", client_device="client1")
+        launch = ssh_runner.ansible_launcher("inventory", "192.0.2.1", "hash", "info,bench=debug")
+        with patch.object(subprocess, "run") as run:
+            run.return_value.returncode = 2
+            with self.assertRaisesRegex(RuntimeError, "Ansible benchmark failed"):
+                launch(point, self.root)
+        extra = json.loads(run.call_args.args[0][-1])
+        for role, device in (("server", "server0"), ("client", "client1")):
+            args = extra[f"bench_{role}"]
+            self.assertEqual(args[args.index("--device") + 1], device)
+            self.assertEqual(args[args.index("--rust-log") + 1], "info,bench=debug")
+            self.assertEqual(args[args.index("--mana-rearm-fix") + 1], "hash")
+        self.assertNotIn("--target-rps", extra["bench_server"])
+        self.assertEqual(extra["bench_client"][-2:], ["--target-rps", "100"])
+
     def libfabric_endpoints(self):
         self.cfg, (self.point,) = grid.plan(cli.parser().parse_args(
             ["collect", "--profile", "smoke", "--flavor", "fabric"]))

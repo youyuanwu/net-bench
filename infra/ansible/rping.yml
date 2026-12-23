@@ -1,0 +1,50 @@
+---
+- name: Verify cross-host RDMA on the benchmark addresses
+  hosts: vm1
+  gather_facts: false
+  vars:
+    ansible_pipelining: true
+    server_ip: "{{ hostvars['vm1'].rdma_ip }}"
+  tasks:
+    - name: Start a bounded single-session RDMA-CM server
+      ansible.builtin.command:
+        argv: [timeout, '45', rping, -s, -a, "{{ server_ip }}", -v, -C, '10']
+      async: 55
+      poll: 0
+      register: job
+      changed_when: false
+
+    - name: Check the client and collect the server status
+      block:
+        - name: Allow the listener to bind
+          ansible.builtin.pause:
+            seconds: 1
+
+        - name: Validate ten RDMA ping exchanges
+          ansible.builtin.command:
+            argv: [timeout, '25', rping, -c, -I, "{{ hostvars['vm2'].rdma_ip }}", -a, "{{ server_ip }}", -C, '10', -V, -v]
+          delegate_to: vm2
+          changed_when: false
+      always:
+        - name: Wait for the bounded server to exit
+          ansible.builtin.async_status:
+            jid: "{{ job.ansible_job_id }}"
+          register: server
+          until: server.finished | bool
+          retries: 55
+          delay: 1
+          changed_when: false
+          failed_when: false
+
+        - name: Remove completed job record
+          ansible.builtin.async_status:
+            jid: "{{ job.ansible_job_id }}"
+            mode: cleanup
+
+        - name: Require a clean server exit after all ten exchanges
+          ansible.builtin.assert:
+            that:
+              - server.rc | default(-1) == 0
+              - "server.stdout_lines | select('match', '^server ping data: rdma-ping-') | list | length == 10"
+            fail_msg: "rping server: {{ server.stderr | default(server.msg | default('missing result')) }}"
+            success_msg: "10 RDMA ping exchanges verified"

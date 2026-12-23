@@ -11,6 +11,8 @@ import tempfile
 
 import grid
 import local
+import preflight
+import probe
 import report
 import ssh_runner
 
@@ -46,59 +48,92 @@ def save(path, data):
 
 
 def run(points, cfg, directory, measure):
-    for index, point in enumerate(points):
-        for repeat in range(1, cfg["repeats"] + 1):
-            name = f"{index:05d}-{repeat}"
-            dest = directory / "results" / f"{name}.json"
-            if dest.exists():
-                report.read_sample(dest, point)
-                continue
-            print(f"{name}: {point['flavor']} {point['workload']} {point['payload']} B, "
-                  f"{point['connections']} connections, depth {point['in_flight']}", flush=True)
-            with tempfile.TemporaryDirectory(dir=directory) as tmp:
-                work = Path(tmp)
-                try:
-                    counters = measure(point, work)
-                    raw = work / "bench-client.json"
-                    data = report.read_sample(raw, point, archived=False)
-                    if counters:
-                        data["rxe"] = counters
-                    save(raw, {**data, **point})
-                except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
-                    failed = directory / "failures" / f"{name}-{work.name}"
-                    failed.mkdir(parents=True)
-                    for artifact in work.iterdir():
-                        artifact.replace(failed / artifact.name)
-                    raise RuntimeError(f"{name}: {exc}; see {failed}") from exc
-                raw.replace(dest)
+    def sample(index, repeat):
+        point = points[index]
+        name = f"{index:05d}-{repeat}"
+        dest = directory / "results" / f"{name}.json"
+        if dest.exists():
+            return report.read_sample(dest, point)
+        rate = f", target {point['target_rps']} req/s" if "target_rps" in point else ""
+        print(f"{name}: {point['flavor']} {point['workload']} {point['payload']} B, "
+              f"{point['connections']} connections, depth {point['in_flight']}{rate}", flush=True)
+        with tempfile.TemporaryDirectory(dir=directory) as tmp:
+            work = Path(tmp)
+            try:
+                counters = measure(point, work)
+                raw = work / "bench-client.json"
+                data = report.read_sample(raw, point, archived=False)
+                if counters:
+                    data["rxe"] = counters
+                save(raw, {**data, **point})
+            except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
+                failed = directory / "failures" / f"{name}-{work.name}"
+                failed.mkdir(parents=True)
+                for artifact in work.iterdir():
+                    artifact.replace(failed / artifact.name)
+                raise RuntimeError(f"{name}: {exc}; see {failed}") from exc
+            raw.replace(dest)
+            if cfg.get("save_logs", True):
                 logs = directory / "logs" / name
                 logs.mkdir(parents=True, exist_ok=True)
                 for log in work.glob("*.log"):
                     log.replace(logs / log.name)
+            return data
+
+    if cfg.get("sampling") == "two-stage":
+        rates = [sample(i, 1)["throughput_rps"] for i in range(len(points))]
+        selected = grid.shortlist(points, rates)
+        path = directory / "shortlist.json"
+        if path.exists():
+            report.check_shortlist(path, selected)
+        else:
+            save(path, selected)
+        print(f"Confirming {len(selected)} of {len(points)} loads", flush=True)
+        for repeat in range(2, cfg["repeats"] + 1):
+            for index in selected:
+                sample(index, repeat)
+    elif cfg.get("comparison") == "fd-compare":
+        for index in range(0, len(points), 2):
+            for repeat in range(1, cfg["repeats"] + 1):
+                sample(index, repeat)
+                sample(index + 1, repeat)
+    else:
+        for index in range(len(points)):
+            for repeat in range(1, cfg["repeats"] + 1):
+                sample(index, repeat)
 
 
-def execute(args, settings, points):
+def prepare(args, settings, points):
     families = sorted({grid.binary_family(p) for p in points})
-    revisions = {"net-bench": revision(ROOT), "rdma-io": revision(ROOT / "rdma-io"),
-                 "libfabric-io": revision(ROOT / "libfabric-io")}
+    rdma = any(p["backend"] != "tcp" for p in points)
     if args.local:
-        hosts = local.environment(args.device, settings["threads"], any(p["backend"] != "tcp" for p in points))
-        hosts["sha256"] = build(families)
+        hosts = local.environment(args.device, settings["threads"], rdma)
+        if rdma:
+            hosts["limits"] = probe.discover(hosts["ip"], "libfabric" in families, hosts["device"])
         if "libfabric" in families:
             hosts["mr_cache_monitor"] = os.getenv("FI_MR_CACHE_MONITOR", "disabled")
             if shutil.which("fi_info"):
                 hosts["fi_info"] = subprocess.check_output(["fi_info", "--version"], text=True).strip()
-        measure = local.launcher(TARGET / "release", hosts)
     else:
-        hosts = ssh_runner.discover(args.inventory, families, args.mana_rearm_fix)
+        hosts = ssh_runner.discover(args.inventory, families, args.mana_rearm_fix, rdma)
         if "libfabric" in families:
             devices = ssh_runner.devices(vars(args), hosts)
             for point in points:
                 if point["backend"] == "libfabric":
                     point.update(devices)
-        mana_sha256 = hosts["vm1"]["mana"]["sha256"] if args.mana_rearm_fix else None
-        measure = ssh_runner.launcher(args.inventory, mana_sha256)
-    plan = dict(settings=settings, points=points, revisions=revisions)
+    eligible, excluded = preflight.partition(points, hosts, args.local, settings.get("comparison") == "fd-compare")
+    return hosts, eligible, excluded
+
+
+def execute(args, settings, points):
+    revisions = {"net-bench": revision(ROOT), "rdma-io": revision(ROOT / "rdma-io"),
+                 "libfabric-io": revision(ROOT / "libfabric-io")}
+    hosts, points, excluded = prepare(args, settings, points)
+    for item in excluded:
+        print(report.exclusion(item), flush=True)
+    if args.local and points:
+        hosts["sha256"] = build(sorted({grid.binary_family(p) for p in points}))
+    plan = dict(settings=settings, points=points, exclusions=excluded, revisions=revisions)
     if args.resume:
         directory = args.resume.resolve()
         original = json.loads((directory / "environment.json").read_text())
@@ -110,5 +145,17 @@ def execute(args, settings, points):
         save(directory / "environment.json", hosts)
         save(directory / "plan.json", plan)
     print(f"Collection: {directory}", flush=True)
+    if not points:
+        report.generate(directory)
+        raise ValueError("all requested points excluded by hardware preflight")
+    if args.local:
+        measure = local.launcher(TARGET / "release", hosts, settings["rust_log"])
+    else:
+        mana_sha256 = hosts["vm1"]["mana"]["sha256"] if args.mana_rearm_fix else None
+        if settings["runner"] == "ansible":
+            measure = ssh_runner.ansible_launcher(args.inventory, hosts["vm1"]["address"],
+                                                 mana_sha256, settings["rust_log"])
+        else:
+            measure = ssh_runner.launcher(args.inventory, mana_sha256, settings.get("rust_log", "info"))
     run(points, settings, directory, measure)
     report.generate(directory)

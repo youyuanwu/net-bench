@@ -5,12 +5,17 @@ combining backend, provider, polling and threading flags. The collector owns
 planning, execution and reports. The two Git submodules supply independent
 Rust benchmark binaries; TCP and rsocket use the `rdma-io` benchmark binary.
 
+See [benchmark results and methodology](docs/bench/README.md) for the
+historical Azure MANA and local RXE studies, how to read their tables,
+and what to record when publishing a new collection.
+
 ## Quick start
 
 Use Linux, Python 3.10+, Git and `just`. For local runs or deployment, install
 Rust and the build dependencies listed in [rdma-io](rdma-io/README.md) and
 [libfabric-io](libfabric-io/README.md). Local runs use `taskset`, `openssl`
-for TLS, and `rdma` and `ip` from iproute2 for RXE. The Python CLI needs only
+for TLS, and `rdma` and `ip` from iproute2 plus `ibv_devinfo` (`ibverbs-utils`) for RXE.
+Libfabric runs also need `fi_info` (`libfabric-bin`). The Python CLI needs only
 the standard library for previews, local execution and reports.
 
 ```sh
@@ -43,12 +48,20 @@ Echo is the default workload. These four primary flavors run by default:
 | `fabric` | libfabric verbs read-ring, shared Tokio scheduling, dedicated FD | echo |
 | `rsocket` | librdmacm rsocket, blocking | echo |
 
-The opt-in experiments are `rdma-send`, `rdma-credit`, `rdma-shared-fd`,
-`rdma-busy`, `fabric-send`, `fabric-send-busy`, `fabric-credit`, `fabric-local`
-and `fabric-busy`.
-`fabric-local` runs on one `LocalSet` owner. Busy polling is echo-only.
-The other RDMA experiments support all three workloads. The pinned libfabric
-benchmark measures echo only. Both read-ring implementations use 4096-byte
+Select other polling modes and transports explicitly:
+
+| Transport | Dedicated FD | SharedFd | Busy-poll (echo only) |
+|---|---|---|---|
+| Native read-ring | `rdma` | `rdma-shared-fd` | `rdma-busy` |
+| Native SEND/RECV | `rdma-send` | `rdma-send-shared-fd` | `rdma-send-busy` |
+| Native credit-ring | `rdma-credit` | `rdma-credit-shared-fd` | `rdma-credit-busy` |
+
+Native FD and SharedFd support all three workloads. `rsocket-busy` uses
+the cooperative busy-poll driver instead of the blocking rsocket driver.
+Both rsocket modes are echo-only and subject to the same MANA exclusions.
+Libfabric experiments are `fabric-send`, `fabric-send-busy`, `fabric-credit`,
+`fabric-local` (one `LocalSet` owner) and `fabric-busy`. The pinned libfabric
+benchmark measures echo only. By default both read-ring implementations use 4096-byte
 WRITEs and depth 43. Credit-ring limits differ: 4096/7 for rdma-io versus
 65536/8 for libfabric. These are end-to-end comparisons.
 
@@ -71,6 +84,183 @@ default 1. Run each CPU budget separately. Locally the two processes get
 disjoint sets of that many physical cores. TCP-only runs use loopback;
 mixed runs use the selected RXE interface address. A local RDMA run needs
 one active RXE link or an explicit `--device`; no devices are configured.
+Local `collect` records `RUST_LOG` from the controller (`error` if unset)
+and passes that exact filter to both endpoints. `run` uses `--rust-log`.
+
+### Adaptive native ring sizing
+
+`run` and `collect` default to `--native-ring-sizing matched`. To reproduce
+the [December regular collection](docs/bench/archive/rdma-io/azure-mana-rocev2-small/2026-12-22-regular/README.md)
+ring settings, select `adaptive` explicitly:
+
+```sh
+just bench collect --comparison fd-compare --workload http1 --flavor rdma \
+    --connections 64 --payload 64,8192 --native-ring-sizing adaptive --preflight
+```
+
+Adaptive native rings use `max(4096, payload + framing)` bytes, with 1024
+bytes of framing allowance for gRPC and HTTP/1.1 and none for echo.
+Limits above 16384 bytes are rejected. Read-ring depth is
+`max(16, 2 * in_flight)`; credit-ring retains its seven-slot window.
+The preview and plan show the resolved values. This choice changes neither
+libfabric nor the workload grid, timing or polling mode. At HTTP/1.1 depth
+one, 64 shared read-ring connections need 1152 receive CQ entries instead
+of 2880.
+
+## Dedicated FD vs SharedFd
+
+```sh
+just bench collect --comparison fd-compare --profile smoke --workload echo,grpc,http1
+just bench collect --comparison fd-compare --flavor rdma-send,rdma-credit \
+    --workload grpc --payload 8192 --connections 1,8 --in-flight 4
+```
+
+`--comparison fd-compare` selects all three native transports by default.
+Here `--flavor` selects transports: naming either FD flavor includes both
+modes once. TCP, libfabric, rsocket, busy-poll, `--rate` and two-stage
+sampling are not accepted. Regular collections keep their existing defaults.
+
+Each repeat runs dedicated FD then SharedFd at identical settings. If
+preflight rules out either mode, both points are excluded with reasons.
+The report compares the two medians at each load, not independent peaks.
+On SharedFd rows, `throughput_vs_fd_pct` and `cpu_us_per_op_vs_fd_pct`
+in the CSV are `100 * (SharedFd / FD - 1)`. Positive throughput and
+negative CPU changes are improvements. Baseline rows and changes with
+a zero denominator are blank in the CSV and `n/a` in Markdown.
+
+## Peak discovery
+
+`--sampling exhaustive` (default) repeats every eligible load. For a shorter
+peak search, select `--sampling two-stage` and at least two repeats:
+
+```sh
+just bench collect --profile full --sampling two-stage --dry-run
+just bench collect --profile full --sampling two-stage --flavor tcp,rdma,fabric
+```
+
+1. After preflight, measure each eligible point once. For each workload,
+   payload, worker count and flavor, keep the two loads with the highest
+   discovery throughput. Ties keep plan order.
+2. If TCP is in the plan, also keep its controls at each selected load's
+   exact connections and in-flight depth. Repeat each selected point once
+   per remaining pass, including each distinct control only once per pass.
+   `--repeats 3` means discovery plus two confirmation passes.
+
+Reports rank each flavor by its best confirmed median throughput. CPU,
+latency and RSS are independent medians at that same load. Ratios use
+matched TCP, not the independent TCP peak. Explicit flavor filters never
+implicitly add TCP. Discovery noise can miss a peak; use exhaustive sampling
+when every load needs a median. Before exclusions, the default full echo
+grid needs at most 152 samples instead of 288.
+
+## Fixed rates and loaded latency
+
+Use `--rate` for echo or HTTP/1.1. Each positive integer is the **total**
+offered requests per second for one client, split evenly across its
+connections. The client measures latency from the scheduled issue time,
+so delays accumulate when it falls behind. Without `--rate`, the usual
+closed-loop collection is unchanged. gRPC and two-stage peak discovery
+cannot be combined with `--rate`.
+
+```sh
+# Compare client CPU cost at one target across TCP and native RDMA.
+just bench collect --profile smoke --workload echo,http1 --connections 2 \
+    --flavor tcp,rdma --rate 1000
+# Sweep offered load at a fixed per-connection queue capacity.
+just bench collect --profile smoke --flavor tcp,rdma,fabric-busy \
+    --in-flight 4 --rate 1000,10000,100000
+```
+
+Each rate is measured at every eligible load in the selected profile.
+Paced echo defaults to a single `--in-flight 64` capacity per connection
+instead of the profile's depth sweep. Override it with `--in-flight` to
+fit the expected per-connection rate times latency. HTTP/1.1 stays at
+depth one. A low capacity can limit achieved throughput.
+
+Each connection schedules its first request at startup and then one
+every `connections / rate` seconds. Planning rejects a rate/connection
+combination with no scheduled request from the start of measurement up
+to (but not including) its end. Increase the rate or duration, reduce
+connections, or adjust the warmup before retrying.
+
+- **One rate: matched throughput.** The report compares client CPU us/op and
+  average cores (`cpu_seconds / duration_secs`) only when median throughput
+  is within 95% to 105% of target, inclusive. Only repeats within that
+  range contribute to matched CPU medians. With no qualifying repeats,
+  both costs are `n/a`, even if opposite misses average to the target.
+- **Multiple rates: loaded latency.** Compare achieved rates and p50, p99
+  and p99.9 latency at each target. CPU and latency here include all
+  repeats, not just the ones that sustained the rate.
+
+Both reports flag `unsustained` and `above target` throughput and count
+qualifying repeats. A missed rate is a measured outcome, not a failed
+request. The CSV retains unfiltered CPU medians and includes separate
+`matched_cpu_us_per_op` and `matched_cores` columns for one-rate runs.
+
+## Hardware preflight
+
+Profile counts above are **before exclusions**. `--dry-run` remains fully
+offline. Use `--preflight` to see which points fit the actual hosts without
+building, running benchmarks or creating a collection. Remote previews
+require prepared hosts with the requested binaries deployed.
+
+```sh
+just bench collect --profile smoke --preflight
+just bench collect --preflight --flavor rdma,rdma-busy,rdma-shared-fd \
+    --connections 1,22,23,45,46,64 --in-flight 1 --payload 64
+just bench collect --local --device rxe0 --preflight
+```
+
+Collections apply the same checks automatically. The planner checks both
+endpoints for active devices, QP and CQ capacity, READ support, registered
+memory and memlock limits, and requested libfabric capabilities. Local
+endpoints share NIC resources but have separate process memlock limits.
+TCP-only plans do not probe RDMA limits.
+
+Native dedicated FD uses one CQ pair per connection. Shared FD and busy
+polling reserve the aggregate depth in one pair; busy polling is also
+capped at 1,024 entries per direction. For example, the read-ring receive
+depth is 43 + 2, so 64 shared connections need 2,880 entries, exceeding a
+device limit of 2,048. Memory checks use lower bounds for persistent buffers,
+not a prediction of provider overhead or currently free resources.
+With local registration, a libfabric read-ring connection needs at least
+48 regions: two published regions, 44 notification receives, a READ sample
+and one WRITE buffer. More concurrent WRITEs can allocate additional buffers.
+
+The first blocking reason for each excluded point is printed and archived.
+No polling mode, device or transport is substituted. If every point is
+excluded, collection writes the exclusion report and exits unsuccessfully.
+An unexpected runtime failure still stops collection and retains the logs;
+it is not converted to a preflight exclusion.
+
+## Debug one load
+
+`just bench run` uses Ansible for a single remote measurement. It defaults
+to `rdma` echo and smoke timing (1 s warmup, 3 s measured). Choose one
+value per load option, including `--rate` if pacing. Use `collect` for
+sweeps and repeats; its remote runner remains direct SSH.
+
+```sh
+just bench run --flavor rdma-shared-fd --workload grpc --connections 4 \
+    --rust-log 'info,rdma_io=debug' --save-logs
+just bench run --flavor fabric-busy --preflight
+just bench run --runner ssh --flavor tcp --workload http1 --rate 1000
+just bench run --local --flavor tcp --dry-run
+```
+
+The same preflight, explicit provider selection, result checks and offline
+reports apply. `--rust-log` sets `RUST_LOG` on both endpoints (default
+`info`); the plan records the filter and runner. `--save-logs` keeps both
+logs on success. Failed runs preserve available diagnostics regardless of
+that flag. Verbose tracing can distort measurements.
+
+Ansible waits for the listening log message without consuming a connection.
+It requests graceful shutdown for native servers and waits for libfabric
+to finish its connection cohort. The playbook enables SSH pipelining to
+fit libfabric's five-second accept timeout. A slow controller link can
+still miss that window; `--runner ssh` runs the same load directly.
+If the controller disconnects, Ansible jobs are bounded by remote timeouts;
+direct SSH supervisors cancel on stdin EOF.
 
 ## Two-host SSH
 
@@ -88,13 +278,66 @@ just bench collect --flavor fabric --server-device rxe0 --client-device rxe0
 ```
 
 The default inventory is `build/inventory.json`. `--inventory` overrides it
-for collection. `just deploy` builds locally, installs runtime packages on
+for `run` and `collect`. `just deploy` builds locally, installs runtime packages on
 the Ubuntu VMs with Ansible privilege escalation, copies role-specific
 binaries to `~/bin`, and sets up a self-signed test certificate. The private
 key stays on `vm1`. Use hosts compatible with the controller's binaries.
 Deployment does not provision VMs or configure RDMA. For libfabric, the
-per-role device flags override inventory `libfabric_device`, otherwise a
-single detected device is required. SSH does not change host CPU affinity.
+per-role device flags override inventory `libfabric_device`. Otherwise the
+planner matches the server address and client route to active RDMA links.
+SSH does not change host CPU affinity.
+
+### Azure Boost Guest RDMA
+
+For a new pair, install the Azure CLI with Bicep, sign in with `az login`,
+verify `az account show`, and check regional [Guest RDMA size support](https://learn.microsoft.com/azure/virtual-network/guest-rdma)
+and quota. Use a dedicated resource group. The [template](infra/azure/main.bicep)
+creates two Ubuntu 26.04 LTS VMs on one subnet, with accelerated networking
+and Guest RDMA on each Ethernet NIC. Static public IPs are for SSH only.
+The inbound SSH rule requires your controller's public IP or CIDR.
+
+```sh
+export AZURE_RESOURCE_GROUP=net-bench-rg
+export AZURE_LOCATION=uksouth
+export AZURE_SSH_SOURCE='<controller-public-IP>/32'
+just azure-group       # skip if the dedicated group exists
+just azure-validate    # provider validation only
+just azure-deploy      # creates billable resources and refreshes inventory
+```
+
+The default `AZURE_VM_SIZE` is `Standard_F1als_v7` for both endpoints.
+Set `AZURE_CLIENT_SIZE` for a different client size. `AZURE_NAME_PREFIX`
+defaults to `rdma`, `AZURE_ADMIN_USER` to `azureuser`, and `AZURE_SSH_KEY`
+to `~/.ssh/id_ed25519` (private key path; only its `.pub` is sent to Azure).
+Older Bicep catalogs warn `BCP081` for the `2026-07-01` NIC API; check the
+provider validation result. Redeployment is not an OS upgrade. VMs,
+disks and IPs may continue to incur charges; manage teardown separately.
+
+For **existing** pairs using the same naming scheme, skip deployment.
+Set `AZURE_RESOURCE_GROUP` and any prefix or login overrides, then run:
+
+```sh
+unset ANSIBLE_INVENTORY           # use this checkout's build/inventory.json
+just inventory-refresh            # read-only Azure queries
+just prepare-rdma                 # install verbs/RDMA-CM tools and check memlock
+just rping-test                   # ten validated exchanges on the private addresses
+just deploy                       # install the benchmark endpoints
+just bench collect --profile smoke --preflight
+```
+
+The [generator](infra/azure/inventory.py) checks that `<prefix>-nic-0` and
+`-nic-1` are attached to the matching VMs, both NIC flags are enabled, and
+each has one IP configuration. It maps VM 0 to `vm1` (server) and VM 1 to
+`vm2` (client), using the attached public IP for SSH and the private IP
+for benchmarks. It replaces the ignored inventory only after both checks
+succeed. Refresh after changing hosts. `ANSIBLE_INVENTORY` still overrides
+the generated file for deployment, preparation, testing and benchmarks.
+
+`prepare-rdma` requires privilege escalation and hardware RDMA, not RXE.
+It raises the login's locked-memory limit to one eighth of RAM if lower,
+reconnects and verifies the effective allowance and active route device.
+This avoids exhausting Ubuntu's default 8 MiB during queue setup. Neither
+preparation nor testing reboots the VMs.
 
 ### Azure MANA smoke checks
 
@@ -103,8 +346,10 @@ ring notifications on libfabric 2.1. On Ubuntu 26.04 with
 `ibverbs-providers 61.0-2ubuntu3`, a separate MANA CQ rearm bug can stall
 libfabric FD polling. Start with these system-provider checks after
 `just deploy`. Use the verbs domain reported by `fi_info -p verbs -t FI_EP_MSG`
-on each VM. Explicit flavors exclude [rsocket](https://github.com/youyuanwu/rust-rdma-io/issues/116),
-which has additional failures even with the rearm fix.
+on each VM if selecting domains explicitly. On this provider version,
+preflight excludes libfabric FD without the backport and
+[rsocket](https://github.com/youyuanwu/rust-rdma-io/issues/116) even with
+the backport. These are compatibility exclusions, not queue limits.
 
 ```sh
 just bench collect --profile smoke --workload grpc,http1 \
@@ -138,13 +383,22 @@ results separately from stock runs. There is no polling or transport fallback.
 
 Each timestamped directory under `build/bench` (or `--output`) contains:
 
-- `plan.json`: resolved points, CPU budget and controller checkout revisions.
+- `plan.json`: eligible points, CPU budget, controller checkout revisions and
+  `exclusions` with the original point, endpoint role, category and reason.
 - `environment.json`: host details, device information and actual binary
   hashes. On Ubuntu MANA hosts this includes verbs package versions and the
-  selected provider filename and SHA-256. Redeploy after updates.
-- `results/` and `logs/`: validated per-repeat JSON and endpoint logs.
+  selected provider filename and SHA-256. RDMA runs record the probed limits.
+  Redeploy after updates.
+- `results/` and `logs/`: validated per-repeat JSON and endpoint logs
+  (successful `run` logs require `--save-logs`).
   Failed attempts go to `failures/` and never enter a median.
-- `summary.csv` and `report.md`: one median per flavor and matched load.
+- `shortlist.json` (two-stage only): zero-based eligible point indices
+  selected after discovery. Resume and reporting verify the selection
+  against the archived first pass.
+- `summary.csv` and `report.md`: one median per confirmed flavor and load.
+  In two-stage mode the CSV also includes discovery-only rows, with
+  `stage` and `samples` distinguishing them from confirmed medians.
+  The Markdown report lists excluded points separately.
   CPU and RSS are client-side. Local RXE counters in JSON are link-wide.
 
 To resume, repeat the same collection command with `--resume <directory>`.
@@ -152,3 +406,28 @@ The collector checks the plan, revisions, environment and hashes and
 revalidates existing samples. `just bench report <directory>` regenerates
 both reports offline from the archived plan and samples, without querying
 the current machines.
+
+### Compare a collection with a baseline
+
+```sh
+just bench report build/bench/CURRENT --baseline build/bench/PREVIOUS
+```
+
+This offline command writes `comparison.md` and `comparison.csv` in the
+current archive only. It validates the raw samples and any shortlists in
+both archives, without reading or replacing their ordinary reports.
+Use two completed net-bench archives with the same runner, logging filter,
+hardware, runtime libraries and provider. Benchmark binary hashes and
+repository revisions may differ. Both archives must include the endpoint
+hashes for measured families; changes to excluded benchmark executables
+do not affect comparison. Older local collections without a recorded
+logging filter can still be reported individually, but not compared.
+
+Eligible loads must match exactly, including flavor, worker count, pacing,
+queue settings and timing. Order and repeat counts may differ. Two-stage
+comparisons include only loads confirmed in both archives; no overlap is
+an error. The table shows baseline and current medians for throughput,
+client CPU/op and p99 latency. Changes are `100 * (current / baseline - 1)`.
+Zero baselines have no percentage change. For paced loads, CPU/op uses
+the matched-rate rules even in a rate sweep. Missed targets still show
+achieved throughput and latency, but not a CPU comparison.
