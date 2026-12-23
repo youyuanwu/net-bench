@@ -54,8 +54,9 @@ def run(points, cfg, directory, measure):
         dest = directory / "results" / f"{name}.json"
         if dest.exists():
             return report.read_sample(dest, point)
+        rate = f", target {point['target_rps']} req/s" if "target_rps" in point else ""
         print(f"{name}: {point['flavor']} {point['workload']} {point['payload']} B, "
-              f"{point['connections']} connections, depth {point['in_flight']}", flush=True)
+              f"{point['connections']} connections, depth {point['in_flight']}{rate}", flush=True)
         with tempfile.TemporaryDirectory(dir=directory) as tmp:
             work = Path(tmp)
             try:
@@ -72,10 +73,11 @@ def run(points, cfg, directory, measure):
                     artifact.replace(failed / artifact.name)
                 raise RuntimeError(f"{name}: {exc}; see {failed}") from exc
             raw.replace(dest)
-            logs = directory / "logs" / name
-            logs.mkdir(parents=True, exist_ok=True)
-            for log in work.glob("*.log"):
-                log.replace(logs / log.name)
+            if cfg.get("save_logs", True):
+                logs = directory / "logs" / name
+                logs.mkdir(parents=True, exist_ok=True)
+                for log in work.glob("*.log"):
+                    log.replace(logs / log.name)
             return data
 
     if cfg.get("sampling") == "two-stage":
@@ -142,9 +144,13 @@ def execute(args, settings, points):
         report.generate(directory)
         raise ValueError("all requested points excluded by hardware preflight")
     if args.local:
-        measure = local.launcher(TARGET / "release", hosts)
+        measure = local.launcher(TARGET / "release", hosts, settings.get("rust_log"))
     else:
         mana_sha256 = hosts["vm1"]["mana"]["sha256"] if args.mana_rearm_fix else None
-        measure = ssh_runner.launcher(args.inventory, mana_sha256)
+        if settings["runner"] == "ansible":
+            measure = ssh_runner.ansible_launcher(args.inventory, hosts["vm1"]["address"],
+                                                 mana_sha256, settings["rust_log"])
+        else:
+            measure = ssh_runner.launcher(args.inventory, mana_sha256, settings.get("rust_log", "info"))
     run(points, settings, directory, measure)
     report.generate(directory)

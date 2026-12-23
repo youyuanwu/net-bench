@@ -1,4 +1,4 @@
-"""Run on a benchmark VM via SSH; stdin controls the endpoint lifetime."""
+"""Run on a benchmark VM; stdin controls the endpoint lifetime."""
 
 import hashlib
 import os
@@ -11,6 +11,9 @@ import sys
 
 def main():
     role, timeout, minimum, *args = sys.argv[1:]
+    rust_log = "info"
+    if args[:1] == ["--rust-log"]:
+        _, rust_log, *args = args
     if args[:1] == ["--mana-rearm-fix"]:
         _, expected, *args = args
         provider = Path.home() / "bin/libmana-2e9811b6-rdmav59.so"
@@ -29,7 +32,7 @@ def main():
         sys.exit(f"Only {available} MiB available; require {minimum} MiB")
     _, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
-    os.environ.update(RUST_LOG="info", RUST_BACKTRACE="1")
+    os.environ.update(RUST_LOG=rust_log, RUST_BACKTRACE="1")
     os.chdir(Path.home())
     prefix = "libfabric-bench" if fabric else "rdma-bench"
     cmd = [f"bin/{prefix}-{role}", *args]

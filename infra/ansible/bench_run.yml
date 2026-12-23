@@ -1,0 +1,114 @@
+---
+- name: Debug one benchmark load
+  hosts: vm1
+  gather_facts: false
+  vars:
+    # Avoid module staging round trips during the 5 s libfabric accept window.
+    ansible_pipelining: true
+    supervisor: "{{ lookup('ansible.builtin.file', playbook_dir + '/../../bench/ssh_endpoint.py') }}"
+  tasks:
+    - name: Allocate a private server directory
+      ansible.builtin.tempfile:
+        state: directory
+      register: server_dir
+
+    - name: Run the endpoint pair
+      block:
+        - name: Allocate a private client directory
+          ansible.builtin.tempfile:
+            state: directory
+          delegate_to: vm2
+          register: client_dir
+
+        # Ansible closes stdin. Keep the supervisor's control channel open
+        # with a per-run FIFO; its own deadline still bounds disconnected jobs.
+        - name: Start supervised server
+          ansible.builtin.shell: |
+            set -e
+            mkfifo control
+            exec python3 -c {{ supervisor | quote }} {{ bench_server | map('quote') | join(' ') }} 0<>control >server.log 2>&1
+          args:
+            chdir: "{{ server_dir.path }}"
+          async: "{{ bench_timeout + 80 }}"
+          poll: 0
+          register: server_job
+
+        - name: Measure after readiness
+          block:
+            - name: Wait for the expected listener without opening a connection
+              ansible.builtin.wait_for:
+                path: "{{ server_dir.path }}/server.log"
+                search_regex: "{{ bench_ready | regex_escape }}"
+                timeout: 20
+
+            - name: Run supervised client
+              ansible.builtin.shell: |
+                set -e
+                mkfifo control
+                exec python3 -c {{ supervisor | quote }} {{ bench_client | map('quote') | join(' ') }} 0<>control >bench-client.json 2>client.log
+              args:
+                chdir: "{{ client_dir.path }}"
+              delegate_to: vm2
+              register: client
+              failed_when: false
+          always:
+            - name: Stop native server or cancel an incomplete libfabric cohort
+              ansible.builtin.command:
+                cmd: timeout 3 sh -c 'echo stop >control'
+                chdir: "{{ server_dir.path }}"
+              when: not bench_fabric or client.rc | default(-1) != 0
+              register: stop
+              failed_when: false
+
+            - name: Await server drain and exit
+              ansible.builtin.async_status:
+                jid: "{{ server_job.ansible_job_id }}"
+              register: server
+              until: server.finished | bool
+              retries: "{{ bench_timeout + 80 }}"
+              delay: 1
+              failed_when: false
+
+            - name: Require successful shutdown and client exit
+              ansible.builtin.assert:
+                that:
+                  - stop is skipped or stop.rc == 0
+                  - server.rc | default(-1) == 0
+                  - client.rc | default(-1) == 0
+                fail_msg: "Server exit {{ server.rc | default('unknown') }}, client exit {{ client.rc | default('not run') }}"
+      always:
+        - name: Retrieve endpoint diagnostics before cleanup
+          block:
+            - name: Fetch server log
+              ansible.builtin.fetch:
+                src: "{{ server_dir.path }}/server.log"
+                dest: "{{ bench_out }}/server.log"
+                flat: true
+              when: server_job.ansible_job_id is defined
+
+            - name: Fetch client log and raw result
+              ansible.builtin.fetch:
+                src: "{{ client_dir.path }}/{{ item }}"
+                dest: "{{ bench_out }}/{{ item }}"
+                flat: true
+              loop: [client.log, bench-client.json]
+              delegate_to: vm2
+              when: client is defined
+          always:
+            - name: Remove finished job record
+              ansible.builtin.async_status:
+                jid: "{{ server_job.ansible_job_id }}"
+                mode: cleanup
+              when: server.finished | default(false) | bool
+
+            - name: Remove server directory
+              ansible.builtin.file:
+                path: "{{ server_dir.path }}"
+                state: absent
+
+            - name: Remove client directory
+              ansible.builtin.file:
+                path: "{{ client_dir.path }}"
+                state: absent
+              delegate_to: vm2
+              when: client_dir.path is defined

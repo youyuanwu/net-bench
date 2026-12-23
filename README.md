@@ -98,6 +98,44 @@ implicitly add TCP. Discovery noise can miss a peak; use exhaustive sampling
 when every load needs a median. Before exclusions, the default full echo
 grid needs at most 152 samples instead of 288.
 
+## Fixed rates and loaded latency
+
+Use `--rate` for echo or HTTP/1.1. Each positive integer is the **total**
+offered requests per second for one client, split evenly across its
+connections. The client measures latency from the scheduled issue time,
+so delays accumulate when it falls behind. Without `--rate`, the usual
+closed-loop collection is unchanged. gRPC and two-stage peak discovery
+cannot be combined with `--rate`.
+
+```sh
+# Compare client CPU cost at one target across TCP and native RDMA.
+just bench collect --profile smoke --workload echo,http1 --connections 2 \
+    --flavor tcp,rdma --rate 1000
+# Sweep offered load at a fixed per-connection queue capacity.
+just bench collect --profile smoke --flavor tcp,rdma,fabric-busy \
+    --in-flight 4 --rate 1000,10000,100000
+```
+
+Each rate is measured at every eligible load in the selected profile.
+Paced echo defaults to a single `--in-flight 64` capacity per connection
+instead of the profile's depth sweep. Override it with `--in-flight` to
+fit the expected per-connection rate times latency. HTTP/1.1 stays at
+depth one. A low capacity can limit achieved throughput.
+
+- **One rate: matched throughput.** The report compares client CPU us/op and
+  average cores (`cpu_seconds / duration_secs`) only when median throughput
+  is within 95% to 105% of target, inclusive. Only repeats within that
+  range contribute to matched CPU medians. With no qualifying repeats,
+  both costs are `n/a`, even if opposite misses average to the target.
+- **Multiple rates: loaded latency.** Compare achieved rates and p50, p99
+  and p99.9 latency at each target. CPU and latency here include all
+  repeats, not just the ones that sustained the rate.
+
+Both reports flag `unsustained` and `above target` throughput and count
+qualifying repeats. A missed rate is a measured outcome, not a failed
+request. The CSV retains unfiltered CPU medians and includes separate
+`matched_cpu_us_per_op` and `matched_cores` columns for one-rate runs.
+
 ## Hardware preflight
 
 Profile counts above are **before exclusions**. `--dry-run` remains fully
@@ -131,6 +169,35 @@ excluded, collection writes the exclusion report and exits unsuccessfully.
 An unexpected runtime failure still stops collection and retains the logs;
 it is not converted to a preflight exclusion.
 
+## Debug one load
+
+`just bench run` uses Ansible for a single remote measurement. It defaults
+to `rdma` echo and smoke timing (1 s warmup, 3 s measured). Choose one
+value per load option, including `--rate` if pacing. Use `collect` for
+sweeps and repeats; its remote runner remains direct SSH.
+
+```sh
+just bench run --flavor rdma-shared-fd --workload grpc --connections 4 \
+    --rust-log 'info,rdma_io=debug' --save-logs
+just bench run --flavor fabric-busy --preflight
+just bench run --runner ssh --flavor tcp --workload http1 --rate 1000
+just bench run --local --flavor tcp --dry-run
+```
+
+The same preflight, explicit provider selection, result checks and offline
+reports apply. `--rust-log` sets `RUST_LOG` on both endpoints (default
+`info`); the plan records the filter and runner. `--save-logs` keeps both
+logs on success. Failed runs preserve available diagnostics regardless of
+that flag. Verbose tracing can distort measurements.
+
+Ansible waits for the listening log message without consuming a connection.
+It requests graceful shutdown for native servers and waits for libfabric
+to finish its connection cohort. The playbook enables SSH pipelining to
+fit libfabric's five-second accept timeout. A slow controller link can
+still miss that window; `--runner ssh` runs the same load directly.
+If the controller disconnects, Ansible jobs are bounded by remote timeouts;
+direct SSH supervisors cancel on stdin EOF.
+
 ## Two-host SSH
 
 Without `--local`, collection uses prepared Linux hosts `vm1` (server) and
@@ -147,7 +214,7 @@ just bench collect --flavor fabric --server-device rxe0 --client-device rxe0
 ```
 
 The default inventory is `build/inventory.json`. `--inventory` overrides it
-for collection. `just deploy` builds locally, installs runtime packages on
+for `run` and `collect`. `just deploy` builds locally, installs runtime packages on
 the Ubuntu VMs with Ansible privilege escalation, copies role-specific
 binaries to `~/bin`, and sets up a self-signed test certificate. The private
 key stays on `vm1`. Use hosts compatible with the controller's binaries.
@@ -155,6 +222,58 @@ Deployment does not provision VMs or configure RDMA. For libfabric, the
 per-role device flags override inventory `libfabric_device`. Otherwise the
 planner matches the server address and client route to active RDMA links.
 SSH does not change host CPU affinity.
+
+### Azure Boost Guest RDMA
+
+For a new pair, install the Azure CLI with Bicep, sign in with `az login`,
+verify `az account show`, and check regional [Guest RDMA size support](https://learn.microsoft.com/azure/virtual-network/guest-rdma)
+and quota. Use a dedicated resource group. The [template](infra/azure/main.bicep)
+creates two Ubuntu 26.04 LTS VMs on one subnet, with accelerated networking
+and Guest RDMA on each Ethernet NIC. Static public IPs are for SSH only.
+The inbound SSH rule requires your controller's public IP or CIDR.
+
+```sh
+export AZURE_RESOURCE_GROUP=net-bench-rg
+export AZURE_LOCATION=uksouth
+export AZURE_SSH_SOURCE='<controller-public-IP>/32'
+just azure-group       # skip if the dedicated group exists
+just azure-validate    # provider validation only
+just azure-deploy      # creates billable resources and refreshes inventory
+```
+
+The default `AZURE_VM_SIZE` is `Standard_F1als_v7` for both endpoints.
+Set `AZURE_CLIENT_SIZE` for a different client size. `AZURE_NAME_PREFIX`
+defaults to `rdma`, `AZURE_ADMIN_USER` to `azureuser`, and `AZURE_SSH_KEY`
+to `~/.ssh/id_ed25519` (private key path; only its `.pub` is sent to Azure).
+Older Bicep catalogs warn `BCP081` for the `2026-07-01` NIC API; check the
+provider validation result. Redeployment is not an OS upgrade. VMs,
+disks and IPs may continue to incur charges; manage teardown separately.
+
+For **existing** pairs using the same naming scheme, skip deployment.
+Set `AZURE_RESOURCE_GROUP` and any prefix or login overrides, then run:
+
+```sh
+unset ANSIBLE_INVENTORY           # use this checkout's build/inventory.json
+just inventory-refresh            # read-only Azure queries
+just prepare-rdma                 # install verbs/RDMA-CM tools and check memlock
+just rping-test                   # ten validated exchanges on the private addresses
+just deploy                       # install the benchmark endpoints
+just bench collect --profile smoke --preflight
+```
+
+The [generator](infra/azure/inventory.py) checks that `<prefix>-nic-0` and
+`-nic-1` are attached to the matching VMs, both NIC flags are enabled, and
+each has one IP configuration. It maps VM 0 to `vm1` (server) and VM 1 to
+`vm2` (client), using the attached public IP for SSH and the private IP
+for benchmarks. It replaces the ignored inventory only after both checks
+succeed. Refresh after changing hosts. `ANSIBLE_INVENTORY` still overrides
+the generated file for deployment, preparation, testing and benchmarks.
+
+`prepare-rdma` requires privilege escalation and hardware RDMA, not RXE.
+It raises the login's locked-memory limit to one eighth of RAM if lower,
+reconnects and verifies the effective allowance and active route device.
+This avoids exhausting Ubuntu's default 8 MiB during queue setup. Neither
+preparation nor testing reboots the VMs.
 
 ### Azure MANA smoke checks
 
@@ -206,7 +325,8 @@ Each timestamped directory under `build/bench` (or `--output`) contains:
   hashes. On Ubuntu MANA hosts this includes verbs package versions and the
   selected provider filename and SHA-256. RDMA runs record the probed limits.
   Redeploy after updates.
-- `results/` and `logs/`: validated per-repeat JSON and endpoint logs.
+- `results/` and `logs/`: validated per-repeat JSON and endpoint logs
+  (successful `run` logs require `--save-logs`).
   Failed attempts go to `failures/` and never enter a median.
 - `shortlist.json` (two-stage only): zero-based eligible point indices
   selected after discovery. Resume and reporting verify the selection

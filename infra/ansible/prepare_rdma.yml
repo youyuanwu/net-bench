@@ -1,0 +1,73 @@
+---
+- name: Prepare Ubuntu hosts with hardware RDMA
+  hosts: vm1:vm2
+  gather_facts: false
+  any_errors_fatal: true
+  tasks:
+    - name: Install hardware verbs and RDMA-CM tools
+      become: true
+      ansible.builtin.apt:
+        name: [rdma-core, rdmacm-utils, ibverbs-providers, ibverbs-utils, iproute2]
+        state: present
+        update_cache: "{{ not ansible_check_mode }}"
+        cache_valid_time: 3600
+      register: packages
+
+    - name: Inspect login limits and calculate one eighth of RAM in KiB
+      ansible.builtin.shell: |
+        set -e
+        id -un
+        ulimit -l
+        ulimit -Hl
+        awk '/^MemTotal:/ {print int($2 / 8)}' /proc/meminfo
+      register: limits
+      changed_when: false
+      check_mode: false
+
+    - name: Raise only the benchmark login's insufficient memlock limits
+      become: true
+      vars:
+        login: "{{ limits.stdout_lines[0] }}"
+        soft: "{{ limits.stdout_lines[1] }}"
+        hard: "{{ limits.stdout_lines[2] }}"
+        target: "{{ limits.stdout_lines[3] | int }}"
+      ansible.builtin.copy:
+        dest: /etc/security/limits.d/99-net-bench-memlock.conf
+        owner: root
+        group: root
+        mode: '0644'
+        content: |
+          {{ login }} soft memlock {{ target }}
+          {% if hard != 'unlimited' and (hard | int) < (target | int) %}
+          {{ login }} hard memlock {{ target }}
+          {% endif %}
+      when: soft != 'unlimited' and (soft | int) < (target | int)
+      register: memlock
+
+    - name: Reconnect so PAM applies the login limits
+      ansible.builtin.meta: reset_connection
+
+    - name: Probe the active device on the benchmark route as the login user
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - "{{ lookup('ansible.builtin.file', playbook_dir + '/../../bench/probe.py') }}"
+          - "{{ hostvars['vm1'].rdma_ip }}"
+          - rdma
+      environment:
+        BENCH_MANA_FIX: '0'
+      register: probe
+      changed_when: false
+      check_mode: false
+      when: not ansible_check_mode or not (packages.changed or memlock.changed)
+
+    - name: Require a usable device and effective memlock after login
+      vars:
+        facts: "{{ probe.stdout | from_json }}"
+      ansible.builtin.assert:
+        that:
+          - facts.device in facts.devices
+          - facts.memlock_bytes == -1 or facts.memlock_bytes >= (limits.stdout_lines[3] | int) * 1024
+        success_msg: "{{ facts.device }}; memlock {{ facts.memlock_bytes }} bytes"
+      when: probe is not skipped

@@ -93,6 +93,118 @@ class FlavorTests(unittest.TestCase):
                 self.assertTrue(execute.call_args.args[1]["mana_rearm_fix"])
 
 
+class SingleRunTests(unittest.TestCase):
+    def test_single_load_uses_smoke_defaults_and_preserves_runner_selection(self):
+        with patch.object(collect, "execute") as execute:
+            for options, runner in (([], "ansible"), (["--runner", "ssh"], "ssh"), (["--local"], "local")):
+                cli.main(["run", *options, "--rate", "1000", "--rust-log", "debug", "--save-logs"])
+                _, settings, (point,) = execute.call_args.args
+                self.assertEqual(settings["runner"], runner)
+                self.assertEqual(settings["rust_log"], "debug")
+                self.assertTrue(settings["save_logs"])
+                self.assertEqual(settings["repeats"], 1)
+                self.assertEqual([point], plan("--profile", "smoke", "--flavor", "rdma", "--rate", "1000")[1])
+            cli.main(["collect"])
+            self.assertEqual(execute.call_args.args[1]["runner"], "ssh")
+
+    def test_single_load_rejects_sweeps_before_preflight(self):
+        with patch.object(collect, "prepare") as prepare:
+            for key, values in (("flavor", "tcp,rdma"), ("workload", "echo,http1"),
+                                ("connections", "1,4"), ("rate", "100,200")):
+                with self.assertRaisesRegex(ValueError, "use collect"):
+                    cli.main(["run", "--preflight", "--" + key, values])
+            prepare.assert_not_called()
+
+
+class OfferedRateTests(unittest.TestCase):
+    def test_rates_are_aggregate_and_client_only(self):
+        _, points = plan("--profile", "smoke", "--workload", "echo,http1", "--flavor", "tcp,rdma",
+                         "--connections", "4", "--rate", "500,1000,500")
+        self.assertEqual(len(points), 8)
+        self.assertEqual([(p["workload"], p["in_flight"], p["target_rps"]) for p in points[::2]],
+                         [("echo", 64, 500), ("echo", 64, 1000), ("http1", 1, 500), ("http1", 1, 1000)])
+        for p in points:
+            self.assertNotIn("--target-rps", grid.endpoint_args(p))
+            self.assertEqual(grid.client_args(p)[-2:], ["--target-rps", str(p["target_rps"])])
+        _, (fabric,) = plan("--profile", "smoke", "--flavor", "fabric", "--rate", "50", "--in-flight", "4")
+        self.assertEqual(fabric["in_flight"], 4)
+        self.assertIn("target=50", report.exclusion(dict(point=fabric, role="client",
+                                                        kind="capacity", reason="test")))
+
+    def test_invalid_combinations_fail_before_discovery(self):
+        with patch.object(collect, "prepare") as prepare:
+            for flags in (["--workload", "echo,grpc"], ["--sampling", "two-stage"]):
+                with self.assertRaisesRegex(ValueError, "--rate"):
+                    cli.main(["collect", "--rate", "100", "--preflight", *flags])
+            prepare.assert_not_called()
+
+    def test_target_and_open_loop_metrics_are_required_before_archiving(self):
+        _, (point,) = plan("--profile", "smoke", "--flavor", "tcp", "--rate", "100")
+        data = dict(point, payload_bytes=64, duration_secs=3, errors=0, total_requests=300,
+                    throughput_rps=100, cpu_seconds=0.3, cpu_us_per_op=1000, peak_rss_kb=1024,
+                    latency_us=dict(p50=1, p99=2, p999=3))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "sample.json"
+            for changes, key in [({"target_rps": 99}, "target_rps"), ({"cpu_seconds": -1}, "cpu_seconds"),
+                                 ({"latency_us": dict(p50=1, p99=2)}, "p999")]:
+                collect.save(path, {**data, **changes})
+                with self.assertRaisesRegex(ValueError, key):
+                    report.read_sample(path, point, archived=False)
+
+    def test_matched_cost_uses_only_in_range_repeats_including_boundaries(self):
+        for rate, status in [(0.949, "unsustained"), (0.95, "matched"),
+                             (1.05, "matched"), (1.051, "above target")]:
+            self.assertEqual(report.rate_status(rate, 1), status)
+
+        settings, (point,) = plan("--profile", "smoke", "--flavor", "tcp", "--rate", "100", "--repeats", "3")
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            root = Path(tmp)
+            (root / "results").mkdir()
+            collect.save(root / "plan.json", dict(settings=settings, points=[point], revisions={}))
+
+            def render(rates):
+                for n, rate in enumerate(rates, 1):
+                    collect.save(root / "results" / f"00000-{n}.json", dict(
+                        point, payload_bytes=64, duration_secs=3, errors=0, total_requests=rate * 3,
+                        throughput_rps=rate, cpu_seconds=0.3 * n, cpu_us_per_op=n * 10, peak_rss_kb=1024,
+                        latency_us=dict(p50=1, p99=2, p999=n + 2)))
+                report.generate(root)
+                with (root / "summary.csv").open() as f:
+                    return next(csv.DictReader(f)), (root / "report.md").read_text()
+
+            row, text = render([95, 105, 50])
+            self.assertEqual(row["cpu_us_per_op"], "20")
+            self.assertEqual(float(row["matched_cpu_us_per_op"]), 15)
+            self.assertAlmostEqual(float(row["matched_cores"]), 0.15)
+            self.assertIn("matched | 2/3 | 1.0 | 2.0 | 4.0 | 15.000 | 0.150", text)
+            row, text = render([90, 94, 100])
+            self.assertEqual(row["matched_cores"], "")
+            self.assertIn("unsustained | 1/3", text)
+            self.assertIn("| n/a | n/a |", text)
+            settings["repeats"] = 2
+            collect.save(root / "plan.json", dict(settings=settings, points=[point], revisions={}))
+            row, text = render([90, 110])
+            self.assertEqual(row["rate_status"], "mixed misses")
+            self.assertIn("| n/a | n/a |", text)
+
+    def test_loaded_latency_keeps_missed_rate_costs_separate(self):
+        settings, points = plan("--profile", "smoke", "--flavor", "tcp", "--rate", "100,200")
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            root = Path(tmp)
+            (root / "results").mkdir()
+            collect.save(root / "plan.json", dict(settings=settings, points=points, revisions={}))
+            for index, point in enumerate(points):
+                collect.save(root / "results" / f"{index:05d}-1.json", dict(
+                    point, payload_bytes=64, duration_secs=3, errors=0, total_requests=330,
+                    throughput_rps=110, cpu_seconds=0.3, cpu_us_per_op=10, peak_rss_kb=1024,
+                    latency_us=dict(p50=1, p99=2, p999=3)))
+            report.generate(root)
+            text = (root / "report.md").read_text()
+            self.assertIn("100 | 110.00 | above target", text)
+            self.assertIn("200 | 110.00 | unsustained", text)
+            self.assertEqual(text.count("| 3.0 | 10.000 | 0.100 |"), 2)
+
+
 class TwoStageTests(unittest.TestCase):
     def test_stable_ties_and_separate_workloads_without_tcp(self):
         _, points = plan("--profile", "smoke", "--sampling", "two-stage", "--repeats", "3",

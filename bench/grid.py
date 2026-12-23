@@ -47,7 +47,22 @@ PROFILES = {
 def plan(args):
     settings = {key: getattr(args, key) if getattr(args, key) is not None else default
                 for key, default in PROFILES[args.profile].items()}
-    settings.update(profile=args.profile, threads=args.threads, runner="local" if args.local else "ssh")
+    settings.update(profile=args.profile, threads=args.threads, runner="local" if args.local else args.runner)
+    if args.command == "run":
+        for key in ("flavor", "workload", "payload", "connections", "in_flight", "rate"):
+            if len(getattr(args, key) or []) > 1:
+                raise ValueError(f"run accepts one --{key.replace('_', '-')}; use collect for sweeps")
+        settings.update(profile="single", rust_log=args.rust_log, save_logs=args.save_logs)
+    if args.rate:
+        if "grpc" in args.workload:
+            raise ValueError("--rate supports echo and http1 only")
+        if args.sampling == "two-stage":
+            raise ValueError("--rate cannot be combined with two-stage peak sampling")
+        if any(rate > 2**53 for rate in args.rate):
+            raise ValueError("--rate exceeds the exact integer range of the client report")
+        settings["rates"] = args.rate
+        if args.in_flight is None:
+            settings["in_flight"] = [64] if "echo" in args.workload else [1]
     if args.sampling == "two-stage":
         if settings["repeats"] < 2:
             raise ValueError("two-stage sampling requires --repeats >= 2, including discovery")
@@ -60,8 +75,8 @@ def plan(args):
             if args.in_flight is not None and args.in_flight != [1]:
                 raise ValueError("http1 requires --in-flight 1")
             depths = [1]
-        for size, count, depth, name in product(settings["payload"], settings["connections"],
-                                                 depths, flavors):
+        for size, count, depth, rate, name in product(settings["payload"], settings["connections"],
+                                                      depths, args.rate or [None], flavors):
             flavor = FLAVORS[name]
             if not flavor.supports(workload):
                 raise ValueError(f"{name} does not support {workload}")
@@ -73,6 +88,8 @@ def plan(args):
                          mode=modes[workload],
                          threads=args.threads, payload=size, connections=count, in_flight=depth,
                          warmup=settings["warmup"], duration=settings["duration"])
+            if rate is not None:
+                point["target_rps"] = rate
             if flavor.completion:
                 point["completion_mode"] = flavor.completion
             if flavor.backend == "rdma":
@@ -138,7 +155,10 @@ def endpoint_args(point):
 
 
 def client_args(point):
-    return ["--report", "json", "--warmup", str(point["warmup"]), "--duration", str(point["duration"])]
+    args = ["--report", "json", "--warmup", str(point["warmup"]), "--duration", str(point["duration"])]
+    if "target_rps" in point:
+        args.extend(["--target-rps", str(point["target_rps"])])
+    return args
 
 
 def client_timeout(point):
