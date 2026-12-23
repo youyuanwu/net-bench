@@ -21,7 +21,7 @@ TARGET = ROOT / "build/target"
 
 
 def build(families):
-    for repo in (ROOT / "rdma-io", ROOT / "libfabric-io"):
+    for repo in (ROOT / "rdma-io", ROOT / "libfabric-io", ROOT / "dpdk-net"):
         if not (repo / "Cargo.toml").is_file():
             raise ValueError(f"missing {repo.name}; run git submodule update --init --recursive")
     hashes = {}

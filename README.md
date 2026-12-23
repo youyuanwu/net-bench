@@ -3,8 +3,7 @@
 Compare network transports under the same load. Pick a **flavor** rather than
 combining backend, provider, polling and threading flags. The collector owns
 planning, execution and reports. The [Rust workspace](Cargo.toml) owns both
-endpoint pairs. The [dpdk-net](dpdk-net/README.md) submodule is a separate
-Rust workspace and is not yet used by the benchmarks.
+endpoint pairs and an optional [DPDK echo server](crates/dpdk-bench).
 
 See [benchmark results and methodology](docs/bench/README.md) for the
 historical Azure MANA and local RXE studies, how to read their tables,
@@ -42,7 +41,8 @@ Clippy with warnings treated as errors, and runs a one-second TCP echo smoke
 test on loopback for pushes and pull requests to `main`. No RDMA device is
 required.
 
-Cargo needs the `rdma-io` and `libfabric-io` submodules to resolve dependencies.
+Run `just init` to initialize all three submodules for Cargo dependency
+resolution. The DPDK SDK is not needed for the default workspace build.
 For benchmark measurements, build one package at a time to avoid enabling the
 other backend's dependency features. Only the selected backend needs its native
 development libraries.
@@ -57,6 +57,8 @@ cargo test --locked --release -j 2 --workspace
   native RDMA, rsocket and TCP, including the TLS gRPC and HTTP/1.1 workloads.
 - [libfabric-bench](crates/libfabric-bench) builds `libfabric-bench-{client,server}`
   for verbs echo. It owns the LocalSet and shared Tokio driver lifetimes.
+- [dpdk-bench](crates/dpdk-bench) builds `dpdk-bench-server` with the `dpdk`
+  feature. It uses the same raw TCP echo workload and kernel TCP client.
 - [bench-common](crates/bench-common) shares the stream echo loop, request
   schedule, histogram, client CPU/RSS sampler and measurement fields.
 
@@ -414,7 +416,7 @@ preparation nor testing reboots the VMs.
 
 ### Azure DPDK host preparation
 
-This prepares infrastructure only. There is no DPDK benchmark flavor yet.
+The DPDK server is launched manually; there is no collector flavor yet.
 Use the Azure CLI, SSH key and environment setup above, with a fresh resource
 group. Set `AZURE_VM_SIZE` explicitly for dual-NIC deployments; use
 `AZURE_CLIENT_SIZE` to override the client size.
@@ -439,6 +441,42 @@ kernel drivers bound. Only `vm1` gets DPDK 25.11 and a reservation of at least
 1024 free 2 MiB hugepages (2 GiB by default; set `dpdk_hugepages` in inventory
 to adjust). Rerun after reboot. `vm2` uses kernel TCP. The checks do not start
 a poll mode driver or certify hardware performance.
+
+### DPDK TCP echo
+
+Build on a Linux host matching the server's architecture and DPDK packages.
+On Ubuntu 26.04 with updates, install `libdpdk-dev`, `libjitterentropy3-dev`,
+`pkgconf` and `libclang-dev` as described in [dpdk-net](dpdk-net/README.md).
+The server uses the production DPDK crates, not the upstream HTTP benchmarks.
+
+```sh
+just build-dpdk
+just test-dpdk   # virtual ring, no PCI access, hugepages or root required
+cargo build --locked --release -p rdma-io-bench --bin rdma-bench-client
+```
+
+Copy the release binaries from `build/target/release` to their respective
+hosts. For `vm1`, use only the dedicated data VF's PCI address and lowercase
+MAC reported by `just prepare-dpdk`. Never select the SSH interface. Use the
+data subnet's gateway and one allowed CPU ID per queue, separated by commas.
+
+```sh
+# vm1, with the privileges required for the data VF and hugepages
+./dpdk-bench-server --bind "$DATA_IP:50051" --gateway 10.0.2.1 \
+    --pci "$DATA_PCI" --mac "$DATA_MAC" --cores 0 --poll-mode busy
+
+# vm2, after the server reports that all queues are listening
+./rdma-bench-client --connect "$DATA_IP:50051" --mode echo --transport tcp \
+    --threads 1 --connections 1 --payload 64 --in-flight 1 \
+    --warmup 1 --duration 3 --report json
+```
+
+`DATA_IP` is the server's private secondary address on both hosts. Stop the
+server with SIGINT or SIGTERM after the client exits. Multiple queues require
+RSS. `--poll-mode interrupt` and `--poll-mode adaptive` require independent RX
+interrupts per queue. Adaptive mode defaults to 64 idle turns before arming
+interrupts; override with `--idle-poll-threshold`. The client reports `tcp`
+because it uses the kernel TCP stack; record the server configuration separately.
 
 ### Azure MANA smoke checks
 

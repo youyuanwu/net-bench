@@ -55,6 +55,12 @@ rping-test:
 build:
     python3 bench/cli.py build
 
+build-dpdk:
+    cargo build --locked --release -p dpdk-net-bench --features dpdk
+
+test-dpdk:
+    cargo test --locked --release -p dpdk-net-bench --features dpdk
+
 deploy: build
     ansible-playbook -i {{quote(inventory)}} infra/ansible/deploy.yml
 
