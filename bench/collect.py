@@ -149,7 +149,7 @@ def execute(args, settings, points):
         report.generate(directory)
         raise ValueError("all requested points excluded by hardware preflight")
     if args.local:
-        measure = local.launcher(TARGET / "release", hosts, settings.get("rust_log"))
+        measure = local.launcher(TARGET / "release", hosts, settings["rust_log"])
     else:
         mana_sha256 = hosts["vm1"]["mana"]["sha256"] if args.mana_rearm_fix else None
         if settings["runner"] == "ansible":

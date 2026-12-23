@@ -64,15 +64,13 @@ def listening(server, log, ip):
     raise RuntimeError(f"server exited {server.returncode} during startup")
 
 
-def launcher(binaries, env, rust_log=None):
+def launcher(binaries, env, rust_log):
     def measure(point, directory):
         common = grid.endpoint_args(point)
         family = grid.binary_family(point)
         fabric = family == "libfabric"
         tcp = point["backend"] == "tcp"
-        child_env = os.environ.copy()
-        if rust_log is not None:
-            child_env["RUST_LOG"] = rust_log
+        child_env = dict(os.environ, RUST_LOG=rust_log)
         if fabric:
             common.extend(["--device", env["device"]])
             child_env.setdefault("FI_MR_CACHE_MONITOR", "disabled")

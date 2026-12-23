@@ -95,6 +95,10 @@ def endpoint_problem(point, host, client, local):
                        ("max_cq", qps, caps["max_cq"]), ("max_cqe", entries, caps["max_cqe"])])
         if transport == "read-ring":
             regions = [FRAME, 8]
+            if "FI_MR_LOCAL" in info["mr_mode"]:
+                # DEPTH - 1 one-byte notifications, a READ sample and at least
+                # one reusable WRITE slot. Additional WRITEs are allocated lazily.
+                regions.extend([1] * (required - 1) + [4, point["ring_max_msg"]])
         elif transport == "credit-ring":
             regions = [queue * FRAME + 1] + [FRAME] * queue
         elif "FI_MR_LOCAL" in info["mr_mode"]:

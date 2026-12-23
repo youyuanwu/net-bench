@@ -81,6 +81,8 @@ def plan(args):
     settings = {key: getattr(args, key) if getattr(args, key) is not None else default
                 for key, default in PROFILES[args.profile].items()}
     settings.update(profile=args.profile, threads=args.threads, runner="local" if args.local else args.runner)
+    if args.local:
+        settings["rust_log"] = args.rust_log
     requested = args.flavor
     if args.command == "run":
         for key in ("flavor", "workload", "payload", "connections", "in_flight", "rate"):
@@ -99,6 +101,13 @@ def plan(args):
             raise ValueError("--rate cannot be combined with two-stage peak sampling")
         if any(rate > 2**53 for rate in args.rate):
             raise ValueError("--rate exceeds the exact integer range of the client report")
+        # Each connection issues sequence n at n * connections / rate, starting at zero.
+        warmup, duration = settings["warmup"], settings["duration"]
+        for count, rate in product(settings["connections"], args.rate):
+            first = (warmup * rate + count - 1) // count
+            if first * count >= (warmup + duration) * rate:
+                raise ValueError(f"--rate {rate} with {count} connections schedules no requests in "
+                                 f"the measurement window [{warmup}, {warmup + duration}) seconds")
         settings["rates"] = args.rate
         if args.in_flight is None:
             settings["in_flight"] = [64] if "echo" in args.workload else [1]
@@ -135,12 +144,22 @@ def plan(args):
                 point["api_version"] = "v3"
             if flavor.backend == "libfabric":
                 point["provider"] = "verbs"
-            if flavor.transport == "read-ring":
+            if (args.native_ring_sizing == "adaptive" and flavor.backend == "rdma"
+                    and flavor.transport in ("read-ring", "credit-ring")):
+                limit = max(4096, size + (0 if workload == "echo" else 1024))
+                if limit > 16384:
+                    raise ValueError(f"adaptive native ring message size {limit} exceeds 16384 bytes")
+                queue = max(16, 2 * depth) if flavor.transport == "read-ring" else 7
+                point.update(ring_max_msg=limit, ring_queue_depth=queue)
+                settings["native_ring_sizing"] = args.native_ring_sizing
+            elif flavor.transport == "read-ring":
                 point.update(ring_max_msg=4096, ring_queue_depth=43)
             elif flavor.transport == "credit-ring":
                 size_limit, slots = (65536, 8) if flavor.backend == "libfabric" else (4096, 7)
                 point.update(ring_max_msg=size_limit, ring_queue_depth=slots)
             points.append(point)
+    if args.native_ring_sizing == "adaptive" and "native_ring_sizing" not in settings:
+        raise ValueError("--native-ring-sizing adaptive requires a native read-ring or credit-ring flavor")
     return settings, points
 
 

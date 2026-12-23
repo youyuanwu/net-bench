@@ -2,6 +2,7 @@ import contextlib
 import csv
 import io
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -24,6 +25,16 @@ def plan(*args):
 
 
 class FlavorTests(unittest.TestCase):
+    def test_adaptive_sizing_changes_only_native_rings_and_obeys_the_size_limit(self):
+        _, points = plan("--profile", "smoke", "--flavor", "rdma,rdma-credit,fabric",
+                         "--payload", "8192", "--in-flight", "32", "--native-ring-sizing", "adaptive")
+        self.assertEqual([(p["ring_max_msg"], p["ring_queue_depth"]) for p in points],
+                         [(8192, 64), (8192, 7), (4096, 43)])
+        with self.assertRaisesRegex(ValueError, "16384"):
+            plan("--flavor", "rdma", "--workload", "grpc", "--payload", "16384", "--native-ring-sizing", "adaptive")
+        with self.assertRaisesRegex(ValueError, "requires a native"):
+            plan("--flavor", "fabric", "--native-ring-sizing", "adaptive")
+
     def test_profiles_compare_only_primary_flavors_at_matching_loads(self):
         for profile, count in (("smoke", 4), ("standard", 48), ("full", 96)):
             settings, points = plan("--profile", profile, "--threads", "4")
@@ -131,6 +142,18 @@ class SingleRunTests(unittest.TestCase):
 
 
 class OfferedRateTests(unittest.TestCase):
+    def test_schedule_must_have_an_issue_time_in_the_half_open_measurement_window(self):
+        with patch.object(collect, "prepare") as prepare:
+            for rates in ("1", "16,4"):
+                with self.assertRaisesRegex(ValueError, "schedules no requests"):
+                    cli.main(["collect", "--preflight", "--profile", "smoke", "--flavor", "rdma",
+                              "--connections", "1,16", "--rate", rates])
+            prepare.assert_not_called()
+        for warmup, rate in (("0", "1"), ("1", "5"), ("4", "4")):
+            _, points = plan("--profile", "smoke", "--flavor", "tcp", "--workload", "echo,http1",
+                             "--connections", "16", "--rate", rate, "--warmup", warmup)
+            self.assertEqual(len(points), 2)
+
     def test_rates_are_aggregate_and_client_only(self):
         _, points = plan("--profile", "smoke", "--workload", "echo,http1", "--flavor", "tcp,rdma",
                          "--connections", "4", "--rate", "500,1000,500")
@@ -381,6 +404,40 @@ class PreflightTests(unittest.TestCase):
         self.assertEqual([item["kind"] for item in excluded], ["pair", "capacity"])
         self.assertIn("matching rdma-shared-fd excluded", excluded[0]["reason"])
 
+    def test_adaptive_http1_uses_effective_pipeline_for_paired_cq_admission(self):
+        args = ("--profile", "smoke", "--workload", "http1", "--connections", "64",
+                "--comparison", "fd-compare", "--flavor", "rdma", "--payload", "64,8192")
+        _, defaults = plan(*args)
+        self.assertFalse(preflight.partition(defaults, self.hosts, False, paired=True)[0])
+        _, adaptive = plan(*args, "--native-ring-sizing", "adaptive")
+        self.assertEqual(preflight.partition(adaptive, self.hosts, False, paired=True), (adaptive, []))
+        for point in adaptive:
+            args = grid.endpoint_args(point)
+            self.assertEqual(args[args.index("--ring-max-msg") + 1], "4096" if point["payload"] == 64 else "9216")
+            self.assertEqual(args[args.index("--ring-queue-depth") + 1], "16")
+
+    def test_libfabric_read_ring_counts_registered_notification_sample_and_write_slots(self):
+        info = dict(tx=128, rx=128, threading="FI_THREAD_SAFE", max_msg_size=65536, cq_data_size=4,
+                    order=["FI_ORDER_SAS", "FI_ORDER_WAW", "FI_ORDER_WAS", "FI_ORDER_SAW"],
+                    caps=["FI_RMA", "FI_READ", "FI_WRITE", "FI_REMOTE_READ", "FI_REMOTE_WRITE"],
+                    protocol="FI_PROTO_RDMA_CM_IB_RC", max_order_waw_size=65536, posted=True,
+                    mr_mode=["FI_MR_VIRT_ADDR", "FI_MR_LOCAL"])
+        for host in self.hosts.values():
+            host["limits"]["devices"]["nic"]["fabric"] = info
+        _, points = plan("--profile", "smoke", "--flavor", "fabric-busy", "--connections", "1,170,171,192")
+        for point in points:
+            point.update(server_device="nic", client_device="nic")
+        allowed, excluded = preflight.partition(points, self.hosts, False)
+        self.assertEqual(allowed, points[:2])
+        self.assertIn("max_mr: need 9216, limit 8192", excluded[-1]["reason"])
+        client = self.hosts["vm2"]["limits"]
+        client["memlock_bytes"] = 65536 + 8 + 44 + 4 + 4096
+        self.assertEqual(preflight.partition(points[:1], self.hosts, False), (points[:1], []))
+        client["memlock_bytes"] -= 1
+        self.assertIn("memlock", preflight.partition(points[:1], self.hosts, False)[1][0]["reason"])
+        info["mr_mode"].remove("FI_MR_LOCAL")
+        self.assertEqual(preflight.partition(points[:1], self.hosts, False), (points[:1], []))
+
     def test_client_headroom_and_registered_memory_are_per_endpoint(self):
         _, points = plan("--profile", "smoke", "--flavor", "rdma-send,tcp", "--in-flight", "4")
         client = self.hosts["vm2"]["limits"]
@@ -423,7 +480,7 @@ class PreflightTests(unittest.TestCase):
     def test_libfabric_domain_and_queue_depth_apply_to_the_selected_host(self):
         info = probe.fabric_limits("""fi_info:
     caps: [ FI_RMA, FI_READ, FI_WRITE, FI_REMOTE_READ, FI_REMOTE_WRITE ]
-    mode: [ FI_RX_CQ_DATA ]
+    mode: [ FI_RX_CQ_DATA, FI_LOCAL_MR ]
     fi_tx_attr:
         msg_order: [ FI_ORDER_SAS, FI_ORDER_WAW, FI_ORDER_WAS, FI_ORDER_SAW ]
         size: 45
@@ -440,6 +497,7 @@ class PreflightTests(unittest.TestCase):
         threading: FI_THREAD_SAFE
         mr_mode: [ FI_MR_VIRT_ADDR ]
 """)
+        self.assertIn("FI_MR_LOCAL", info["mr_mode"])
         _, points = plan("--profile", "smoke", "--flavor", "fabric,fabric-credit")
         for point in points:
             point.update(server_device="nic", client_device="other")
@@ -536,6 +594,42 @@ class BaselineTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "errors"):
             self.compare(current, baseline)
         self.assertFalse((current / "comparison.csv").exists())
+
+    def test_excluded_binary_drift_is_ignored_but_required_hashes_and_libraries_are_checked(self):
+        baseline = self.archive("before", {1: [100]})
+        current = self.archive("after", {1: [100]})
+        for root in (baseline, current):
+            path = root / "plan.json"
+            config = json.loads(path.read_text())
+            config["settings"]["runner"] = "ssh"
+            collect.save(path, config)
+            env = {vm: {"sha256": {f"rdma-bench-{role}": "native", f"libfabric-bench-{role}": root.name,
+                                   "libfabric.so.1": "runtime"}}
+                   for vm, role in (("vm1", "server"), ("vm2", "client"))}
+            collect.save(root / "environment.json", env)
+        self.assertEqual(len(self.compare(current, baseline)), 1)
+        env["vm2"]["sha256"]["libfabric.so.1"] = "changed"
+        collect.save(current / "environment.json", env)
+        with self.assertRaisesRegex(ValueError, "environment"):
+            self.compare(current, baseline)
+        del env["vm2"]["sha256"]["rdma-bench-client"]
+        collect.save(current / "environment.json", env)
+        with self.assertRaisesRegex(ValueError, "missing hash for rdma-bench-client"):
+            self.compare(current, baseline)
+
+    def test_local_comparison_requires_matching_recorded_log_filters(self):
+        with patch.dict(os.environ, RUST_LOG="warn"):
+            baseline = self.archive("before", {1: [100]})
+        with patch.dict(os.environ, RUST_LOG="trace"):
+            current = self.archive("after", {1: [100]})
+        with self.assertRaisesRegex(ValueError, "logging"):
+            self.compare(current, baseline)
+        path = baseline / "plan.json"
+        config = json.loads(path.read_text())
+        del config["settings"]["rust_log"]
+        collect.save(path, config)
+        with self.assertRaisesRegex(ValueError, "no recorded RUST_LOG"):
+            self.compare(current, baseline)
 
     def test_two_stage_only_compares_the_confirmation_intersection(self):
         baseline = self.archive("before", {1: [300, 300], 2: [200, 200], 3: [100, 100]}, "--sampling", "two-stage")

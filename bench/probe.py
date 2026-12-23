@@ -42,13 +42,16 @@ def fabric_limits(text):
         return set(re.findall(r"FI_\w+", field(section, name)))
 
     tx, rx = "fi_tx_attr", "fi_rx_attr"
+    mr_mode = flags("fi_domain_attr", "mr_mode")
+    if "FI_LOCAL_MR" in flags("", "mode"):
+        mr_mode.add("FI_MR_LOCAL")
     return dict(tx=int(field(tx, "size")), rx=int(field(rx, "size")),
                 protocol=field("fi_ep_attr", "protocol"),
                 max_msg_size=int(field("fi_ep_attr", "max_msg_size")),
                 max_order_waw_size=int(field("fi_ep_attr", "max_order_waw_size")),
                 threading=field("fi_domain_attr", "threading"),
                 cq_data_size=int(field("fi_domain_attr", "cq_data_size")),
-                mr_mode=sorted(flags("fi_domain_attr", "mr_mode")),
+                mr_mode=sorted(mr_mode),
                 caps=sorted(flags("", "caps")),
                 posted="FI_RX_CQ_DATA" in (flags("", "mode") | flags(rx, "mode")),
                 order=sorted(flags(tx, "msg_order") & flags(rx, "msg_order")))

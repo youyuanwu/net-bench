@@ -191,14 +191,17 @@ def comparison_input(directory):
     if not isinstance(env, dict):
         raise ValueError(f"{directory}: invalid environment")
     runner = settings["runner"]
+    if runner == "local" and not isinstance(settings.get("rust_log"), str):
+        raise ValueError(f"{directory}: local archive has no recorded RUST_LOG filter for comparison")
     families = {grid.binary_family(point) for point in plan["points"]}
     for name, role in (("vm1", "server"), ("vm2", "client")):
         host = env if runner == "local" else env.get(name)
         if not isinstance(host, dict) or not isinstance(host.get("sha256"), dict):
             raise ValueError(f"{directory}: missing {role} environment or hashes")
-        for family in families:
+        for family in ("rdma", "libfabric"):
             binary = f"{family}-bench-{role}"
-            if not host["sha256"].pop(binary, None):
+            digest = host["sha256"].pop(binary, None)
+            if family in families and not digest:
                 raise ValueError(f"{directory}: missing hash for {binary}")
     context = (runner, settings.get("mana_rearm_fix", False), settings.get("rust_log", "info"), env)
     indexed = {}
@@ -288,6 +291,9 @@ def generate(directory):
     if settings.get("mana_rearm_fix") and any(p["backend"] != "tcp" for p in plan["points"]):
         lines.extend(["", "RDMA endpoints used the private MANA CQ rearm backport "
                       "(`2e9811b6`), not the system provider."])
+    if settings.get("native_ring_sizing") == "adaptive":
+        lines.extend(["", "Native rings used adaptive sizing based on payload and in-flight depth. "
+                      "Libfabric settings are unchanged; see `plan.json` for each load."])
     if staged and points:
         confirmed = sum(row["stage"] == "confirmed" for row in rows)
         lines.extend(["", f"Two-stage: {len(points)} discovery points, {confirmed} confirmed loads. "

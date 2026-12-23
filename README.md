@@ -61,7 +61,7 @@ the cooperative busy-poll driver instead of the blocking rsocket driver.
 Both rsocket modes are echo-only and subject to the same MANA exclusions.
 Libfabric experiments are `fabric-send`, `fabric-send-busy`, `fabric-credit`,
 `fabric-local` (one `LocalSet` owner) and `fabric-busy`. The pinned libfabric
-benchmark measures echo only. Both read-ring implementations use 4096-byte
+benchmark measures echo only. By default both read-ring implementations use 4096-byte
 WRITEs and depth 43. Credit-ring limits differ: 4096/7 for rdma-io versus
 65536/8 for libfabric. These are end-to-end comparisons.
 
@@ -84,6 +84,28 @@ default 1. Run each CPU budget separately. Locally the two processes get
 disjoint sets of that many physical cores. TCP-only runs use loopback;
 mixed runs use the selected RXE interface address. A local RDMA run needs
 one active RXE link or an explicit `--device`; no devices are configured.
+Local `collect` records `RUST_LOG` from the controller (`error` if unset)
+and passes that exact filter to both endpoints. `run` uses `--rust-log`.
+
+### Adaptive native ring sizing
+
+`run` and `collect` default to `--native-ring-sizing matched`. To reproduce
+the [December regular collection](docs/bench/archive/rdma-io/azure-mana-rocev2-small/2026-12-22-regular/README.md)
+ring settings, select `adaptive` explicitly:
+
+```sh
+just bench collect --comparison fd-compare --workload http1 --flavor rdma \
+    --connections 64 --payload 64,8192 --native-ring-sizing adaptive --preflight
+```
+
+Adaptive native rings use `max(4096, payload + framing)` bytes, with 1024
+bytes of framing allowance for gRPC and HTTP/1.1 and none for echo.
+Limits above 16384 bytes are rejected. Read-ring depth is
+`max(16, 2 * in_flight)`; credit-ring retains its seven-slot window.
+The preview and plan show the resolved values. This choice changes neither
+libfabric nor the workload grid, timing or polling mode. At HTTP/1.1 depth
+one, 64 shared read-ring connections need 1152 receive CQ entries instead
+of 2880.
 
 ## Dedicated FD vs SharedFd
 
@@ -155,6 +177,12 @@ instead of the profile's depth sweep. Override it with `--in-flight` to
 fit the expected per-connection rate times latency. HTTP/1.1 stays at
 depth one. A low capacity can limit achieved throughput.
 
+Each connection schedules its first request at startup and then one
+every `connections / rate` seconds. Planning rejects a rate/connection
+combination with no scheduled request from the start of measurement up
+to (but not including) its end. Increase the rate or duration, reduce
+connections, or adjust the warmup before retrying.
+
 - **One rate: matched throughput.** The report compares client CPU us/op and
   average cores (`cpu_seconds / duration_secs`) only when median throughput
   is within 95% to 105% of target, inclusive. Only repeats within that
@@ -195,6 +223,9 @@ capped at 1,024 entries per direction. For example, the read-ring receive
 depth is 43 + 2, so 64 shared connections need 2,880 entries, exceeding a
 device limit of 2,048. Memory checks use lower bounds for persistent buffers,
 not a prediction of provider overhead or currently free resources.
+With local registration, a libfabric read-ring connection needs at least
+48 regions: two published regions, 44 notification receives, a READ sample
+and one WRITE buffer. More concurrent WRITEs can allocate additional buffers.
 
 The first blocking reason for each excluded point is printed and archived.
 No polling mode, device or transport is substituted. If every point is
@@ -387,7 +418,10 @@ current archive only. It validates the raw samples and any shortlists in
 both archives, without reading or replacing their ordinary reports.
 Use two completed net-bench archives with the same runner, logging filter,
 hardware, runtime libraries and provider. Benchmark binary hashes and
-repository revisions may differ.
+repository revisions may differ. Both archives must include the endpoint
+hashes for measured families; changes to excluded benchmark executables
+do not affect comparison. Older local collections without a recorded
+logging filter can still be reported individually, but not compared.
 
 Eligible loads must match exactly, including flavor, worker count, pacing,
 queue settings and timing. Order and repeat counts may differ. Two-stage
