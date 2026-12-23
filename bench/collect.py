@@ -1,4 +1,4 @@
-"""Build pinned binaries and archive a validated sample for each planned repeat."""
+"""Build the workspace endpoints and archive a validated sample for each planned repeat."""
 
 import hashlib
 import json
@@ -21,13 +21,14 @@ TARGET = ROOT / "build/target"
 
 
 def build(families):
-    hashes = {}
-    for family in families:
-        repo = ROOT / f"{family}-io"
+    for repo in (ROOT / "rdma-io", ROOT / "libfabric-io"):
         if not (repo / "Cargo.toml").is_file():
             raise ValueError(f"missing {repo.name}; run git submodule update --init --recursive")
+    hashes = {}
+    # Build separately so the selected workload mix cannot change Cargo features.
+    for family in families:
         subprocess.run(["cargo", "build", "--locked", "--release", "-j", "2",
-                        "--target-dir", TARGET, "-p", f"{family}-io-bench"], cwd=repo, check=True)
+                        "--target-dir", TARGET, "-p", f"{family}-io-bench"], cwd=ROOT, check=True)
         for role in ("server", "client"):
             path = TARGET / "release" / f"{family}-bench-{role}"
             hashes[path.name] = hashlib.sha256(path.read_bytes()).hexdigest()

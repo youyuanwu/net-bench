@@ -2,8 +2,8 @@
 
 Compare network transports under the same load. Pick a **flavor** rather than
 combining backend, provider, polling and threading flags. The collector owns
-planning, execution and reports. The two Git submodules supply independent
-Rust benchmark binaries; TCP and rsocket use the `rdma-io` benchmark binary.
+planning, execution and reports. The [Rust workspace](Cargo.toml) owns both
+endpoint pairs. The two Git submodules supply the pinned transport libraries.
 
 See [benchmark results and methodology](docs/bench/README.md) for the
 historical Azure MANA and local RXE studies, how to read their tables,
@@ -27,9 +27,34 @@ just bench report build/bench/<collection>
 ```
 
 Without `just`, use `python3 bench/cli.py` in place of `just bench`.
-`just build` builds both release pairs with their own locked Cargo workspaces.
-Local collection builds only the required pairs under `build/target/release`.
+`just build` builds both release pairs under `build/target/release` from the
+root [Cargo.lock](Cargo.lock). Local collection builds only the required pairs.
 `just test` runs the offline tests, including SSH supervisor process tests.
+
+### Rust endpoints
+
+Initialize both submodules for Cargo dependency resolution. Build one package
+at a time to avoid enabling the other backend's dependency features. Only the
+selected backend needs its native development libraries.
+
+```sh
+cargo build --locked --release -j 2 -p rdma-io-bench
+cargo build --locked --release -j 2 -p libfabric-io-bench
+cargo test --locked --release -j 2 --workspace
+```
+
+- [rdma-bench](crates/rdma-bench) builds `rdma-bench-{client,server}` for
+  native RDMA, rsocket and TCP, including the TLS gRPC and HTTP/1.1 workloads.
+- [libfabric-bench](crates/libfabric-bench) builds `libfabric-bench-{client,server}`
+  for verbs echo. It owns the LocalSet and shared Tokio driver lifetimes.
+- [bench-common](crates/bench-common) shares the stream echo loop, request
+  schedule, histogram, client CPU/RSS sampler and measurement fields.
+
+The endpoint sources were imported from the MIT-licensed
+[RDMA](https://github.com/youyuanwu/rust-rdma-io/tree/a90e8dfdb736e3ffe2620202bc7a1f02f21c03bf/tests/rdma-io-bench)
+and [libfabric](https://github.com/youyuanwu/rust-libfabric-io/tree/9fc09d8aca1aa96907c58a82be426f9d84941a89/libfabric-io-bench)
+benchmarks. Updating a submodule now updates its library, not the workload.
+Redeploy after changing endpoints, the workspace lockfile or library pins.
 
 ## Comparisons, scaling and experiments
 
