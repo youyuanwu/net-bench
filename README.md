@@ -5,6 +5,10 @@ combining backend, provider, polling and threading flags. The collector owns
 planning, execution and reports. The two Git submodules supply independent
 Rust benchmark binaries; TCP and rsocket use the `rdma-io` benchmark binary.
 
+See [benchmark results and methodology](docs/bench/README.md) for the
+historical Azure MANA and local RXE studies, how to read their tables,
+and what to record when publishing a new collection.
+
 ## Quick start
 
 Use Linux, Python 3.10+, Git and `just`. For local runs or deployment, install
@@ -44,11 +48,19 @@ Echo is the default workload. These four primary flavors run by default:
 | `fabric` | libfabric verbs read-ring, shared Tokio scheduling, dedicated FD | echo |
 | `rsocket` | librdmacm rsocket, blocking | echo |
 
-The opt-in experiments are `rdma-send`, `rdma-credit`, `rdma-shared-fd`,
-`rdma-busy`, `fabric-send`, `fabric-send-busy`, `fabric-credit`, `fabric-local`
-and `fabric-busy`.
-`fabric-local` runs on one `LocalSet` owner. Busy polling is echo-only.
-The other RDMA experiments support all three workloads. The pinned libfabric
+Select other polling modes and transports explicitly:
+
+| Transport | Dedicated FD | SharedFd | Busy-poll (echo only) |
+|---|---|---|---|
+| Native read-ring | `rdma` | `rdma-shared-fd` | `rdma-busy` |
+| Native SEND/RECV | `rdma-send` | `rdma-send-shared-fd` | `rdma-send-busy` |
+| Native credit-ring | `rdma-credit` | `rdma-credit-shared-fd` | `rdma-credit-busy` |
+
+Native FD and SharedFd support all three workloads. `rsocket-busy` uses
+the cooperative busy-poll driver instead of the blocking rsocket driver.
+Both rsocket modes are echo-only and subject to the same MANA exclusions.
+Libfabric experiments are `fabric-send`, `fabric-send-busy`, `fabric-credit`,
+`fabric-local` (one `LocalSet` owner) and `fabric-busy`. The pinned libfabric
 benchmark measures echo only. Both read-ring implementations use 4096-byte
 WRITEs and depth 43. Credit-ring limits differ: 4096/7 for rdma-io versus
 65536/8 for libfabric. These are end-to-end comparisons.
@@ -72,6 +84,27 @@ default 1. Run each CPU budget separately. Locally the two processes get
 disjoint sets of that many physical cores. TCP-only runs use loopback;
 mixed runs use the selected RXE interface address. A local RDMA run needs
 one active RXE link or an explicit `--device`; no devices are configured.
+
+## Dedicated FD vs SharedFd
+
+```sh
+just bench collect --comparison fd-compare --profile smoke --workload echo,grpc,http1
+just bench collect --comparison fd-compare --flavor rdma-send,rdma-credit \
+    --workload grpc --payload 8192 --connections 1,8 --in-flight 4
+```
+
+`--comparison fd-compare` selects all three native transports by default.
+Here `--flavor` selects transports: naming either FD flavor includes both
+modes once. TCP, libfabric, rsocket, busy-poll, `--rate` and two-stage
+sampling are not accepted. Regular collections keep their existing defaults.
+
+Each repeat runs dedicated FD then SharedFd at identical settings. If
+preflight rules out either mode, both points are excluded with reasons.
+The report compares the two medians at each load, not independent peaks.
+On SharedFd rows, `throughput_vs_fd_pct` and `cpu_us_per_op_vs_fd_pct`
+in the CSV are `100 * (SharedFd / FD - 1)`. Positive throughput and
+negative CPU changes are improvements. Baseline rows and changes with
+a zero denominator are blank in the CSV and `n/a` in Markdown.
 
 ## Peak discovery
 
@@ -342,3 +375,25 @@ The collector checks the plan, revisions, environment and hashes and
 revalidates existing samples. `just bench report <directory>` regenerates
 both reports offline from the archived plan and samples, without querying
 the current machines.
+
+### Compare a collection with a baseline
+
+```sh
+just bench report build/bench/CURRENT --baseline build/bench/PREVIOUS
+```
+
+This offline command writes `comparison.md` and `comparison.csv` in the
+current archive only. It validates the raw samples and any shortlists in
+both archives, without reading or replacing their ordinary reports.
+Use two completed net-bench archives with the same runner, logging filter,
+hardware, runtime libraries and provider. Benchmark binary hashes and
+repository revisions may differ.
+
+Eligible loads must match exactly, including flavor, worker count, pacing,
+queue settings and timing. Order and repeat counts may differ. Two-stage
+comparisons include only loads confirmed in both archives; no overlap is
+an error. The table shows baseline and current medians for throughput,
+client CPU/op and p99 latency. Changes are `100 * (current / baseline - 1)`.
+Zero baselines have no percentage change. For paced loads, CPU/op uses
+the matched-rate rules even in a rate sweep. Missed targets still show
+achieved throughput and latency, but not a CPU comparison.
