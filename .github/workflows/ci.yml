@@ -12,6 +12,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  LIBCLANG_PATH: /usr/lib/llvm-21/lib
 
 jobs:
   build:
