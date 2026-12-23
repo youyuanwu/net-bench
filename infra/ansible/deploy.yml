@@ -1,0 +1,71 @@
+---
+- name: Deploy benchmark endpoints to prepared Ubuntu VMs
+  hosts: vm1:vm2
+  gather_facts: false
+  any_errors_fatal: true
+  vars:
+    endpoint: "{{ 'server' if inventory_hostname == 'vm1' else 'client' }}"
+  tasks:
+    - name: Install runtime dependencies
+      become: true
+      ansible.builtin.apt:
+        name: [libfabric1, libfabric-bin, ibverbs-providers, librdmacm1, openssl]
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Create endpoint directories
+      ansible.builtin.file:
+        path: "~/{{ item }}"
+        state: directory
+      loop: [bin, certs]
+
+    - name: Deploy the role-specific release binaries
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../../build/target/release/{{ item }}-bench-{{ endpoint }}"
+        dest: "~/bin/{{ item }}-bench-{{ endpoint }}"
+        mode: '0755'
+      loop: [rdma, libfabric]
+
+    - name: Check that both programs load
+      ansible.builtin.command:
+        argv: ["~/bin/{{ item }}-bench-{{ endpoint }}", --help]
+      loop: [rdma, libfabric]
+      changed_when: false
+
+    - name: Create the benchmark certificate and keep its private key on the server
+      ansible.builtin.command:
+        argv:
+          - openssl
+          - req
+          - -x509
+          - -newkey
+          - rsa:2048
+          - -nodes
+          - -keyout
+          - certs/key.pem
+          - -out
+          - certs/cert.pem
+          - -days
+          - '365'
+          - -subj
+          - /CN=rdma-bench
+          - -addext
+          - subjectAltName=DNS:rdma-bench
+          - -addext
+          - basicConstraints=critical,CA:FALSE
+        creates: certs/cert.pem
+      when: inventory_hostname == 'vm1'
+
+    - name: Read the server public certificate
+      ansible.builtin.slurp:
+        src: ~/certs/cert.pem
+      register: certificate
+      when: inventory_hostname == 'vm1'
+
+    - name: Trust the benchmark server on the client
+      ansible.builtin.copy:
+        content: "{{ hostvars['vm1'].certificate.content | b64decode }}"
+        dest: ~/certs/cert.pem
+        mode: '0600'
+      when: inventory_hostname == 'vm2'
