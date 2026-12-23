@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+members = ["crates/bench-common", "crates/rdma-bench", "crates/libfabric-bench"]
+exclude = ["rdma-io", "libfabric-io"]
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/youyuanwu/net-bench"
+publish = false
+
+[workspace.dependencies]
+bench-common = { path = "crates/bench-common" }
+clap = { version = "4", features = ["derive"] }
+hdrhistogram = "7"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["io-util", "macros", "rt", "time"] }

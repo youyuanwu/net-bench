@@ -58,15 +58,32 @@ class FlavorTests(unittest.TestCase):
         self.assertNotIn("--threading", grid.endpoint_args(credit))
         self.assertEqual(credit["ring_queue_depth"], 7)
 
-    def test_fabric_send_busy_is_a_separate_non_ring_experiment(self):
-        _, points = plan("--profile", "smoke", "--flavor", "fabric-send,fabric-send-busy")
-        fd, busy = (grid.endpoint_args(p) for p in points)
-        self.assertEqual(fd[fd.index("--completion-mode") + 1], "fd")
-        self.assertEqual(busy[busy.index("--completion-mode") + 1], "busy-poll")
-        self.assertEqual(busy[busy.index("--transport") + 1], "send-recv")
-        self.assertNotIn("--ring-queue-depth", busy)
-        with self.assertRaisesRegex(ValueError, "does not support grpc"):
-            plan("--workload", "grpc", "--flavor", "fabric-send-busy")
+    def test_libfabric_echo_matrix_maps_to_endpoint_options(self):
+        for base, transport, ring in (("fabric", "read-ring", (4096, 43)),
+                                      ("fabric-send", "send-recv", None),
+                                      ("fabric-credit", "credit-ring", (65536, 8))):
+            for suffix, model in (("", "shared"), ("-local", "local")):
+                for mode, completion in (("", "fd"), ("-busy", "busy-poll")):
+                    name = base + suffix + mode
+                    with self.subTest(flavor=name):
+                        options = ["--profile", "smoke", "--flavor", name]
+                        settings, (point,) = plan(*options)
+                        self.assertEqual(settings["runner"], "ssh")
+                        args = grid.endpoint_args(point)
+                        flags = dict(zip(args[::2], args[1::2], strict=True))
+                        self.assertEqual(flags["--transport"], transport)
+                        self.assertEqual(flags["--completion-mode"], completion)
+                        self.assertEqual(flags["--threading"], model)
+                        self.assertEqual((flags.get("--ring-max-msg"), flags.get("--ring-queue-depth")),
+                                         tuple(map(str, ring)) if ring else (None, None))
+                        if model == "local":
+                            with self.assertRaisesRegex(ValueError, f"{name} requires --threads 1"):
+                                plan(*options, "--threads", "2")
+                        else:
+                            _, (shared,) = plan(*options, "--local", "--threads", "2")
+                            self.assertEqual(shared["threading"], "shared")
+                        with self.assertRaisesRegex(ValueError, "does not support grpc"):
+                            plan(*options, "--workload", "grpc")
 
     def test_busy_streams_use_native_echo_only(self):
         names = "rdma-send-busy,rdma-credit-busy,rsocket-busy"
@@ -648,6 +665,37 @@ class BaselineTests(unittest.TestCase):
 
 
 class ArchiveTests(unittest.TestCase):
+    def test_rxe_changes_match_native_mode_and_load_and_total_the_counters(self):
+        settings, points = plan("--local", "--profile", "smoke", "--repeats", "3",
+                                "--flavor", "fabric-credit-local-busy,rdma-credit,rdma-credit-busy,"
+                                "fabric-send-local,tcp", "--connections", "1,2")
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            root = Path(tmp)
+            (root / "results").mkdir()
+            collect.save(root / "plan.json", dict(settings=settings, points=points, revisions={}))
+            for index, point in enumerate(points):
+                base = (125, 200, 100, 50, 80, 125, 200, 250, 50, 80)[index]
+                for n, offset in enumerate((0, -10, 1000), 1):
+                    data = dict(point, payload_bytes=64, duration_secs=3, errors=0, total_requests=30,
+                                throughput_rps=base + offset, latency_us=dict(p50=2, p99=3, max=10 + n),
+                                cpu_us_per_op=4, peak_rss_kb=2048)
+                    if point["backend"] != "tcp":
+                        data["rxe"] = dict(rcvd_rnr_err=n, completer_retry_err=1, out_of_seq_request=0)
+                    collect.save(root / "results" / f"{index:05d}-{n}.json", data)
+            report.generate(root)
+            with (root / "summary.csv").open() as stream:
+                rows = list(csv.DictReader(stream))
+            self.assertEqual([r["throughput_vs_native_pct"] for r in rows],
+                             ["25.0", "", "", "", "", "-50.0", "", "", "", ""])
+            self.assertEqual(rows[4]["rcvd_rnr_err"], "")
+            self.assertIn("| +25.0% | 13 | 6 | 3 | 0 |", (root / "report.md").read_text())
+            path = root / "results/00000-1.json"
+            data = json.loads(path.read_text())
+            del data["rxe"]["rcvd_rnr_err"]
+            collect.save(path, data)
+            with self.assertRaisesRegex(ValueError, "RXE counters"):
+                report.generate(root)
+
     def test_regeneration_groups_matched_loads_and_rejects_mislabeled_results(self):
         settings, points = plan("--profile", "smoke", "--flavor", "fabric,fabric-local",
                                 "--payload", "64,8192", "--repeats", "3")

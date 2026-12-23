@@ -1,0 +1,361 @@
+//! Fixed-size byte echo over v3 streams, rsocket and a raw TCP baseline.
+
+use std::collections::VecDeque;
+use std::future::Future;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use hdrhistogram::Histogram;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Mutex, Semaphore};
+
+use crate::common::ClientOpts;
+use crate::report::BenchResult;
+pub(crate) use bench_common::echo::stream_echo_conn;
+use bench_common::echo::{merge_connections, stream_client_conn};
+use bench_common::load::{RateSchedule, per_conn_rate};
+use bench_common::{Measurement, histogram, spawn_resource_sampler};
+
+const CONNECT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Log a failed connect attempt and back off, returning `true` if the caller
+/// should retry. Transient CM setup failures (e.g. the MANA RoCEv2 preview's
+/// intermittent "Unreachable"/"Rejected" or a hung handshake at high connection
+/// counts) usually succeed on a later attempt, so a small bounded retry avoids
+/// aborting the whole run on one flaky connection. Returns `false` once
+/// `retries` is exhausted, signalling the caller to propagate the error. The
+/// backoff grows linearly (200ms × attempt).
+async fn backoff_or_giveup(
+    what: &str,
+    tries: u32,
+    retries: u32,
+    err: &dyn std::fmt::Display,
+) -> bool {
+    if tries >= retries {
+        return false;
+    }
+    let backoff = Duration::from_millis(200 * (tries as u64 + 1));
+    eprintln!(
+        "{what} connect attempt {} failed ({err}); retrying in {}ms...",
+        tries + 1,
+        backoff.as_millis()
+    );
+    tokio::time::sleep(backoff).await;
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Raw TCP echo baseline
+// ---------------------------------------------------------------------------
+
+/// TCP echo client for one connection, with `target` requests outstanding.
+///
+/// Uses a semaphore to bound outstanding requests and a shared FIFO of send
+/// timestamps to match fixed-size responses back to requests. The server echoes
+/// bytes verbatim, so each `payload`-sized read is exactly one response.
+async fn tcp_client_conn(
+    stream: TcpStream,
+    payload: Arc<[u8]>,
+    target: usize,
+    warmup_deadline: Instant,
+    bench_deadline: Instant,
+    open_loop: Option<f64>,
+) -> Result<(Histogram<u64>, u64), tokio::task::JoinError> {
+    let (mut rd, mut wr) = stream.into_split();
+    let plen = payload.len();
+    let sem = Arc::new(Semaphore::new(target));
+    let times: Arc<Mutex<VecDeque<Instant>>> =
+        Arc::new(Mutex::new(VecDeque::with_capacity(target + 2)));
+
+    let sem_w = sem.clone();
+    let times_w = times.clone();
+    let writer = tokio::spawn(async move {
+        let mut errs = 0u64;
+        // Open-loop: pace at the per-connection rate and stamp each request with
+        // its scheduled time; closed-loop: issue as fast as the permit allows and
+        // stamp with the actual send time.
+        let mut sched = open_loop.map(|rate| RateSchedule::new(rate, Instant::now()));
+        while Instant::now() < bench_deadline {
+            if let Some(s) = &sched {
+                let next = s.next_scheduled();
+                if Instant::now() < next {
+                    let wake = tokio::time::Instant::from_std(next.min(bench_deadline));
+                    tokio::time::sleep_until(wake).await;
+                    if Instant::now() >= bench_deadline {
+                        break;
+                    }
+                }
+            }
+            // Bound outstanding requests; a permit is returned by the reader.
+            let permit = match sem_w.acquire().await {
+                Ok(p) => p,
+                Err(_) => break, // semaphore closed => stop
+            };
+            permit.forget();
+            let stamp = match &mut sched {
+                Some(s) => s.issue(),
+                None => Instant::now(),
+            };
+            times_w.lock().await.push_back(stamp);
+            if wr.write_all(&payload[..]).await.is_err() {
+                errs += 1;
+                break;
+            }
+        }
+        errs
+    });
+
+    let mut hist = histogram();
+    let mut errs = 0u64;
+    let mut buf = vec![0u8; plen];
+    let deadline = tokio::time::Instant::from_std(bench_deadline);
+    loop {
+        if Instant::now() >= bench_deadline {
+            break;
+        }
+        match tokio::time::timeout_at(deadline, rd.read_exact(&mut buf)).await {
+            Err(_elapsed) => break,
+            Ok(Ok(_)) => {
+                let done = Instant::now();
+                let start = times.lock().await.pop_front();
+                if let Some(start) = start {
+                    let in_window = if open_loop.is_some() {
+                        done >= warmup_deadline
+                    } else {
+                        start >= warmup_deadline
+                    };
+                    if in_window {
+                        let us = done.saturating_duration_since(start).as_micros() as u64;
+                        if hist.record(us).is_err() {
+                            errs += 1;
+                        }
+                    }
+                }
+                sem.add_permits(1);
+            }
+            Ok(Err(_)) => {
+                errs += 1;
+                break;
+            }
+        }
+    }
+
+    // Stop the writer and collect its error count.
+    sem.close();
+    errs += writer.await?;
+    Ok((hist, errs))
+}
+
+/// Run the raw-TCP echo client (baseline for the RDMA transports).
+#[allow(clippy::too_many_arguments)]
+pub async fn run_tcp_echo_client(
+    addr: SocketAddr,
+    connections: usize,
+    connect_retries: u32,
+    in_flight: usize,
+    payload: usize,
+    warmup: u64,
+    duration: u64,
+    threads: usize,
+    target_rps: Option<u64>,
+    report: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let payload_buf: Arc<[u8]> = vec![b'x'; payload].into();
+
+    let mut streams = Vec::with_capacity(connections);
+    for _ in 0..connections {
+        let mut tries = 0u32;
+        let stream = loop {
+            match tokio::time::timeout(CONNECT_ATTEMPT_TIMEOUT, TcpStream::connect(addr)).await {
+                Ok(Ok(s)) => break s,
+                Ok(Err(e)) => {
+                    if !backoff_or_giveup("tcp", tries, connect_retries, &e).await {
+                        return Err(e.into());
+                    }
+                }
+                Err(_) => {
+                    let e = format!("connect timed out after {CONNECT_ATTEMPT_TIMEOUT:?}");
+                    if !backoff_or_giveup("tcp", tries, connect_retries, &e).await {
+                        return Err(e.into());
+                    }
+                }
+            }
+            tries += 1;
+        };
+        stream.set_nodelay(true)?;
+        streams.push(stream);
+    }
+    eprintln!(
+        "Connected {connections} echo clients to {addr} \
+         (mode=echo, transport=tcp, in_flight={in_flight}, threads={threads})"
+    );
+
+    let target = in_flight.max(1);
+    let open_loop = per_conn_rate(target_rps, connections);
+    let warmup_deadline = Instant::now() + Duration::from_secs(warmup);
+    let bench_deadline = warmup_deadline + Duration::from_secs(duration);
+    eprintln!("Warming up {warmup}s, then benchmarking {duration}s...");
+
+    let sampler = spawn_resource_sampler(warmup_deadline, bench_deadline);
+
+    let mut handles = Vec::with_capacity(connections);
+    for stream in streams {
+        let p = payload_buf.clone();
+        handles.push(tokio::spawn(tcp_client_conn(
+            stream,
+            p,
+            target,
+            warmup_deadline,
+            bench_deadline,
+            open_loop,
+        )));
+    }
+
+    let mut merged = histogram();
+    let mut errors = 0u64;
+    for handle in handles {
+        let (hist, errs) = handle.await??;
+        errors += errs;
+        merged.add(&hist)?;
+    }
+
+    let measurement = Measurement::from_histogram(
+        &merged,
+        duration,
+        payload,
+        errors,
+        target_rps,
+        sampler.await??,
+    );
+    BenchResult::new("echo", "tcp", connections, threads, target, measurement).print(report);
+    Ok(())
+}
+
+/// Reads can split or coalesce writes; count only complete replies.
+pub(crate) async fn run_stream_client<S, E>(
+    connect: impl AsyncFn() -> Result<S, E>,
+    opts: &ClientOpts,
+    transport: &str,
+    protocols: &crate::streams::Protocols,
+) -> Result<BenchResult, Box<dyn std::error::Error>>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    E: std::error::Error + 'static,
+{
+    if opts.payload == 0 || opts.in_flight == 0 || opts.connections == 0 {
+        return Err("stream-echo requires nonzero payload, in-flight and connections".into());
+    }
+    let mut streams = Vec::with_capacity(opts.connections);
+    for _ in 0..opts.connections {
+        streams.push(connect().await?);
+    }
+    protocols.measuring(opts)?;
+    let payload: Arc<[u8]> = vec![b'x'; opts.payload].into();
+    let warmup = Instant::now() + Duration::from_secs(opts.warmup);
+    let end = warmup + Duration::from_secs(opts.duration);
+    let sampler = spawn_resource_sampler(warmup, end);
+    let mut tasks = tokio::task::JoinSet::new();
+    for stream in streams {
+        tasks.spawn(stream_client_conn(
+            stream,
+            payload.clone(),
+            opts.in_flight,
+            warmup,
+            end,
+            per_conn_rate(opts.target_rps, opts.connections),
+        ));
+    }
+    let merged = merge_connections(tasks).await?;
+    let measurement = Measurement::from_histogram(
+        &merged,
+        opts.duration,
+        opts.payload,
+        0,
+        opts.target_rps,
+        sampler.await??,
+    );
+    Ok(BenchResult::new(
+        "stream-echo",
+        transport,
+        opts.connections,
+        opts.threads,
+        opts.in_flight,
+        measurement,
+    ))
+}
+
+#[tokio::test]
+async fn stream_echo_pipelines_across_partial_reads_and_writes() {
+    let (client, server) = tokio::io::duplex(11);
+    let echo = tokio::spawn(stream_echo_conn(server));
+    let now = Instant::now();
+    let hist = stream_client_conn(
+        client,
+        vec![b'x'; 64].into(),
+        4,
+        now,
+        now + Duration::from_millis(200),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(hist.len() > 4);
+    echo.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn open_loop_paces_requests_not_fragments() {
+    let (client, server) = tokio::io::duplex(11);
+    let echo = tokio::spawn(stream_echo_conn(server));
+    let now = Instant::now();
+    let hist = stream_client_conn(
+        client,
+        vec![b'x'; 64].into(),
+        4,
+        now,
+        now + Duration::from_millis(150),
+        Some(1.0),
+    )
+    .await
+    .unwrap();
+    assert_eq!(hist.len(), 1);
+    echo.await.unwrap().unwrap();
+}
+
+/// Run the raw-TCP echo server: accept until `shutdown` resolves, spawning a
+/// byte-echo loop per connection.
+pub async fn run_tcp_echo_server<S>(
+    bind: SocketAddr,
+    shutdown: S,
+) -> Result<(), Box<dyn std::error::Error>>
+where
+    S: Future<Output = ()>,
+{
+    let listener = TcpListener::bind(bind).await?;
+    eprintln!("Echo server listening on {bind} (mode=echo, transport=tcp)");
+
+    tokio::pin!(shutdown);
+    loop {
+        tokio::select! {
+            _ = &mut shutdown => break,
+            res = listener.accept() => {
+                match res {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nodelay(true);
+                        tokio::spawn(async move {
+                            if let Err(error) = stream_echo_conn(stream).await {
+                                tracing::warn!(%error, "tcp echo connection failed");
+                            }
+                        });
+                    }
+                    Err(e) => tracing::warn!(error = %e, "tcp echo accept failed"),
+                }
+            }
+        }
+    }
+
+    eprintln!("Echo server draining");
+    Ok(())
+}

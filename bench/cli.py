@@ -61,7 +61,7 @@ def load_options(p, single=False):
 def parser():
     root = argparse.ArgumentParser(prog="just bench", description=__doc__)
     commands = root.add_subparsers(dest="command", required=True)
-    commands.add_parser("build", help="build both pinned release binary pairs")
+    commands.add_parser("build", help="build both release binary pairs from the locked workspace")
     render = commands.add_parser("report", help="regenerate reports or compare two archives offline")
     render.add_argument("directory", type=Path)
     render.add_argument("--baseline", type=Path, help="compare against a previous collection with the same environment and loads")

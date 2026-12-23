@@ -12,6 +12,8 @@ import time
 
 import grid
 
+RXE_COUNTERS = ("rcvd_rnr_err", "completer_retry_err", "out_of_seq_request")
+
 
 def query(*args):
     return json.loads(subprocess.check_output(args, text=True))
@@ -46,10 +48,9 @@ def environment(device, threads, rdma):
 
 def counters(link):
     stats, = query("rdma", "-j", "statistic", "show", "link", link)
-    keys = ("rcvd_rnr_err", "completer_retry_err", "out_of_seq_request")
-    if not all(isinstance(stats.get(key), int) for key in keys):
-        raise ValueError(f"{link} does not report the required RXE counters: {keys}")
-    return {key: stats[key] for key in keys}
+    if not all(type(stats.get(key)) is int for key in RXE_COUNTERS):
+        raise ValueError(f"{link} does not report the required RXE counters: {RXE_COUNTERS}")
+    return {key: stats[key] for key in RXE_COUNTERS}
 
 
 def listening(server, log, ip):

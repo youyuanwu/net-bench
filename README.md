@@ -2,8 +2,8 @@
 
 Compare network transports under the same load. Pick a **flavor** rather than
 combining backend, provider, polling and threading flags. The collector owns
-planning, execution and reports. The two Git submodules supply independent
-Rust benchmark binaries; TCP and rsocket use the `rdma-io` benchmark binary.
+planning, execution and reports. The [Rust workspace](Cargo.toml) owns both
+endpoint pairs. The two Git submodules supply the pinned transport libraries.
 
 See [benchmark results and methodology](docs/bench/README.md) for the
 historical Azure MANA and local RXE studies, how to read their tables,
@@ -27,9 +27,34 @@ just bench report build/bench/<collection>
 ```
 
 Without `just`, use `python3 bench/cli.py` in place of `just bench`.
-`just build` builds both release pairs with their own locked Cargo workspaces.
-Local collection builds only the required pairs under `build/target/release`.
+`just build` builds both release pairs under `build/target/release` from the
+root [Cargo.lock](Cargo.lock). Local collection builds only the required pairs.
 `just test` runs the offline tests, including SSH supervisor process tests.
+
+### Rust endpoints
+
+Initialize both submodules for Cargo dependency resolution. Build one package
+at a time to avoid enabling the other backend's dependency features. Only the
+selected backend needs its native development libraries.
+
+```sh
+cargo build --locked --release -j 2 -p rdma-io-bench
+cargo build --locked --release -j 2 -p libfabric-io-bench
+cargo test --locked --release -j 2 --workspace
+```
+
+- [rdma-bench](crates/rdma-bench) builds `rdma-bench-{client,server}` for
+  native RDMA, rsocket and TCP, including the TLS gRPC and HTTP/1.1 workloads.
+- [libfabric-bench](crates/libfabric-bench) builds `libfabric-bench-{client,server}`
+  for verbs echo. It owns the LocalSet and shared Tokio driver lifetimes.
+- [bench-common](crates/bench-common) shares the stream echo loop, request
+  schedule, histogram, client CPU/RSS sampler and measurement fields.
+
+The endpoint sources were imported from the MIT-licensed
+[RDMA](https://github.com/youyuanwu/rust-rdma-io/tree/a90e8dfdb736e3ffe2620202bc7a1f02f21c03bf/tests/rdma-io-bench)
+and [libfabric](https://github.com/youyuanwu/rust-libfabric-io/tree/9fc09d8aca1aa96907c58a82be426f9d84941a89/libfabric-io-bench)
+benchmarks. Updating a submodule now updates its library, not the workload.
+Redeploy after changing endpoints, the workspace lockfile or library pins.
 
 ## Comparisons, scaling and experiments
 
@@ -59,16 +84,27 @@ Select other polling modes and transports explicitly:
 Native FD and SharedFd support all three workloads. `rsocket-busy` uses
 the cooperative busy-poll driver instead of the blocking rsocket driver.
 Both rsocket modes are echo-only and subject to the same MANA exclusions.
-Libfabric experiments are `fabric-send`, `fabric-send-busy`, `fabric-credit`,
-`fabric-local` (one `LocalSet` owner) and `fabric-busy`. The pinned libfabric
-benchmark measures echo only. By default both read-ring implementations use 4096-byte
+
+Libfabric verbs supports echo only:
+
+| Transport | Shared FD | Shared busy-poll | LocalSet FD | LocalSet busy-poll |
+|---|---|---|---|---|
+| Read-ring | `fabric` | `fabric-busy` | `fabric-local` | `fabric-local-busy` |
+| SEND/RECV | `fabric-send` | `fabric-send-busy` | `fabric-send-local` | `fabric-send-local-busy` |
+| Credit-ring | `fabric-credit` | `fabric-credit-busy` | `fabric-credit-local` | `fabric-credit-local-busy` |
+
+Here **shared** means Tokio worker scheduling, not native SharedFd.
+`-local` selects one `LocalSet` owner per endpoint and requires `--threads 1`.
+Either scheduler works on remote hosts or with `--local` (both processes on
+one host). By default both read-ring implementations use 4096-byte
 WRITEs and depth 43. Credit-ring limits differ: 4096/7 for rdma-io versus
 65536/8 for libfabric. These are end-to-end comparisons.
 
 ```sh
 just bench collect --flavor rdma,fabric
 just bench collect --flavor rdma,rdma-send,rdma-credit
-just bench collect --local --flavor fabric,fabric-local --threads 1
+just bench collect --local --device rxe0 --flavor rdma,fabric,fabric-local \
+    --threads 1 --payload 64 --connections 1 --in-flight 4
 just bench collect --workload grpc,http1 --payload 8192 --connections 1,4
 just bench collect --threads 4 --profile full
 ```
@@ -86,6 +122,13 @@ mixed runs use the selected RXE interface address. A local RDMA run needs
 one active RXE link or an explicit `--device`; no devices are configured.
 Local `collect` records `RUST_LOG` from the controller (`error` if unset)
 and passes that exact filter to both endpoints. `run` uses `--rust-log`.
+
+Regular exhaustive local RXE reports include worst latency across repeats
+and link-wide RNR, retry and out-of-sequence totals (including setup,
+warmup and unrelated traffic). For libfabric, the throughput change uses
+the native median at the same load, transport and completion mode. Select
+both flavors explicitly, e.g. `rdma-credit-busy,fabric-credit-local-busy`.
+An absent or excluded native control yields `n/a`, not a different baseline.
 
 ### Adaptive native ring sizing
 
