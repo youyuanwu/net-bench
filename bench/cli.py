@@ -44,6 +44,8 @@ def parser():
     p.add_argument("--warmup", type=lambda value: number(value, 0))
     p.add_argument("--duration", type=number)
     p.add_argument("--repeats", type=number)
+    p.add_argument("--sampling", choices=("exhaustive", "two-stage"), default="exhaustive",
+                   help="repeat every load (default) or discover peaks and confirm the top two per flavor")
     preview = p.add_mutually_exclusive_group()
     preview.add_argument("--dry-run", action="store_true", help="preview offline without builds or host access")
     preview.add_argument("--preflight", action="store_true", help="probe hardware and preview eligible loads without running them")
@@ -91,7 +93,12 @@ def main(argv=None):
             for p in points:
                 print(" ".join(f"{k}={p[k]}" for k in ("flavor", "workload", "payload", "connections",
                                                         "in_flight", "threads")))
-            print(f"{settings['runner']}: {len(points)} points, {len(points) * settings['repeats']} samples")
+            if args.sampling == "two-stage":
+                limit = grid.sample_limit(points, settings["repeats"])
+                print(f"{settings['runner']}: {len(points)} discovery points, up to {limit} samples "
+                      "including matched TCP controls when selected")
+            else:
+                print(f"{settings['runner']}: {len(points)} points, {len(points) * settings['repeats']} samples")
             return
         collect.execute(args, settings, points)
 

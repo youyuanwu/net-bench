@@ -48,6 +48,10 @@ def plan(args):
     settings = {key: getattr(args, key) if getattr(args, key) is not None else default
                 for key, default in PROFILES[args.profile].items()}
     settings.update(profile=args.profile, threads=args.threads, runner="local" if args.local else "ssh")
+    if args.sampling == "two-stage":
+        if settings["repeats"] < 2:
+            raise ValueError("two-stage sampling requires --repeats >= 2, including discovery")
+        settings["sampling"] = args.sampling
     points = []
     for workload in args.workload:
         flavors = args.flavor or [name for name in PRIMARY if FLAVORS[name].supports(workload)]
@@ -82,6 +86,44 @@ def plan(args):
                 point.update(ring_max_msg=size_limit, ring_queue_depth=slots)
             points.append(point)
     return settings, points
+
+
+def path_key(point):
+    return point["workload"], point["payload"], point["threads"], point["flavor"]
+
+
+def load_key(point):
+    return point["workload"], point["payload"], point["threads"], point["connections"], point["in_flight"]
+
+
+def candidate_groups(points):
+    groups = {}
+    for index, point in enumerate(points):
+        groups.setdefault(path_key(point), []).append(index)
+    return groups
+
+
+def shortlist(points, rates):
+    selected = set()
+    for indices in candidate_groups(points).values():
+        # Stable sort keeps plan order on ties.
+        selected.update(sorted(indices, key=rates.__getitem__, reverse=True)[:2])
+    loads = {load_key(points[i]) for i in selected}
+    selected.update(i for i, p in enumerate(points) if p["flavor"] == "tcp" and load_key(p) in loads)
+    return sorted(selected)
+
+
+def sample_limit(points, repeats):
+    # Each non-TCP winner can add at most one control from its own workload.
+    groups = candidate_groups(points)
+    winners = {}
+    for (workload, payload, threads, flavor), indices in groups.items():
+        if flavor != "tcp":
+            key = workload, payload, threads
+            winners[key] = winners.get(key, 0) + min(2, len(indices))
+    controls = sum(min(len(indices), 2 + winners.get(key[:3], 0))
+                   for key, indices in groups.items() if key[3] == "tcp")
+    return len(points) + (sum(winners.values()) + controls) * (repeats - 1)
 
 
 def endpoint_args(point):

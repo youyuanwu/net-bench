@@ -48,35 +48,52 @@ def save(path, data):
 
 
 def run(points, cfg, directory, measure):
-    for index, point in enumerate(points):
-        for repeat in range(1, cfg["repeats"] + 1):
-            name = f"{index:05d}-{repeat}"
-            dest = directory / "results" / f"{name}.json"
-            if dest.exists():
-                report.read_sample(dest, point)
-                continue
-            print(f"{name}: {point['flavor']} {point['workload']} {point['payload']} B, "
-                  f"{point['connections']} connections, depth {point['in_flight']}", flush=True)
-            with tempfile.TemporaryDirectory(dir=directory) as tmp:
-                work = Path(tmp)
-                try:
-                    counters = measure(point, work)
-                    raw = work / "bench-client.json"
-                    data = report.read_sample(raw, point, archived=False)
-                    if counters:
-                        data["rxe"] = counters
-                    save(raw, {**data, **point})
-                except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
-                    failed = directory / "failures" / f"{name}-{work.name}"
-                    failed.mkdir(parents=True)
-                    for artifact in work.iterdir():
-                        artifact.replace(failed / artifact.name)
-                    raise RuntimeError(f"{name}: {exc}; see {failed}") from exc
-                raw.replace(dest)
-                logs = directory / "logs" / name
-                logs.mkdir(parents=True, exist_ok=True)
-                for log in work.glob("*.log"):
-                    log.replace(logs / log.name)
+    def sample(index, repeat):
+        point = points[index]
+        name = f"{index:05d}-{repeat}"
+        dest = directory / "results" / f"{name}.json"
+        if dest.exists():
+            return report.read_sample(dest, point)
+        print(f"{name}: {point['flavor']} {point['workload']} {point['payload']} B, "
+              f"{point['connections']} connections, depth {point['in_flight']}", flush=True)
+        with tempfile.TemporaryDirectory(dir=directory) as tmp:
+            work = Path(tmp)
+            try:
+                counters = measure(point, work)
+                raw = work / "bench-client.json"
+                data = report.read_sample(raw, point, archived=False)
+                if counters:
+                    data["rxe"] = counters
+                save(raw, {**data, **point})
+            except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
+                failed = directory / "failures" / f"{name}-{work.name}"
+                failed.mkdir(parents=True)
+                for artifact in work.iterdir():
+                    artifact.replace(failed / artifact.name)
+                raise RuntimeError(f"{name}: {exc}; see {failed}") from exc
+            raw.replace(dest)
+            logs = directory / "logs" / name
+            logs.mkdir(parents=True, exist_ok=True)
+            for log in work.glob("*.log"):
+                log.replace(logs / log.name)
+            return data
+
+    if cfg.get("sampling") == "two-stage":
+        rates = [sample(i, 1)["throughput_rps"] for i in range(len(points))]
+        selected = grid.shortlist(points, rates)
+        path = directory / "shortlist.json"
+        if path.exists():
+            report.check_shortlist(path, selected)
+        else:
+            save(path, selected)
+        print(f"Confirming {len(selected)} of {len(points)} loads", flush=True)
+        for repeat in range(2, cfg["repeats"] + 1):
+            for index in selected:
+                sample(index, repeat)
+    else:
+        for index in range(len(points)):
+            for repeat in range(1, cfg["repeats"] + 1):
+                sample(index, repeat)
 
 
 def prepare(args, settings, points):

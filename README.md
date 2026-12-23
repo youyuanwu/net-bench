@@ -73,6 +73,31 @@ disjoint sets of that many physical cores. TCP-only runs use loopback;
 mixed runs use the selected RXE interface address. A local RDMA run needs
 one active RXE link or an explicit `--device`; no devices are configured.
 
+## Peak discovery
+
+`--sampling exhaustive` (default) repeats every eligible load. For a shorter
+peak search, select `--sampling two-stage` and at least two repeats:
+
+```sh
+just bench collect --profile full --sampling two-stage --dry-run
+just bench collect --profile full --sampling two-stage --flavor tcp,rdma,fabric
+```
+
+1. After preflight, measure each eligible point once. For each workload,
+   payload, worker count and flavor, keep the two loads with the highest
+   discovery throughput. Ties keep plan order.
+2. If TCP is in the plan, also keep its controls at each selected load's
+   exact connections and in-flight depth. Repeat each selected point once
+   per remaining pass, including each distinct control only once per pass.
+   `--repeats 3` means discovery plus two confirmation passes.
+
+Reports rank each flavor by its best confirmed median throughput. CPU,
+latency and RSS are independent medians at that same load. Ratios use
+matched TCP, not the independent TCP peak. Explicit flavor filters never
+implicitly add TCP. Discovery noise can miss a peak; use exhaustive sampling
+when every load needs a median. Before exclusions, the default full echo
+grid needs at most 152 samples instead of 288.
+
 ## Hardware preflight
 
 Profile counts above are **before exclusions**. `--dry-run` remains fully
@@ -183,8 +208,13 @@ Each timestamped directory under `build/bench` (or `--output`) contains:
   Redeploy after updates.
 - `results/` and `logs/`: validated per-repeat JSON and endpoint logs.
   Failed attempts go to `failures/` and never enter a median.
-- `summary.csv` and `report.md`: one median per eligible flavor and matched
-  load. The Markdown report lists excluded points separately.
+- `shortlist.json` (two-stage only): zero-based eligible point indices
+  selected after discovery. Resume and reporting verify the selection
+  against the archived first pass.
+- `summary.csv` and `report.md`: one median per confirmed flavor and load.
+  In two-stage mode the CSV also includes discovery-only rows, with
+  `stage` and `samples` distinguishing them from confirmed medians.
+  The Markdown report lists excluded points separately.
   CPU and RSS are client-side. Local RXE counters in JSON are link-wide.
 
 To resume, repeat the same collection command with `--resume <directory>`.

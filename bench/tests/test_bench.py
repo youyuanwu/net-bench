@@ -93,6 +93,69 @@ class FlavorTests(unittest.TestCase):
                 self.assertTrue(execute.call_args.args[1]["mana_rearm_fix"])
 
 
+class TwoStageTests(unittest.TestCase):
+    def test_stable_ties_and_separate_workloads_without_tcp(self):
+        _, points = plan("--profile", "smoke", "--sampling", "two-stage", "--repeats", "3",
+                         "--workload", "grpc,http1", "--flavor", "rdma", "--connections", "1,2,4")
+        self.assertEqual(grid.shortlist(points, [10, 10, 10, 1, 3, 2]), [0, 1, 4, 5])
+        self.assertEqual(grid.sample_limit(points, 3), 14)
+        with self.assertRaisesRegex(ValueError, "repeats"):
+            plan("--profile", "smoke", "--sampling", "two-stage")
+
+    def test_preview_accounts_for_deduplicated_controls(self):
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            cli.main(["collect", "--dry-run", "--profile", "full", "--sampling", "two-stage"])
+        self.assertIn("96 discovery points, up to 152 samples", output.getvalue())
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            cli.main(["collect", "--dry-run", "--profile", "full"])
+        self.assertIn("96 points, 288 samples", output.getvalue())
+
+    def test_confirm_matching_tcp_resume_and_rank_only_confirmed_medians(self):
+        settings, points = plan("--profile", "smoke", "--sampling", "two-stage", "--repeats", "3",
+                                "--connections", "1,2,4,8,16", "--flavor", "tcp,rdma")
+        # TCP peaks at 1 and 2 connections. RDMA's discovery outlier at 4
+        # falls behind both the confirmed 8-connection load and an unconfirmed one.
+        rates = [100, 1, 90, 2, 20, 900, 30, 120, 40, 85]
+        calls = []
+
+        def measure(point, work):
+            i = points.index(point)
+            calls.append(i)
+            if len(calls) == 12:
+                raise RuntimeError("interrupted")
+            rate = rates[i] if len(calls) <= len(points) else {5: 10, 7: 60}.get(i, rates[i])
+            collect.save(work / "bench-client.json", dict(
+                point, payload_bytes=64, duration_secs=3, total_requests=rate * 3, throughput_rps=rate,
+                errors=0, latency_us=dict(p50=1, p99=2), cpu_us_per_op=3, peak_rss_kb=1024))
+
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            root = Path(tmp)
+            (root / "results").mkdir()
+            collect.save(root / "plan.json", dict(settings=settings, points=points, revisions={}))
+            with self.assertRaisesRegex(RuntimeError, "00002-2: interrupted"):
+                collect.run(points, settings, root, measure)
+            self.assertEqual(calls, [*range(10), 0, 2])
+            selected = [0, 2, 4, 5, 6, 7]
+            self.assertEqual(json.loads((root / "shortlist.json").read_text()), selected)
+            collect.run(points, settings, root, measure)
+            self.assertEqual(calls[12:], selected[1:] + selected)
+            collect.run(points, settings, root, self.fail)
+            report.generate(root)
+            with (root / "summary.csv").open() as stream:
+                rows = list(csv.DictReader(stream))
+            self.assertEqual([i for i, r in enumerate(rows) if r["stage"] == "confirmed"], selected)
+            self.assertEqual(sum(int(r["samples"]) for r in rows), 22)
+            text = (root / "report.md").read_text()
+            self.assertIn("| echo | 64 | rdma | 8 | 1 | 60.0 | 3.000 | 2.0 | 2.00x |", text)
+            self.assertNotIn("900.0", text)
+            self.assertNotIn("85.0", text)
+            collect.save(root / "shortlist.json", selected[:-1])
+            with self.assertRaisesRegex(ValueError, "shortlist"):
+                report.generate(root)
+            with self.assertRaisesRegex(ValueError, "shortlist"):
+                collect.run(points, settings, root, self.fail)
+
+
 class PreflightTests(unittest.TestCase):
     def setUp(self):
         self.hosts = {}
