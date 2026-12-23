@@ -5,6 +5,7 @@ use dpdk_net::api::rte::eth::{EthDev, format_mac_addr, iter_ports};
 use dpdk_net::api::rte::lcore::Lcore;
 use dpdk_net::socket::TcpListener;
 use dpdk_net_util::{DpdkApp, PollMode, WorkerContext};
+use std::ffi::CStr;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::num::NonZeroU32;
 use std::path::Path;
@@ -38,6 +39,9 @@ struct Args {
     /// Data NIC MAC from the verified inventory.
     #[arg(long)]
     mac: String,
+    /// Dedicated Hyper-V channel handed off by the MANA supervisor.
+    #[arg(long)]
+    vmbus: Option<String>,
     /// Comma-separated CPU IDs, one per RX/TX queue.
     #[arg(long, value_delimiter = ',', required = true)]
     cores: Vec<u16>,
@@ -107,11 +111,43 @@ impl Args {
         // MANA can expose multiple NICs on a single PCI function. Restrict
         // probing to the data MAC rather than starting the first port.
         match driver.file_name().and_then(|s| s.to_str()) {
-            Some("mana") => Ok(format!("{},mac={}", self.pci, self.mac)),
-            Some("mlx5_core") => Ok(self.pci.clone()),
+            Some("mana") if self.vmbus.is_some() => Ok(format!("{},mac={}", self.pci, self.mac)),
+            Some("mana") => Err("use the DPDK supervisor for the MANA VMBus handoff".into()),
+            Some("mlx5_core") if self.vmbus.is_none() => Ok(self.pci.clone()),
             _ => Err(format!("unsupported VF driver: {}", driver.display()).into()),
         }
     }
+}
+
+fn netvsc_port(mac: &str) -> dpdk_net::Result<(u16, u16)> {
+    // The allowlist admits one VF and one synthetic port. NetVSC owns the VF,
+    // so count_avail() may exclude it and the unowned port ID need not be 0.
+    let mut netvsc = None;
+    let mut mana = None;
+    for id in [0, 1] {
+        let dev = EthDev::new(id);
+        if format_mac_addr(&dev.mac_addr()?) != mac {
+            return Err("unexpected MAC on the NetVSC/MANA port pair".into());
+        }
+        let driver = dev.info()?.driver_name;
+        if driver.is_null() {
+            return Err("DPDK port has no driver name".into());
+        }
+        // SAFETY: DPDK owns the nul-terminated PMD name for the probed port.
+        match unsafe { CStr::from_ptr(driver) }.to_bytes() {
+            b"net_netvsc" => netvsc = Some(id),
+            b"net_mana" => mana = Some(id),
+            name => {
+                return Err(
+                    format!("unexpected DPDK driver: {}", String::from_utf8_lossy(name)).into(),
+                );
+            }
+        }
+    }
+    Ok((
+        netvsc.ok_or("missing NetVSC port")?,
+        mana.ok_or("missing MANA VF")?,
+    ))
 }
 
 async fn serve(
@@ -226,26 +262,36 @@ fn main() -> dpdk_net::Result<()> {
         eprintln!("shutdown signal received; draining connections");
         signal.cancel();
     })?;
-    let _eal = EalBuilder::new()
-        .file_prefix(format!("net_bench_{}", std::process::id()))
+    let mut builder = EalBuilder::new()
+        .in_memory()
+        .arg("--no-telemetry")
+        .file_prefix("net_bench_dpdk")
         .allow(device)
-        .core_list(cores)
-        .init()?;
+        .core_list(cores);
+    if let Some(guid) = &args.vmbus {
+        builder = builder.allow(format!("vmbus:{guid}"));
+    }
+    let _eal = builder.init()?;
     let queues = args.cores.len();
     if Lcore::count() as usize != queues {
         return Err("expected one DPDK worker per requested CPU".into());
     }
-    let mut port = None;
-    for id in iter_ports() {
-        if format_mac_addr(&EthDev::new(id).mac_addr()?) != args.mac {
-            continue;
+    let (port, vf) = if args.vmbus.is_some() {
+        let (port, vf) = netvsc_port(&args.mac)?;
+        (port, Some(vf))
+    } else {
+        let mut port = None;
+        for id in iter_ports() {
+            if format_mac_addr(&EthDev::new(id).mac_addr()?) != args.mac {
+                continue;
+            }
+            if port.is_some() {
+                return Err("multiple DPDK ports match the data MAC".into());
+            }
+            port = Some(id);
         }
-        if port.is_some() {
-            return Err("multiple DPDK ports match the data MAC".into());
-        }
-        port = Some(id);
-    }
-    let port = port.ok_or("no DPDK port matches the data MAC")?;
+        (port.ok_or("no DPDK port matches the data MAC")?, None)
+    };
     if queues > 1 && EthDev::new(port).info()?.reta_size == 0 {
         return Err("multiple queues require RSS support".into());
     }
@@ -256,9 +302,23 @@ fn main() -> dpdk_net::Result<()> {
         .gateway(args.gateway)
         .poll_mode(polling)
         .run(move |ctx| {
+            let first = ctx.queue_id == 0;
             let worker = serve(ctx, args.bind, remaining.clone(), stop.clone());
             // DpdkApp propagates a failed worker to the entire lcore group.
-            async move { worker.await.expect("DPDK echo worker failed") }
+            async move {
+                worker.await.expect("DPDK echo worker failed");
+                if first && let Some(vf) = vf {
+                    let stats = EthDev::new(vf).stats().expect("MANA VF counters");
+                    eprintln!(
+                        "MANA VF packets: rx={} tx={}",
+                        stats.ipackets, stats.opackets
+                    );
+                    assert!(
+                        stats.ipackets > 0 && stats.opackets > 0,
+                        "no bidirectional MANA VF traffic"
+                    );
+                }
+            }
         });
     Ok(())
 }

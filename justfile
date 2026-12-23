@@ -56,13 +56,17 @@ build:
     python3 bench/cli.py build
 
 build-dpdk:
-    cargo build --locked --release -p dpdk-net-bench --features dpdk
+    cargo build --locked --release --target-dir build/target -p dpdk-net-bench --features dpdk
 
 test-dpdk:
     cargo test --locked --release -p dpdk-net-bench --features dpdk
 
 deploy: build
     ansible-playbook -i {{quote(inventory)}} infra/ansible/deploy.yml
+
+deploy-dpdk: build-dpdk
+    cargo build --locked --release --target-dir build/target -p rdma-io-bench
+    ANSIBLE_HOST_PATTERN_MISMATCH=error ansible-playbook -i {{quote(inventory)}} infra/ansible/deploy.yml -e deploy_dpdk=true
 
 deploy-mana-fix:
     python3 infra/build_mana.py

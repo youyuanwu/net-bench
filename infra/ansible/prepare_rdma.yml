@@ -37,7 +37,8 @@
         hard: "{{ limits.stdout_lines[2] }}"
         target: "{{ limits.stdout_lines[3] | int }}"
       ansible.builtin.copy:
-        dest: /etc/security/limits.d/99-net-bench-memlock.conf
+        # Apply after the legacy rdma-io playbook's 99-rdma-memlock.conf.
+        dest: /etc/security/limits.d/99-rdma-net-bench-memlock.conf
         owner: root
         group: root
         mode: '0644'

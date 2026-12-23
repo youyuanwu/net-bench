@@ -223,12 +223,12 @@ def comparison_input(directory):
     runner = settings["runner"]
     if runner == "local" and not isinstance(settings.get("rust_log"), str):
         raise ValueError(f"{directory}: local archive has no recorded RUST_LOG filter for comparison")
-    families = {grid.binary_family(point) for point in plan["points"]}
     for name, role in (("vm1", "server"), ("vm2", "client")):
+        families = {grid.binary_family(point, role) for point in plan["points"]}
         host = env if runner == "local" else env.get(name)
         if not isinstance(host, dict) or not isinstance(host.get("sha256"), dict):
             raise ValueError(f"{directory}: missing {role} environment or hashes")
-        for family in ("rdma", "libfabric"):
+        for family in ("rdma", "libfabric", "dpdk"):
             binary = f"{family}-bench-{role}"
             digest = host["sha256"].pop(binary, None)
             if family in families and not digest:
@@ -319,7 +319,13 @@ def generate(directory):
              f"{settings['profile']} / {settings['runner']} / {settings['threads']} worker(s) per endpoint / "
              f"median of {settings['repeats']} run(s). CPU and RSS are client-side.", "",
              "Revisions: " + ", ".join(f"{k} `{v}`" for k, v in plan["revisions"].items())]
-    if settings.get("mana_rearm_fix") and any(p["backend"] != "tcp" for p in plan["points"]):
+    if any(p["backend"] == "dpdk" for p in points):
+        lines.extend(["", "DPDK flavors use a DPDK TCP server and the same kernel TCP client as `tcp`. "
+                      "Server workers each own one hardware queue."])
+    if settings.get("split_networks"):
+        lines.extend(["", "The server inventory specifies different addresses for RDMA, libfabric "
+                      "and rsocket (`rdma_ip`) versus TCP and DPDK (`data_ip`)."])
+    if settings.get("mana_rearm_fix") and any(p["backend"] in grid.RDMA_BACKENDS for p in points):
         lines.extend(["", "RDMA endpoints used the private MANA CQ rearm backport "
                       "(`2e9811b6`), not the system provider."])
     if settings.get("native_ring_sizing") == "adaptive":

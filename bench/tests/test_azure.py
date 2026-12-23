@@ -1,8 +1,9 @@
+from contextlib import ExitStack, nullcontext
 from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -40,14 +41,14 @@ class AzureInventoryTests(unittest.TestCase):
     def dual_nics(self, rdma=False):
         for i in range(2):
             primary = self.nics[f"test-nic-{i}"]
-            primary.update(primary=True, enableGuestRdma=False)
+            primary.update(primary=True, enableGuestRdma=rdma)
             self.nics[f"test-data-nic-{i}"] = dict(
                 primary=False, virtualMachine=primary["virtualMachine"],
-                enableAcceleratedNetworking=True, enableGuestRdma=rdma,
+                enableAcceleratedNetworking=True, enableGuestRdma=False,
                 macAddress=f"00-0D-3A-01-02-0{i}",
                 ipConfigurations=[{"properties": {"privateIPAddress": f"10.0.2.{4 + i}"}}])
 
-    def test_dpdk_separates_ssh_from_data_and_combined_uses_data_for_rdma(self):
+    def test_combined_keeps_rdma_on_port_one_and_dpdk_on_private_secondary(self):
         self.dual_nics()
         server = self.resolve("dpdk")["vm1"]
         self.assertEqual(server, dict(vm_name="test-vm-0", ansible_host="192.0.2.20",
@@ -56,7 +57,9 @@ class AzureInventoryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "enableGuestRdma"):
             self.resolve("combined")
         self.dual_nics(rdma=True)
-        self.assertEqual(self.resolve("combined")["vm1"], dict(server, rdma_ip="10.0.2.4"))
+        self.assertEqual(self.resolve("combined")["vm1"], dict(server, rdma_ip="10.0.1.5"))
+        with patch.dict(self.nics["test-data-nic-0"], enableGuestRdma=True):
+            self.assertEqual(self.resolve("combined")["vm1"], dict(server, rdma_ip="10.0.1.5"))
 
     def test_rejects_unsafe_data_nics(self):
         self.dual_nics()
@@ -95,6 +98,36 @@ class AzureInventoryTests(unittest.TestCase):
 
 
 class DpdkProbeTests(unittest.TestCase):
+    def handoff(self, default="eth0"):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        lock = stack.enter_context(tempfile.TemporaryFile())
+        stack.enter_context(patch.object(dpdk_probe, "open", return_value=lock, create=True))
+        device = dict(interface="eth1", vf="ens1d1", pmd="mana", pci="7870:00:00.0")
+        stack.enter_context(patch.object(dpdk_probe, "probe", return_value=device))
+        stack.enter_context(patch.object(dpdk_probe, "netvsc_channel", return_value=nullcontext("test-guid")))
+        stack.enter_context(patch.object(Path, "read_text", return_value="0x1003"))
+        stack.enter_context(patch.object(Path, "exists", return_value=True))
+        stack.enter_context(patch.object(dpdk_probe.subprocess, "run"))
+        stack.enter_context(patch.object(dpdk_probe.subprocess, "check_output", side_effect=[
+            '[{"dev":"' + default + '"}]', '[{"dev":"eth1","prefsrc":"10.0.2.4"}]']))
+        link = stack.enter_context(patch.object(dpdk_probe, "link"))
+        args = ["--bind", "10.0.2.4:50051", "--mac", "00:0d:3a:01:02:03", "--pci", device["pci"]]
+        return dpdk_probe.mana_handoff("10.0.1.4", "10.0.2.5", args), link
+
+    def test_mana_never_releases_the_default_route(self):
+        handoff, link = self.handoff(default="eth1")
+        with self.assertRaisesRegex(ValueError, "default-route"), handoff:
+            self.fail("started DPDK on the default route")
+        link.assert_not_called()
+
+    def test_mana_restores_both_links_on_failed_server_start(self):
+        handoff, link = self.handoff()
+        with self.assertRaisesRegex(OSError, "startup"), handoff:
+            raise OSError("startup failed")
+        self.assertEqual(link.call_args_list, [call("eth1", "down"), call("ens1d1", "down"),
+                                               call("eth1", "up"), call("ens1d1", "up")])
+
     def test_requires_distinct_interfaces_and_data_route(self):
         management_ip, data_ip = "10.0.1.4", "10.0.2.5"
         mac = "00:0d:3a:01:02:03"

@@ -24,7 +24,7 @@ def read_nic(group_id, vm, nic, *, rdma):
         raise ValueError(f"{nic} is not attached to {vm}")
     if props.get("enableAcceleratedNetworking") is not True:
         raise ValueError(f"{nic}: enableAcceleratedNetworking is not enabled")
-    if props.get("enableGuestRdma", False) is not rdma:
+    if rdma is not None and props.get("enableGuestRdma", False) is not rdma:
         raise ValueError(f"{nic}: expected enableGuestRdma={rdma}")
     configs = props.get("ipConfigurations") or []
     if len(configs) != 1:
@@ -44,7 +44,7 @@ def inventory(group, prefix, user, key, profile="rdma"):
     for i in range(2):
         vm = f"{prefix}-vm-{i}"
         nic = f"{prefix}-nic-{i}"
-        primary, management_ip, public_id = read_nic(group_id, vm, nic, rdma=profile == "rdma")
+        primary, management_ip, public_id = read_nic(group_id, vm, nic, rdma=profile != "dpdk")
         if not public_id:
             raise ValueError(f"{nic}: missing public address")
         public = az("network", "public-ip", "show", "--ids", public_id, "--query", "ipAddress")
@@ -52,10 +52,11 @@ def inventory(group, prefix, user, key, profile="rdma"):
             raise ValueError(f"{nic}: public IP not allocated")
         host = dict(vm_name=vm, ansible_host=str(IPv4Address(public)))
         private_ips.add(management_ip)
-        data_ip = management_ip
         if profile != "rdma":
             data_nic = f"{prefix}-data-nic-{i}"
-            data, data_ip, data_public = read_nic(group_id, vm, data_nic, rdma=profile == "combined")
+            # Existing combined pairs may also have Guest RDMA enabled on port 2.
+            data, data_ip, data_public = read_nic(group_id, vm, data_nic,
+                                                  rdma=None if profile == "combined" else False)
             if primary.get("primary") is not True or data.get("primary") is not False or data_public:
                 raise ValueError(f"{data_nic}: expected a private secondary NIC on {vm}")
             mac = (data.get("macAddress") or "").lower().replace("-", ":")
@@ -64,7 +65,7 @@ def inventory(group, prefix, user, key, profile="rdma"):
             host.update(management_ip=management_ip, data_ip=data_ip, data_mac=mac)
             private_ips.add(data_ip)
         if profile != "dpdk":
-            host["rdma_ip"] = data_ip
+            host["rdma_ip"] = management_ip
         hosts[f"vm{i + 1}"] = host
     if len(private_ips) != (2 if profile == "rdma" else 4):
         raise ValueError("duplicate private address across Azure NICs")

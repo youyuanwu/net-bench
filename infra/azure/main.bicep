@@ -80,13 +80,13 @@ resource publicIps 'Microsoft.Network/publicIPAddresses@2024-05-01' = [for (size
   }
 }]
 
-// The original single-NIC profile shares the primary NIC with Guest RDMA.
+// MANA only advertises RDMA-CM on port 1, including on dual-NIC VMs.
 resource nics 'Microsoft.Network/networkInterfaces@2026-07-01' = [for (size, i) in sizes: {
   name: '${namePrefix}-nic-${i}'
   location: location
   properties: {
     enableAcceleratedNetworking: true
-    enableGuestRdma: !dualNic
+    enableGuestRdma: profile != 'dpdk'
     ipConfigurations: [
       {
         name: 'ipconfig1'
@@ -109,7 +109,7 @@ resource dataNics 'Microsoft.Network/networkInterfaces@2026-07-01' = [for (size,
   location: location
   properties: {
     enableAcceleratedNetworking: true
-    enableGuestRdma: profile == 'combined'
+    enableGuestRdma: false
     ipConfigurations: [
       {
         name: 'ipconfig1'

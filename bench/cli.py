@@ -95,12 +95,12 @@ def main(argv=None):
     else:
         settings, points = grid.plan(args)
         if args.mana_rearm_fix:
-            if args.local or all(p["backend"] == "tcp" for p in points):
+            if args.local or not any(p["backend"] in grid.RDMA_BACKENDS for p in points):
                 raise ValueError("--mana-rearm-fix requires an SSH RDMA flavor")
             settings["mana_rearm_fix"] = True
         if args.local and (args.inventory or args.server_device or args.client_device):
             raise ValueError("inventory and server/client devices are SSH options")
-        if args.device and (not args.local or all(p["backend"] == "tcp" for p in points)):
+        if args.device and (not args.local or not any(p["backend"] in grid.RDMA_BACKENDS for p in points)):
             raise ValueError("--device requires a local RDMA flavor")
         if (args.server_device or args.client_device) and not any(p["backend"] == "libfabric" for p in points):
             raise ValueError("server/client device selection requires a fabric flavor")
@@ -115,7 +115,8 @@ def main(argv=None):
         if args.dry_run or args.preflight:
             if args.mana_rearm_fix:
                 print("MANA: private CQ rearm backport (2e9811b6) for RDMA endpoints")
-            fields = ("flavor", "workload", "payload", "connections", "in_flight", "threads", "target_rps")
+            fields = ("flavor", "workload", "payload", "connections", "in_flight", "threads", "target_rps",
+                      "poll_mode", "dpdk_cores")
             if args.native_ring_sizing == "adaptive":
                 fields += ("ring_max_msg", "ring_queue_depth")
             for p in points:

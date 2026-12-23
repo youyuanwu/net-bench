@@ -107,6 +107,9 @@ class FlavorTests(unittest.TestCase):
     def test_reject_incompatible_combinations_before_host_access(self):
         with patch.object(collect, "execute") as execute:
             for options in (["--workload", "grpc", "--flavor", "fabric"],
+                            ["--workload", "http1", "--flavor", "dpdk"],
+                            ["--local", "--flavor", "dpdk-interrupt"],
+                            ["--mana-rearm-fix", "--flavor", "tcp,dpdk"],
                             ["--workload", "http1", "--flavor", "rdma-busy"],
                             ["--workload", "http1", "--in-flight", "4"],
                             ["--flavor", "fabric-local", "--threads", "2"]):
@@ -379,6 +382,45 @@ class TwoStageTests(unittest.TestCase):
 
 
 class PreflightTests(unittest.TestCase):
+    def test_dpdk_only_probes_data_nics_and_excludes_insufficient_server_capacity(self):
+        args = cli.parser().parse_args(["collect", "--profile", "smoke", "--threads", "2",
+                                        "--flavor", "tcp,dpdk,dpdk-interrupt,dpdk-adaptive"])
+        settings, points = grid.plan(args)
+        device = dict(interface="eth1", pci="c001:00:02.0", ip="10.0.2.4", mac="00:0d:3a:01:02:03",
+                      gateway="10.0.2.1", cpus=[1, 4], queues=2, required_pages=512, free_pages=512,
+                      management_ip="10.0.1.4", peer="10.0.2.5", pmd="mlx5")
+        hosts = {"vm1": {"dpdk": device}, "vm2": {}}
+        with patch.object(collect.ssh_runner, "discover", return_value=hosts) as discover:
+            _, eligible, excluded = collect.prepare(args, settings, points)
+            discover.assert_called_once_with(args.inventory, ["dpdk", "rdma"], False, False)
+        self.assertFalse(excluded)
+        tcp, *dpdk = eligible
+        self.assertEqual([p["poll_mode"] for p in dpdk], ["busy", "interrupt", "adaptive"])
+        for point in dpdk:
+            self.assertEqual(point["dpdk_cores"], "1,4")
+            self.assertEqual(grid.endpoint_args(point), grid.endpoint_args(tcp))
+        for change in (dict(queues=1), dict(cpus=[1]), dict(free_pages=511)):
+            with self.subTest(change=change), patch.dict(device, change):
+                allowed, skips = preflight.partition(points, hosts, False)
+                self.assertEqual(allowed, [tcp])
+                self.assertEqual([s["role"] for s in skips], ["server"] * 3)
+
+    def test_mana_allows_only_single_queue_busy_dpdk_and_keeps_tcp_controls(self):
+        device = dict(interface="eth1", pmd="mana", cpus=[0, 1], queues=2,
+                      required_pages=1024, free_pages=1024)
+        hosts = {"vm1": {"dpdk": device}, "vm2": {}}
+        _, points = plan("--profile", "smoke", "--flavor", "tcp,dpdk,dpdk-interrupt,dpdk-adaptive")
+        eligible, excluded = preflight.partition(points, hosts, False)
+        self.assertEqual([p["flavor"] for p in eligible], ["tcp", "dpdk"])
+        self.assertEqual([s["point"]["flavor"] for s in excluded], ["dpdk-interrupt", "dpdk-adaptive"])
+        for item in excluded:
+            self.assertIn("RX interrupts", item["reason"])
+        _, points = plan("--profile", "smoke", "--flavor", "tcp,dpdk", "--threads", "2")
+        eligible, (skip,) = preflight.partition(points, hosts, False)
+        self.assertEqual(eligible, points[:1])
+        self.assertIn("ARP", skip["reason"])
+        self.assertEqual(skip["kind"], "compatibility")
+
     def setUp(self):
         self.hosts = {}
         for name in ("vm1", "vm2"):
@@ -699,6 +741,7 @@ class ArchiveTests(unittest.TestCase):
     def test_regeneration_groups_matched_loads_and_rejects_mislabeled_results(self):
         settings, points = plan("--profile", "smoke", "--flavor", "fabric,fabric-local",
                                 "--payload", "64,8192", "--repeats", "3")
+        settings["split_networks"] = True
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
             directory = Path(tmp)
             (directory / "results").mkdir()
@@ -715,6 +758,8 @@ class ArchiveTests(unittest.TestCase):
                 rows = list(csv.DictReader(f))
             self.assertEqual([r["throughput_rps"] for r in rows], ["20", "21", "22", "23"])
             markdown = (directory / "report.md").read_text()
+            self.assertIn("different addresses", markdown)
+            self.assertNotIn("separate data NIC", markdown)
             self.assertEqual(markdown.count("## echo"), 2)
             self.assertEqual(markdown.count("| fabric-local |"), 2)
             cli.main(["report", tmp])

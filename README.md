@@ -97,6 +97,12 @@ Native FD and SharedFd support all three workloads. `rsocket-busy` uses
 the cooperative busy-poll driver instead of the blocking rsocket driver.
 Both rsocket modes are echo-only and subject to the same MANA exclusions.
 
+For remote TCP echo with a DPDK server, select `dpdk` (busy polling),
+`dpdk-interrupt` or `dpdk-adaptive`. All three use the same kernel client as
+`tcp`. They require [dedicated data NICs](#azure-dpdk-host-preparation) and
+are never selected by default. **On Azure MANA use `dpdk` with `--threads 1`.**
+See [DPDK driver limitations](docs/dpdk.md).
+
 Libfabric verbs supports echo only:
 
 | Transport | Shared FD | Shared busy-poll | LocalSet FD | LocalSet busy-poll |
@@ -127,8 +133,9 @@ each workload uses its supported primary flavors. HTTP/1.1 always runs at
 depth one. Explicit unsupported combinations fail before running any point.
 Override timing with `--warmup`, `--duration` and `--repeats`.
 
-`--threads` is one Tokio worker count per endpoint for the entire collection,
-default 1. Run each CPU budget separately. Locally the two processes get
+`--threads` is the worker count per endpoint for the entire collection,
+default 1. On a DPDK server each worker owns one hardware queue and runs on
+a separate physical core. Run each CPU budget separately. Locally the two processes get
 disjoint sets of that many physical cores. TCP-only runs use loopback;
 mixed runs use the selected RXE interface address. A local RDMA run needs
 one active RXE link or an explicit `--device`; no devices are configured.
@@ -270,7 +277,12 @@ Collections apply the same checks automatically. The planner checks both
 endpoints for active devices, QP and CQ capacity, READ support, registered
 memory and memlock limits, and requested libfabric capabilities. Local
 endpoints share NIC resources but have separate process memlock limits.
-TCP-only plans do not probe RDMA limits.
+TCP and DPDK plans do not probe RDMA limits unless an RDMA flavor is also
+selected. For DPDK, discovery verifies both data routes and the server VF,
+DPDK version and hugepage mount. Insufficient queues, physical cores or free
+hugepages exclude DPDK points without dropping matching TCP controls.
+Driver startup can still reject RSS or interrupt configuration. A successful
+start does not prove that traffic reached every queue.
 
 Native dedicated FD uses one CQ pair per connection. Shared FD and busy
 polling reserve the aggregate depth in one pair; busy polling is also
@@ -322,9 +334,11 @@ direct SSH supervisors cancel on stdin EOF.
 Without `--local`, collection uses prepared Linux hosts `vm1` (server) and
 `vm2` (client). Provide an Ansible inventory, noninteractive OpenSSH,
 Python 3.10+ and Linux `pidfd_open` on the hosts. The controller needs
-`ansible-core`. Set `ansible_host` for SSH and `data_ip` for the private
-benchmark address. For older inventories the runner falls back to `rdma_ip`,
-then `ansible_host`. Allow port 50051 between the hosts.
+`ansible-core`. Set `ansible_host` for SSH, `data_ip` for TCP and DPDK,
+and `rdma_ip` for RDMA, libfabric and rsocket. With just one private address
+all flavors use it; with neither the runner uses `ansible_host`. Allow
+port 50051 between the hosts. Reports distinguish different server addresses,
+which can belong to the same interface in a custom inventory.
 
 ```sh
 export ANSIBLE_INVENTORY=/absolute/path/to/inventory
@@ -341,7 +355,7 @@ key stays on `vm1`. Use hosts compatible with the controller's binaries.
 Deployment does not provision VMs or configure RDMA. For libfabric, the
 per-role device flags override inventory `libfabric_device`. Otherwise the
 planner matches the server address and client route to active RDMA links.
-SSH does not change host CPU affinity.
+SSH does not change host CPU affinity. The DPDK server pins its own workers.
 
 ### Azure deployment profiles
 
@@ -355,12 +369,15 @@ change the profile of an existing deployment.
 |---|---:|---|---|
 | `rdma` | 1 | Primary private IP | Primary NIC |
 | `dpdk` | 2 | Private secondary NIC | Disabled |
-| `combined` | 2 | Private secondary NIC | Secondary NIC |
+| `combined` | 2 | Primary private IP for RDMA; secondary for TCP/DPDK | Primary NIC |
 
 Both dual-NIC profiles require VM sizes supporting two accelerated NICs.
 `combined` also requires Guest RDMA support. The primary NIC carries SSH on
 `10.0.1.0/24` via its public IP; the secondary NIC has no public IP and uses
 `10.0.2.0/24`. The separate subnets let the kernel route TCP over the data NIC.
+On Linux 7.0 the MANA driver exposes RDMA-CM only on port 1, even when
+port 2 reports an active RoCE link. Combined deployments use different NICs;
+the report records the distinct address selection.
 
 ### Azure Boost Guest RDMA
 
@@ -416,7 +433,6 @@ preparation nor testing reboots the VMs.
 
 ### Azure DPDK host preparation
 
-The DPDK server is launched manually; there is no collector flavor yet.
 Use the Azure CLI, SSH key and environment setup above, with a fresh resource
 group. Set `AZURE_VM_SIZE` explicitly for dual-NIC deployments; use
 `AZURE_CLIENT_SIZE` to override the client size.
@@ -430,9 +446,12 @@ just prepare-dpdk
 ```
 
 Use `combined` instead of `dpdk` in the Azure commands to also run
-`just prepare-rdma` and `just rping-test` on the data network. Both profiles
+`just prepare-rdma` and `just rping-test` on the primary private network. Both profiles
 record `management_ip`, `data_ip` and `data_mac` in the inventory. `combined`
-also sets `rdma_ip` to the data address.
+sets `rdma_ip` to the primary private address even if both NICs have Guest
+RDMA enabled. For an upgraded pair, set `AZURE_NAME_PREFIX` to the
+original prefix and run `just inventory-refresh combined` rather than
+reapplying the template.
 
 [DPDK preparation](infra/ansible/prepare_dpdk.yml) requires both private IPs
 to be configured in each guest. It verifies the data MAC and peer route on
@@ -444,39 +463,40 @@ a poll mode driver or certify hardware performance.
 
 ### DPDK TCP echo
 
-Build on a Linux host matching the server's architecture and DPDK packages.
+Build on a Linux controller matching the server's architecture and DPDK packages.
 On Ubuntu 26.04 with updates, install `libdpdk-dev`, `libjitterentropy3-dev`,
 `pkgconf` and `libclang-dev` as described in [dpdk-net](dpdk-net/README.md).
-The server uses the production DPDK crates, not the upstream HTTP benchmarks.
+For MANA the controller SDK must include both `net/mana` and `net/netvsc`
+with their PCI and VMBus drivers. The guest needs `uio_hv_generic`.
+The controller also needs the [RDMA build dependencies](rdma-io/README.md)
+for the existing kernel TCP client and control server. The DPDK server uses
+the production DPDK crates, not the upstream HTTP benchmarks.
+
+Use a dedicated VM pair. On MANA the server's secondary NIC is unavailable
+to Linux during each DPDK sample. See [driver limitations, NIC handoff and
+manual debugging](docs/dpdk.md) before running on hardware.
 
 ```sh
-just build-dpdk
-just test-dpdk   # virtual ring, no PCI access, hugepages or root required
-cargo build --locked --release -p rdma-io-bench --bin rdma-bench-client
+just test-dpdk       # optional virtual ring test; no PCI, hugepages or root required
+just deploy-dpdk     # controller build and role-specific Ansible deployment
+just bench collect --profile smoke --flavor tcp,dpdk --preflight
+just bench run --flavor dpdk
+just bench collect --profile standard --threads 1 --flavor tcp,dpdk
 ```
 
-Copy the release binaries from `build/target/release` to their respective
-hosts. For `vm1`, use only the dedicated data VF's PCI address and lowercase
-MAC reported by `just prepare-dpdk`. Never select the SSH interface. Use the
-data subnet's gateway and one allowed CPU ID per queue, separated by commas.
+`just deploy-dpdk` installs the TCP control pair and places the DPDK server,
+supervisor and NIC checks in the root-owned `/usr/local/libexec/net-bench` on `vm1`.
+Both deployment builds use `build/target/release` even if `CARGO_TARGET_DIR` is set.
+The login must already have noninteractive sudo access on `vm1` for that
+supervisor. Deployment does not change sudo policy. Only the DPDK server uses
+privileged execution during measurement. For libfabric comparisons on a
+`combined` pair also run `just deploy`.
 
-```sh
-# vm1, with the privileges required for the data VF and hugepages
-./dpdk-bench-server --bind "$DATA_IP:50051" --gateway 10.0.2.1 \
-    --pci "$DATA_PCI" --mac "$DATA_MAC" --cores 0 --poll-mode busy
-
-# vm2, after the server reports that all queues are listening
-./rdma-bench-client --connect "$DATA_IP:50051" --mode echo --transport tcp \
-    --threads 1 --connections 1 --payload 64 --in-flight 1 \
-    --warmup 1 --duration 3 --report json
-```
-
-`DATA_IP` is the server's private secondary address on both hosts. Stop the
-server with SIGINT or SIGTERM after the client exits. Multiple queues require
-RSS. `--poll-mode interrupt` and `--poll-mode adaptive` require independent RX
-interrupts per queue. Adaptive mode defaults to 64 idle turns before arming
-interrupts; override with `--idle-poll-threshold`. The client reports `tcp`
-because it uses the kernel TCP stack; record the server configuration separately.
+`run` and `collect` use the private data address for both server types.
+The DPDK server polls continuously unless you choose an interrupt or adaptive
+flavor. Adaptive polling arms interrupts after 64 idle turns. The archive
+records the server poll mode, CPUs, VF and DPDK revision alongside the kernel
+client's `tcp` measurement. CPU and RSS metrics remain client-side.
 
 ### Azure MANA smoke checks
 

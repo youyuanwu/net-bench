@@ -7,33 +7,12 @@
     required_pages: "{{ dpdk_hugepages | default(1024) | int }}"
     page_dir: /sys/kernel/mm/hugepages/hugepages-2048kB
   tasks:
-    - name: Require a dual-NIC inventory before modifying either host
-      ansible.builtin.assert:
-        that:
-          - management_ip is defined
-          - data_ip is defined
-          - data_mac is defined
-          - required_pages | int > 0
-        fail_msg: Use a dpdk or combined inventory and a positive 2 MiB page count
-
-    - name: Verify both data routes and identify the server VF without rebinding it
-      ansible.builtin.command:
-        argv:
-          - python3
-          - -c
-          - "{{ lookup('ansible.builtin.file', playbook_dir + '/../../bench/dpdk_probe.py') }}"
-          - "{{ inventory_hostname }}"
-          - "{{ management_ip }}"
-          - "{{ data_ip }}"
-          - "{{ data_mac }}"
-          - "{{ hostvars['vm2' if inventory_hostname == 'vm1' else 'vm1'].data_ip }}"
-      register: probe
-      changed_when: false
-      check_mode: false
+    - name: Validate the DPDK network
+      ansible.builtin.import_tasks: probe_dpdk.yml
 
     - name: Show verified data path
       ansible.builtin.debug:
-        msg: "{{ probe.stdout | from_json }}"
+        msg: "{{ dpdk_path.stdout | from_json }}"
 
     - name: Prepare vm1 only; vm2 runs the kernel TCP client
       when: inventory_hostname == 'vm1'
@@ -55,7 +34,7 @@
             test "$(echo "$version" | cut -d. -f1,2)" = 25.11
             ldconfig -p | grep -F "librte_net_${PMD}.so"
           environment:
-            PMD: "{{ (probe.stdout | from_json).pmd }}"
+            PMD: "{{ (dpdk_path.stdout | from_json).pmd }}"
           changed_when: false
           check_mode: false
           when: not ansible_check_mode or not packages.changed
