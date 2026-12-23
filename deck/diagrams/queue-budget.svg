@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1136 222" fill="#10283a" font-family="Aptos, Arial, sans-serif" font-size="28">
+  <title>Receive CQ entries for a 45-entry reservation per connection</title>
+  <text x="28" y="60">32 connections</text>
+  <text x="28" y="122">45 connections</text>
+  <text x="28" y="184">64 connections</text>
+  <g stroke-width="18">
+    <path d="M320 50H976 M320 112H976 M320 174H976" stroke="#d1deda"/>
+    <path d="M320 50H648 M320 112H781.25" stroke="#087469"/>
+    <path d="M320 174H976" stroke="#bf481e"/>
+  </g>
+  <g font-family="monospace" font-weight="bold" text-anchor="end">
+    <text x="1108" y="60">1,440</text>
+    <text x="1108" y="122">2,025</text>
+    <text x="1108" y="184">2,880</text>
+  </g>
+</svg>

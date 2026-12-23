@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1136 368" fill="#10283a" font-family="Aptos, Arial, sans-serif" font-size="25">
+  <title>Credit ring pushes a released count; read ring pulls a four-byte offset</title>
+  <defs>
+    <marker id="data" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto">
+      <path d="M0 0 6 3 0 6Z" fill="#087469"/>
+    </marker>
+    <marker id="control" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto">
+      <path d="M0 0 6 3 0 6Z" fill="#bf481e"/>
+    </marker>
+    <g id="ring" font-family="monospace" font-size="19" font-weight="bold">
+      <text x="10" y="42">WRITER</text><text x="404" y="42">READER</text>
+      <path d="M54 68V286 M448 68V286" stroke="#aabfba" stroke-width="3" stroke-dasharray="6 7"/>
+      <path d="M54 136H448" stroke="#087469" stroke-width="4" marker-end="url(#data)"/>
+      <text x="251" y="113" fill="#087469" font-size="22" text-anchor="middle">WRITE + immediate</text>
+      <circle cx="54" cy="136" r="7" fill="#087469"/>
+    </g>
+  </defs>
+  <path d="M568 26V342" stroke="#c1cecb" stroke-width="2"/>
+  <g transform="translate(33 0)">
+    <use href="#ring"/>
+    <path d="M448 240H54" stroke="#bf481e" stroke-width="4" marker-end="url(#control)"/>
+    <text x="251" y="215" font-family="monospace" font-size="22" font-weight="bold" fill="#bf481e" text-anchor="middle">SEND released count</text>
+    <text x="251" y="334" text-anchor="middle">Credit ring · receiver pushes</text>
+  </g>
+  <g transform="translate(600 0)">
+    <use href="#ring"/>
+    <path d="M54 240H448" stroke="#bf481e" stroke-width="4" marker-end="url(#control)"/>
+    <text x="251" y="215" font-family="monospace" font-size="22" font-weight="bold" fill="#bf481e" text-anchor="middle">READ 4-byte head</text>
+    <text x="251" y="334" text-anchor="middle">Read ring · sender pulls</text>
+  </g>
+</svg>

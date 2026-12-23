@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1136 362" fill="#10283a" font-family="Aptos, Arial, sans-serif" font-size="25">
+  <title>Payload direction and buffer placement for SEND, RDMA WRITE and RDMA READ</title>
+  <defs>
+    <marker id="tip" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto">
+      <path d="M0 0 6 3 0 6Z" fill="#087469"/>
+    </marker>
+  </defs>
+  <g font-family="monospace" font-size="19" font-weight="bold" letter-spacing="1.3">
+    <text x="34" y="45">INITIATOR</text>
+    <text x="756" y="45">PEER MEMORY</text>
+  </g>
+  <g fill="white" stroke="#bfd3cf" stroke-width="2">
+    <rect x="34" y="77" width="268" height="67" rx="8"/>
+    <rect x="34" y="169" width="268" height="67" rx="8"/>
+    <rect x="34" y="261" width="268" height="67" rx="8"/>
+    <rect x="756" y="77" width="340" height="67" rx="8"/>
+    <rect x="756" y="169" width="340" height="67" rx="8"/>
+    <rect x="756" y="261" width="340" height="67" rx="8"/>
+  </g>
+  <g text-anchor="middle">
+    <text x="168" y="119">Send buffer</text><text x="926" y="119">Next posted receive</text>
+    <text x="168" y="211">Source</text><text x="926" y="211">Selected address</text>
+    <text x="168" y="303">Destination</text><text x="926" y="303">Selected address</text>
+    <g fill="#087469" font-family="monospace" font-size="22" font-weight="bold">
+      <text x="528" y="105">SEND</text>
+      <text x="528" y="197">RDMA WRITE</text>
+      <text x="528" y="289">RDMA READ</text>
+    </g>
+  </g>
+  <g stroke="#087469" stroke-width="4" marker-end="url(#tip)">
+    <path d="M329 125H728"/><path d="M329 217H728"/><path d="M728 309H329"/>
+  </g>
+</svg>
