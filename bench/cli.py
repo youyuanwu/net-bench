@@ -60,7 +60,9 @@ def parser():
     root = argparse.ArgumentParser(prog="just bench", description=__doc__)
     commands = root.add_subparsers(dest="command", required=True)
     commands.add_parser("build", help="build both pinned release binary pairs")
-    commands.add_parser("report", help="regenerate CSV and Markdown").add_argument("directory", type=Path)
+    render = commands.add_parser("report", help="regenerate reports or compare two archives offline")
+    render.add_argument("directory", type=Path)
+    render.add_argument("--baseline", type=Path, help="compare against a previous collection with the same environment and loads")
     run = commands.add_parser("run", help="debug one load; Ansible by default")
     load_options(run, single=True)
     run.set_defaults(profile="smoke", repeats=1, sampling="exhaustive", resume=None)
@@ -70,6 +72,8 @@ def parser():
     load_options(p)
     p.set_defaults(runner="ssh")
     p.add_argument("--profile", choices=grid.PROFILES, default="standard")
+    p.add_argument("--comparison", choices=("regular", "fd-compare"), default="regular",
+                   help="fd-compare pairs dedicated FD and SharedFd on each native transport")
     p.add_argument("--repeats", type=number)
     p.add_argument("--sampling", choices=("exhaustive", "two-stage"), default="exhaustive",
                    help="repeat every load (default) or discover peaks and confirm the top two per flavor")
@@ -82,7 +86,10 @@ def main(argv=None):
     if args.command == "build":
         collect.build(["rdma", "libfabric"])
     elif args.command == "report":
-        report.generate(args.directory)
+        if args.baseline:
+            report.compare(args.directory, args.baseline)
+        else:
+            report.generate(args.directory)
     else:
         settings, points = grid.plan(args)
         if args.mana_rearm_fix:

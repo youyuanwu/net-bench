@@ -11,6 +11,7 @@ import grid
 LOAD = ("workload", "payload", "connections", "in_flight", "threads", "flavor")
 METRICS = ("throughput_rps", "cpu_us_per_op", "peak_rss_kb")
 RATE_FIELDS = ("target_rps", "rate_status", "matched_samples", "p999_us", "cpu_cores")
+FD_CHANGES = {"throughput_rps": "throughput_vs_fd_pct", "cpu_us_per_op": "cpu_us_per_op_vs_fd_pct"}
 
 
 def read_sample(path, point, *, archived=True):
@@ -122,13 +123,27 @@ def rate_table(rows, matched, repeats):
     return lines
 
 
-def generate(directory):
+def percent_change(current, baseline):
+    return (current / baseline - 1) * 100 if baseline and current is not None else None
+
+
+def fd_metrics(points, rows):
+    for index, _ in enumerate(grid.fd_pairs(points)):
+        fd, shared = rows[2 * index:2 * index + 2]
+        for metric, field in FD_CHANGES.items():
+            shared[field] = percent_change(shared[metric], fd[metric])
+
+
+def summarize(directory, *, compare_rates=False):
     plan = json.loads((directory / "plan.json").read_text())
     settings = plan["settings"]
     points = plan["points"]
     staged = settings.get("sampling") == "two-stage"
+    paired = settings.get("comparison") == "fd-compare"
     rates = settings.get("rates", [])
     matched = len(rates) == 1
+    if paired and (rates or staged):
+        raise ValueError("fd-compare requires exhaustive sampling without offered rates")
     if rates and staged:
         raise ValueError("offered rates cannot use two-stage sampling")
     selected = set()
@@ -141,7 +156,6 @@ def generate(directory):
         check_shortlist(directory / "shortlist.json", indices)
         selected = set(indices)
     rows = []
-    groups = defaultdict(list)
     for index, point in enumerate(points):
         if point["threads"] != settings["threads"]:
             raise ValueError("worker count changed within a collection")
@@ -160,15 +174,114 @@ def generate(directory):
         for key in ("p50", "p99"):
             row[key + "_us"] = statistics.median(sample["latency_us"][key] for sample in samples)
         if rates:
-            rate_metrics(row, samples, point["target_rps"], matched)
+            rate_metrics(row, samples, point["target_rps"], matched or compare_rates)
         rows.append(row)
-        if confirmed:
-            groups[point["workload"], point["payload"], point["connections"], point["in_flight"]].append(row)
-    exclusions = plan.get("exclusions", [])
-    if not rows and not exclusions:
+    if not rows and not plan.get("exclusions"):
         raise ValueError("empty collection")
+    if paired:
+        fd_metrics(points, rows)
+    return plan, rows
 
-    lines = ["# Network benchmark", "",
+
+def comparison_input(directory):
+    plan, rows = summarize(directory, compare_rates=True)
+    settings = plan["settings"]
+    env = json.loads((directory / "environment.json").read_text())
+    # Endpoint revisions can change, but runtime libraries and providers cannot.
+    if not isinstance(env, dict):
+        raise ValueError(f"{directory}: invalid environment")
+    runner = settings["runner"]
+    families = {grid.binary_family(point) for point in plan["points"]}
+    for name, role in (("vm1", "server"), ("vm2", "client")):
+        host = env if runner == "local" else env.get(name)
+        if not isinstance(host, dict) or not isinstance(host.get("sha256"), dict):
+            raise ValueError(f"{directory}: missing {role} environment or hashes")
+        for family in families:
+            binary = f"{family}-bench-{role}"
+            if not host["sha256"].pop(binary, None):
+                raise ValueError(f"{directory}: missing hash for {binary}")
+    context = (runner, settings.get("mana_rearm_fix", False), settings.get("rust_log", "info"), env)
+    indexed = {}
+    for point, row in zip(plan["points"], rows, strict=True):
+        key = tuple(sorted(point.items()))
+        if key in indexed:
+            raise ValueError(f"{directory}: duplicate load in plan")
+        indexed[key] = row
+    return plan, context, indexed
+
+
+def compare(directory, baseline):
+    plan, context, current = comparison_input(directory)
+    previous, old_context, old = comparison_input(baseline)
+    if context != old_context:
+        raise ValueError("baseline requires the same runner, logging, hardware and provider environment")
+    if current.keys() != old.keys():
+        raise ValueError("baseline requires the same eligible loads, timing and transport settings")
+    metrics = ("throughput_rps", "cpu_us_per_op", "p99_us")
+    rows = []
+    for key, row in current.items():
+        prior = old[key]
+        if any(r.get("stage") == "discovery" for r in (prior, row)):
+            continue
+        result = {k: row[k] for k in LOAD}
+        result["target_rps"] = row.get("target_rps")
+        for metric in metrics:
+            field = "matched_cpu_us_per_op" if metric == "cpu_us_per_op" and "target_rps" in row else metric
+            result["baseline_" + metric] = prior[field]
+            result[metric] = row[field]
+            result[metric + "_change_pct"] = percent_change(row[field], prior[field])
+        rows.append(result)
+    if not rows:
+        raise ValueError("no loads confirmed in both collections")
+
+    lines = ["# Benchmark vs baseline", ""]
+    for label, path, archive in (("Baseline", baseline, previous), ("Current", directory, plan)):
+        revisions = ", ".join(f"{k} `{v}`" for k, v in archive["revisions"].items())
+        lines.append(f"- {label}: `{path.name}`, {archive['settings']['repeats']} repeat(s). {revisions}")
+    if plan["settings"].get("mana_rearm_fix"):
+        lines.append("- Both collections used the private MANA CQ rearm backport (`2e9811b6`).")
+    lines.extend(["", f"{len(rows)} of {len(current)} eligible loads were confirmed in both collections. "
+                  "Cells show baseline -> current medians (change). Higher throughput and lower client "
+                  "CPU/op and p99 are better."])
+    if plan["settings"].get("rates"):
+        lines.extend(["", "At offered rates, CPU/op uses only in-range repeats when the median meets the target."])
+    lines.extend(["", "| Workload | Bytes | Threads | Conns | Depth | Flavor | Target req/s | "
+                  "Req/s | CPU us/op | p99 us |",
+                  "|---|---:|---:|---:|---:|---|---:|---:|---:|---:|"])
+    for row in rows:
+        cells = [row[k] for k in ("workload", "payload", "threads", "connections", "in_flight", "flavor")]
+        cells.append(row["target_rps"] or "-")
+        for metric, precision in zip(metrics, (1, 3, 1)):
+            values = [f"{v:,.{precision}f}" if v is not None else "n/a"
+                      for v in (row["baseline_" + metric], row[metric])]
+            change = row[metric + "_change_pct"]
+            delta = f"{change:+.1f}%" if change is not None else "n/a"
+            cells.append(f"{values[0]} -> {values[1]} ({delta})")
+        lines.append("| " + " | ".join(map(str, cells)) + " |")
+    with (directory / "comparison.csv").open("w", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+    text = "\n".join(lines) + "\n"
+    (directory / "comparison.md").write_text(text)
+    print(text, end="")
+
+
+def generate(directory):
+    plan, rows = summarize(directory)
+    settings = plan["settings"]
+    points = plan["points"]
+    exclusions = plan.get("exclusions", [])
+    staged = settings.get("sampling") == "two-stage"
+    paired = settings.get("comparison") == "fd-compare"
+    rates = settings.get("rates", [])
+    matched = len(rates) == 1
+    groups = defaultdict(list)
+    for row in rows:
+        if row.get("stage") != "discovery":
+            groups[row["workload"], row["payload"], row["connections"], row["in_flight"]].append(row)
+
+    lines = ["# Dedicated FD vs SharedFd" if paired else "# Network benchmark", "",
              f"{settings['profile']} / {settings['runner']} / {settings['threads']} worker(s) per endpoint / "
              f"median of {settings['repeats']} run(s). CPU and RSS are client-side.", "",
              "Revisions: " + ", ".join(f"{k} `{v}`" for k, v in plan["revisions"].items())]
@@ -176,9 +289,13 @@ def generate(directory):
         lines.extend(["", "RDMA endpoints used the private MANA CQ rearm backport "
                       "(`2e9811b6`), not the system provider."])
     if staged and points:
-        lines.extend(["", f"Two-stage: {len(points)} discovery points, {len(selected)} confirmed loads. "
+        confirmed = sum(row["stage"] == "confirmed" for row in rows)
+        lines.extend(["", f"Two-stage: {len(points)} discovery points, {confirmed} confirmed loads. "
                       "Medians include discovery. TCP ratios use the same load, not the independent TCP peak."])
         lines.extend(peak_table(rows))
+    if paired:
+        lines.extend(["", "Changes compare SharedFd to dedicated FD at the same load and transport. "
+                      "Higher req/s and lower CPU us/op are better."])
     if rates:
         title = "Matched throughput" if matched else "Loaded latency"
         lines.extend(["", f"## {title}", "",
@@ -192,11 +309,17 @@ def generate(directory):
         if rates:
             lines.extend(rate_table(group, matched, settings["repeats"]))
             continue
-        lines.extend(["| Flavor | Req/s | p50 us | p99 us | CPU us/op | RSS MiB |",
-                      "|---|---:|---:|---:|---:|---:|"])
+        extra = " Req/s vs FD | CPU/op vs FD |" if paired else ""
+        lines.extend(["| Flavor | Req/s | p50 us | p99 us | CPU us/op | RSS MiB |" + extra,
+                      "|---|---:|---:|---:|---:|---:|" + ("---:|---:|" if paired else "")])
         for row in group:
-            lines.append(f"| {row['flavor']} | {row['throughput_rps']:,.1f} | {row['p50_us']:.1f} | "
-                         f"{row['p99_us']:.1f} | {row['cpu_us_per_op']:.3f} | {row['peak_rss_kb']/1024:.2f} |")
+            line = (f"| {row['flavor']} | {row['throughput_rps']:,.1f} | {row['p50_us']:.1f} | "
+                    f"{row['p99_us']:.1f} | {row['cpu_us_per_op']:.3f} | {row['peak_rss_kb']/1024:.2f} |")
+            if paired:
+                for field in FD_CHANGES.values():
+                    value = row.get(field)
+                    line += f" {value:+.1f}% |" if value is not None else " n/a |"
+            lines.append(line)
     if exclusions:
         lines.extend(["", f"## Excluded points ({len(exclusions)})", ""])
         lines.extend("- " + exclusion(item) for item in exclusions)
@@ -204,6 +327,8 @@ def generate(directory):
         fields = [*LOAD, *METRICS, "p50_us", "p99_us"]
         if staged:
             fields.extend(["stage", "samples"])
+        if paired:
+            fields.extend(FD_CHANGES.values())
         if rates:
             fields.extend(RATE_FIELDS)
             if matched:

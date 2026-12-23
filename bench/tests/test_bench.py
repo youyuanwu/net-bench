@@ -57,6 +57,20 @@ class FlavorTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "does not support grpc"):
             plan("--workload", "grpc", "--flavor", "fabric-send-busy")
 
+    def test_busy_streams_use_native_echo_only(self):
+        names = "rdma-send-busy,rdma-credit-busy,rsocket-busy"
+        _, points = plan("--profile", "smoke", "--flavor", names)
+        for point, transport in zip(points, ("send-recv", "credit-ring", "rsocket"), strict=True):
+            args = grid.endpoint_args(point)
+            self.assertEqual(grid.binary_family(point), "rdma")
+            self.assertEqual(args[args.index("--mode") + 1], "stream-echo")
+            self.assertEqual(args[args.index("--transport") + 1], transport)
+            self.assertEqual(args[args.index("--completion-mode") + 1], "busy-poll")
+            self.assertEqual("api_version" in point, transport != "rsocket")
+            for workload in ("grpc", "http1"):
+                with self.assertRaisesRegex(ValueError, "does not support"):
+                    plan("--workload", workload, "--flavor", point["flavor"])
+
     def test_default_tls_comparisons_and_http_depth(self):
         _, points = plan("--workload", "grpc,http1", "--connections", "1", "--payload", "64")
         self.assertEqual([(p["mode"], p["in_flight"]) for p in points],
@@ -205,6 +219,62 @@ class OfferedRateTests(unittest.TestCase):
             self.assertEqual(text.count("| 3.0 | 10.000 | 0.100 |"), 2)
 
 
+class FdComparisonTests(unittest.TestCase):
+    def test_pairs_all_native_workloads_and_deduplicates_transport_filters(self):
+        options = ("--comparison", "fd-compare", "--profile", "smoke")
+        _, points = plan(*options, "--workload", "echo,grpc,http1", "--connections", "1,2")
+        self.assertEqual(len(points), 36)
+        self.assertEqual({p["transport"] for p in points}, {"read-ring", "send-recv", "credit-ring"})
+        for fd, shared in zip(points[::2], points[1::2]):
+            self.assertEqual(fd["completion_mode"], "fd")
+            self.assertEqual(dict(fd, completion_mode="shared-fd", flavor=fd["flavor"] + "-shared-fd"), shared)
+        _, filtered = plan(*options, "--flavor", "rdma-send-shared-fd,rdma-send")
+        self.assertEqual([p["flavor"] for p in filtered], ["rdma-send", "rdma-send-shared-fd"])
+        for flags in (["--sampling", "two-stage"], ["--rate", "100"], ["--flavor", "rdma-busy"],
+                      ["--flavor", "fabric"], ["--flavor", "tcp"], ["--flavor", "rsocket"]):
+            with self.assertRaisesRegex(ValueError, "fd-compare"):
+                plan(*options, *flags)
+
+    def test_interleaved_repeats_and_deltas_compare_medians_not_individual_ratios(self):
+        settings, points = plan("--comparison", "fd-compare", "--profile", "smoke",
+                                "--flavor", "rdma-credit", "--repeats", "3")
+        calls = []
+
+        def measure(point, work):
+            rate, cost = [(100, 4), (120, 1), (50, 2), (150, 3), (110, 8), (300, 5)][len(calls)]
+            calls.append(point["completion_mode"])
+            collect.save(work / "bench-client.json", dict(
+                point, payload_bytes=64, duration_secs=3, total_requests=rate * 3, throughput_rps=rate,
+                errors=0, latency_us=dict(p50=1, p99=2), cpu_us_per_op=cost, peak_rss_kb=1024))
+
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            root = Path(tmp)
+            (root / "results").mkdir()
+            collect.save(root / "plan.json", dict(settings=settings, points=points, revisions={}))
+            collect.run(points, settings, root, measure)
+            self.assertEqual(calls, ["fd", "shared-fd"] * 3)
+            collect.run(points, settings, root, self.fail)
+            report.generate(root)
+            self.assertIn("| +50.0% | -25.0% |", (root / "report.md").read_text())
+            with (root / "summary.csv").open() as stream:
+                fd, shared = csv.DictReader(stream)
+            self.assertEqual(fd["throughput_vs_fd_pct"], "")
+            self.assertEqual(float(shared["throughput_vs_fd_pct"]), 50)
+            self.assertEqual(float(shared["cpu_us_per_op_vs_fd_pct"]), -25)
+            collect.save(root / "plan.json", dict(settings=settings, points=points[:1], revisions={}))
+            with self.assertRaisesRegex(ValueError, "complete FD/SharedFd"):
+                report.generate(root)
+
+    def test_mismatched_queue_settings_and_zero_cost_baseline(self):
+        _, points = plan("--profile", "smoke", "--comparison", "fd-compare", "--flavor", "rdma")
+        rows = [dict(throughput_rps=100, cpu_us_per_op=0), dict(throughput_rps=90, cpu_us_per_op=2)]
+        report.fd_metrics(points, rows)
+        self.assertIsNone(rows[1]["cpu_us_per_op_vs_fd_pct"])
+        points[1]["ring_queue_depth"] -= 1
+        with self.assertRaisesRegex(ValueError, "matching FD/SharedFd"):
+            report.fd_metrics(points, rows)
+
+
 class TwoStageTests(unittest.TestCase):
     def test_stable_ties_and_separate_workloads_without_tcp(self):
         _, points = plan("--profile", "smoke", "--sampling", "two-stage", "--repeats", "3",
@@ -300,6 +370,17 @@ class PreflightTests(unittest.TestCase):
         self.assertEqual(len(allowed), 8)
         self.assertIn("need 2070, limit 2048", excluded[2]["reason"])
 
+    def test_fd_comparison_excludes_only_the_incomplete_pair(self):
+        args = cli.parser().parse_args(["collect", "--comparison", "fd-compare", "--profile", "smoke",
+                                        "--connections", "46"])
+        settings, points = grid.plan(args)
+        with patch.object(collect.ssh_runner, "discover", return_value=self.hosts):
+            _, allowed, excluded = collect.prepare(args, settings, points)
+        self.assertEqual(allowed, points[2:])
+        self.assertEqual([item["point"] for item in excluded], points[:2])
+        self.assertEqual([item["kind"] for item in excluded], ["pair", "capacity"])
+        self.assertIn("matching rdma-shared-fd excluded", excluded[0]["reason"])
+
     def test_client_headroom_and_registered_memory_are_per_endpoint(self):
         _, points = plan("--profile", "smoke", "--flavor", "rdma-send,tcp", "--in-flight", "4")
         client = self.hosts["vm2"]["limits"]
@@ -387,6 +468,89 @@ class PreflightTests(unittest.TestCase):
             self.assertEqual(archive["exclusions"][0]["point"]["connections"], 64)
             self.assertIn("need 2880, limit 2048", (directory / "report.md").read_text())
             self.assertEqual(len((directory / "summary.csv").read_text().splitlines()), 1)
+
+
+class BaselineTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+
+    def archive(self, name, measurements, *options):
+        root = self.root / name
+        (root / "results").mkdir(parents=True)
+        settings, points = plan("--profile", "smoke", "--local", "--flavor", "tcp",
+                                "--connections", ",".join(map(str, measurements)),
+                                "--repeats", str(len(next(iter(measurements.values())))), *options)
+        collect.save(root / "plan.json", dict(settings=settings, points=points, revisions={"net-bench": name}))
+        collect.save(root / "environment.json", dict(server_cpus=[1], client_cpus=[2], sha256={
+            "rdma-bench-client": name, "rdma-bench-server": name}))
+        rates = {count: iter(values) for count, values in measurements.items()}
+
+        def measure(point, work):
+            rate = next(rates[point["connections"]])
+            collect.save(work / "bench-client.json", dict(
+                point, payload_bytes=64, duration_secs=3, errors=0, total_requests=rate * 3,
+                throughput_rps=rate, latency_us=dict(p50=1, p99=rate, p999=rate),
+                cpu_seconds=0.003, cpu_us_per_op=1000 / rate, peak_rss_kb=1024))
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            collect.run(points, settings, root, measure)
+        return root
+
+    def compare(self, current, baseline):
+        with contextlib.redirect_stdout(io.StringIO()):
+            cli.main(["report", str(current), "--baseline", str(baseline)])
+        with (current / "comparison.csv").open() as stream:
+            return list(csv.DictReader(stream))
+
+    def test_reordered_loads_use_validated_medians_and_allow_binary_changes(self):
+        baseline = self.archive("before", {1: [90, 100, 500], 2: [400, 200, 300]})
+        current = self.archive("after", {2: [200], 1: [125]})
+        for root in (current, baseline):
+            (root / "summary.csv").write_text("not a data source")
+        second, first = self.compare(current, baseline)
+        self.assertEqual(second["baseline_throughput_rps"], "300")
+        self.assertEqual(float(first["throughput_rps_change_pct"]), 25)
+        self.assertAlmostEqual(float(first["cpu_us_per_op_change_pct"]), -20)
+        self.assertEqual(float(first["p99_us_change_pct"]), 25)
+        self.assertIn("10.000 -> 8.000 (-20.0%)", (current / "comparison.md").read_text())
+        self.assertFalse((baseline / "comparison.md").exists())
+        for root in (current, baseline):
+            self.assertEqual((root / "summary.csv").read_text(), "not a data source")
+
+    def test_incompatible_environment_load_or_invalid_baseline_rejected(self):
+        baseline = self.archive("before", {1: [100]})
+        current = self.archive("after", {1: [100]})
+        path = baseline / "environment.json"
+        env = json.loads(path.read_text())
+        for changed in (dict(env, client_cpus=[3]), dict(env, sha256={**env["sha256"], "libfabric.so.1": "other"})):
+            collect.save(path, changed)
+            with self.assertRaisesRegex(ValueError, "environment"):
+                self.compare(current, baseline)
+        collect.save(path, env)
+        with self.assertRaisesRegex(ValueError, "eligible loads"):
+            self.compare(self.archive("longer", {1: [100]}, "--warmup", "2"), baseline)
+        result = baseline / "results/00000-1.json"
+        collect.save(result, dict(json.loads(result.read_text()), errors=1))
+        with self.assertRaisesRegex(ValueError, "errors"):
+            self.compare(current, baseline)
+        self.assertFalse((current / "comparison.csv").exists())
+
+    def test_two_stage_only_compares_the_confirmation_intersection(self):
+        baseline = self.archive("before", {1: [300, 300], 2: [200, 200], 3: [100, 100]}, "--sampling", "two-stage")
+        current = self.archive("after", {1: [100, 100], 2: [200, 200], 3: [300, 300]}, "--sampling", "two-stage")
+        row, = self.compare(current, baseline)
+        self.assertEqual(row["connections"], "2")
+        self.assertIn("1 of 3 eligible loads", (current / "comparison.md").read_text())
+
+    def test_unsustained_rate_retains_latency_but_not_matched_cpu_change(self):
+        baseline = self.archive("before", {1: [100]}, "--rate", "100")
+        current = self.archive("after", {1: [80]}, "--rate", "100")
+        row, = self.compare(current, baseline)
+        self.assertEqual(row["cpu_us_per_op_change_pct"], "")
+        self.assertEqual(row["cpu_us_per_op"], "")
+        self.assertAlmostEqual(float(row["p99_us_change_pct"]), -20)
 
 
 class ArchiveTests(unittest.TestCase):

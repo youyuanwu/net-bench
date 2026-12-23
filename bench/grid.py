@@ -23,8 +23,13 @@ FLAVORS = {
     "rdma": Flavor("rdma", "read-ring"),
     "fabric": Flavor("libfabric", "read-ring"),
     "rsocket": Flavor("rsocket", "rsocket", "blocking", "blocking"),
+    "rsocket-busy": Flavor("rsocket", "rsocket", "busy-poll"),
     "rdma-send": Flavor("rdma", "send-recv"),
+    "rdma-send-shared-fd": Flavor("rdma", "send-recv", "shared-fd"),
+    "rdma-send-busy": Flavor("rdma", "send-recv", "busy-poll"),
     "rdma-credit": Flavor("rdma", "credit-ring"),
+    "rdma-credit-shared-fd": Flavor("rdma", "credit-ring", "shared-fd"),
+    "rdma-credit-busy": Flavor("rdma", "credit-ring", "busy-poll"),
     "rdma-shared-fd": Flavor("rdma", "read-ring", "shared-fd"),
     "rdma-busy": Flavor("rdma", "read-ring", "busy-poll"),
     "fabric-send": Flavor("libfabric", "send-recv"),
@@ -32,6 +37,11 @@ FLAVORS = {
     "fabric-credit": Flavor("libfabric", "credit-ring"),
     "fabric-local": Flavor("libfabric", "read-ring", threading="local"),
     "fabric-busy": Flavor("libfabric", "read-ring", "busy-poll"),
+}
+FD_PAIRS = {
+    "read-ring": ("rdma", "rdma-shared-fd"),
+    "send-recv": ("rdma-send", "rdma-send-shared-fd"),
+    "credit-ring": ("rdma-credit", "rdma-credit-shared-fd"),
 }
 TCP_MODES = {"echo": "echo", "grpc": "tcp", "http1": "tcp1"}
 STREAM_MODES = {"echo": "stream-echo", "grpc": "rh2", "http1": "rh1"}
@@ -44,15 +54,44 @@ PROFILES = {
 }
 
 
+def fd_flavors(requested):
+    transports = {}
+    for name in requested or ():
+        transport = FLAVORS[name].transport
+        if name not in FD_PAIRS.get(transport, ()):
+            raise ValueError("fd-compare accepts only native FD or SharedFd flavors")
+        transports[transport] = FD_PAIRS[transport]
+    return [name for pair in (transports or FD_PAIRS).values() for name in pair]
+
+
+def fd_pairs(points):
+    if len(points) % 2:
+        raise ValueError("fd-compare requires complete FD/SharedFd pairs")
+    for index in range(0, len(points), 2):
+        fd, shared = points[index:index + 2]
+        names = FD_PAIRS.get(fd["transport"])
+        if (not names or fd["backend"] != "rdma" or fd.get("completion_mode") != "fd"
+                or fd["flavor"] != names[0]
+                or shared != dict(fd, flavor=names[1], completion_mode="shared-fd")):
+            raise ValueError(f"fd-compare requires matching FD/SharedFd loads at index {index}")
+        yield fd, shared
+
+
 def plan(args):
     settings = {key: getattr(args, key) if getattr(args, key) is not None else default
                 for key, default in PROFILES[args.profile].items()}
     settings.update(profile=args.profile, threads=args.threads, runner="local" if args.local else args.runner)
+    requested = args.flavor
     if args.command == "run":
         for key in ("flavor", "workload", "payload", "connections", "in_flight", "rate"):
             if len(getattr(args, key) or []) > 1:
                 raise ValueError(f"run accepts one --{key.replace('_', '-')}; use collect for sweeps")
         settings.update(profile="single", rust_log=args.rust_log, save_logs=args.save_logs)
+    elif args.comparison == "fd-compare":
+        if args.rate or args.sampling != "exhaustive":
+            raise ValueError("fd-compare requires exhaustive sampling without --rate")
+        requested = fd_flavors(requested)
+        settings["comparison"] = args.comparison
     if args.rate:
         if "grpc" in args.workload:
             raise ValueError("--rate supports echo and http1 only")
@@ -69,7 +108,7 @@ def plan(args):
         settings["sampling"] = args.sampling
     points = []
     for workload in args.workload:
-        flavors = args.flavor or [name for name in PRIMARY if FLAVORS[name].supports(workload)]
+        flavors = requested or [name for name in PRIMARY if FLAVORS[name].supports(workload)]
         depths = settings["in_flight"]
         if workload == "http1":
             if args.in_flight is not None and args.in_flight != [1]:

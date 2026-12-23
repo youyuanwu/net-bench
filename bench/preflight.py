@@ -1,5 +1,7 @@
 """Compare planned loads with the limits of the actual endpoint devices."""
 
+import grid
+
 FRAME = 65536
 
 
@@ -109,18 +111,28 @@ def endpoint_problem(point, host, client, local):
     return None
 
 
-def partition(points, hosts, local):
-    allowed, excluded = [], []
-    for point in points:
+def partition(points, hosts, local, paired=False):
+    def exclusion(point):
         if point["backend"] == "tcp":
-            allowed.append(point)
-            continue
+            return None
         for name, role in (("vm1", "server"), ("vm2", "client")):
             problem = endpoint_problem(point, hosts if local else hosts[name], role == "client", local)
             if problem:
                 kind, reason = problem
-                excluded.append(dict(point=point, role=role, kind=kind, reason=reason))
-                break
-        else:
-            allowed.append(point)
+                return dict(point=point, role=role, kind=kind, reason=reason)
+        return None
+
+    allowed, excluded = [], []
+    groups = grid.fd_pairs(points) if paired else ((p,) for p in points)
+    for group in groups:
+        problems = [exclusion(point) for point in group]
+        if not any(problems):
+            allowed.extend(group)
+            continue
+        for point, problem in zip(group, problems):
+            if problem is None:
+                other = next(item for item in problems if item)
+                problem = dict(point=point, role=other["role"], kind="pair",
+                               reason=f"matching {other['point']['flavor']} excluded: {other['reason']}")
+            excluded.append(problem)
     return allowed, excluded

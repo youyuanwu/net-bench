@@ -92,6 +92,11 @@ def run(points, cfg, directory, measure):
         for repeat in range(2, cfg["repeats"] + 1):
             for index in selected:
                 sample(index, repeat)
+    elif cfg.get("comparison") == "fd-compare":
+        for index in range(0, len(points), 2):
+            for repeat in range(1, cfg["repeats"] + 1):
+                sample(index, repeat)
+                sample(index + 1, repeat)
     else:
         for index in range(len(points)):
             for repeat in range(1, cfg["repeats"] + 1):
@@ -116,7 +121,7 @@ def prepare(args, settings, points):
             for point in points:
                 if point["backend"] == "libfabric":
                     point.update(devices)
-    eligible, excluded = preflight.partition(points, hosts, args.local)
+    eligible, excluded = preflight.partition(points, hosts, args.local, settings.get("comparison") == "fd-compare")
     return hosts, eligible, excluded
 
 
