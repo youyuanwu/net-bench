@@ -4,3 +4,6 @@
 [submodule "libfabric-io"]
 	path = libfabric-io
 	url = https://github.com/youyuanwu/rust-libfabric-io.git
+[submodule "dpdk-net"]
+	path = dpdk-net
+	url = https://github.com/youyuanwu/rust-dpdk-net.git

@@ -1,12 +1,38 @@
 """Run on a benchmark VM; stdin controls the endpoint lifetime."""
 
+from contextlib import contextmanager, nullcontext
 import hashlib
 import os
 from pathlib import Path
 import resource
 import select
+import signal
 import subprocess
 import sys
+
+
+@contextmanager
+def termination_notice():
+    # Wake select without raising inside Popen, child teardown or the NIC handoff.
+    fd = os.eventfd(0, os.EFD_CLOEXEC | os.EFD_NONBLOCK)
+
+    def notify(signum, frame):
+        os.eventfd_write(fd, 1)
+
+    previous = {}
+    try:
+        for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
+            previous[sig] = signal.signal(sig, notify)
+        yield fd
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+        os.close(fd)
+
+
+def check_interrupted(fd):
+    if fd is not None and select.select([fd], [], [], 0)[0]:
+        sys.exit("DPDK supervisor interrupted")
 
 
 def main():
@@ -14,14 +40,27 @@ def main():
     rust_log = "info"
     if args[:1] == ["--rust-log"]:
         _, rust_log, *args = args
-    if args[:1] == ["--mana-rearm-fix"]:
+    dpdk = args[:1] == ["--dpdk"]
+    handoff = nullcontext()
+    notice = nullcontext()
+    if dpdk:
+        if role != "server" or sys.argv[0] == "-c":
+            sys.exit("DPDK requires the installed server supervisor")
+        args.pop(0)
+        if args[:1] == ["--mana-handoff"]:
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            from dpdk_probe import mana_handoff
+            _, management_ip, peer, *args = args
+            handoff = mana_handoff(management_ip, peer, args)
+            notice = termination_notice()
+    elif args[:1] == ["--mana-rearm-fix"]:
         _, expected, *args = args
         provider = Path.home() / "bin/libmana-2e9811b6-rdmav59.so"
         if hashlib.sha256(provider.read_bytes()).hexdigest() != expected:
             sys.exit("MANA provider changed after discovery")
         # libibverbs appends its own private ABI suffix to absolute driver names.
         os.environ["RDMAV_DRIVERS"] = str(provider).removesuffix("-rdmav59.so")
-    fabric = args[:1] == ["--libfabric"]
+    fabric = not dpdk and args[:1] == ["--libfabric"]
     if fabric:
         args.pop(0)
         os.environ.setdefault("FI_MR_CACHE_MONITOR", "disabled")
@@ -34,13 +73,32 @@ def main():
     resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
     os.environ.update(RUST_LOG=rust_log, RUST_BACKTRACE="1")
     os.chdir(Path.home())
-    prefix = "libfabric-bench" if fabric else "rdma-bench"
-    cmd = [f"bin/{prefix}-{role}", *args]
+    if dpdk:
+        cmd = [Path(__file__).with_name("dpdk-bench-server"), *args]
+    else:
+        prefix = "libfabric-bench" if fabric else "rdma-bench"
+        cmd = [f"bin/{prefix}-{role}", *args]
+    with notice as interrupted:
+        with handoff as guid:
+            check_interrupted(interrupted)
+            if guid:
+                cmd.extend(["--vmbus", guid])
+            status = supervise(cmd, role, timeout, dpdk, fabric, interrupted)
+        check_interrupted(interrupted)
+    sys.exit(status)
+
+
+def supervise(cmd, role, timeout, dpdk, fabric, interrupted=None):
     with subprocess.Popen(cmd, stdin=subprocess.DEVNULL) as child:
         try:
             # Wait for child exit or controller EOF without polling during measurement.
             with os.fdopen(os.pidfd_open(child.pid), "rb") as exited:
-                readable, _, _ = select.select([sys.stdin, exited], [], [], timeout)
+                sources = [sys.stdin, exited]
+                if interrupted is not None:
+                    sources.append(interrupted)
+                readable, _, _ = select.select(sources, [], [], timeout)
+            if interrupted in readable:
+                sys.exit("DPDK supervisor interrupted")
             if not readable:
                 sys.exit(f"{role} timed out")
             # Libfabric servers exit after their fixed connection cohort drains.
@@ -57,11 +115,11 @@ def main():
             if child.poll() is None:
                 child.terminate()
                 try:
-                    child.wait(timeout=10)
+                    child.wait(timeout=15 if dpdk else 10)
                 except subprocess.TimeoutExpired:
                     child.kill()
                     sys.exit(f"{role} shutdown timed out")
-        sys.exit(child.returncode)
+        return child.returncode
 
 
 if __name__ == "__main__":

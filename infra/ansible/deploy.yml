@@ -5,7 +5,12 @@
   any_errors_fatal: true
   vars:
     endpoint: "{{ 'server' if inventory_hostname == 'vm1' else 'client' }}"
+    families: "{{ ['rdma'] if deploy_dpdk | default(false) | bool else ['rdma', 'libfabric'] }}"
   tasks:
+    - name: Require dedicated data NICs before DPDK deployment
+      ansible.builtin.import_tasks: probe_dpdk.yml
+      when: deploy_dpdk | default(false) | bool
+
     - name: Stage the optional Ubuntu 26.04 MANA provider outside system search paths
       tags: [never, mana-fix]
       block:
@@ -25,7 +30,8 @@
     - name: Install runtime dependencies
       become: true
       ansible.builtin.apt:
-        name: [libfabric1, libfabric-bin, ibverbs-providers, ibverbs-utils, iproute2, librdmacm1, openssl]
+        name: "{{ ['ibverbs-providers', 'ibverbs-utils', 'iproute2', 'librdmacm1', 'openssl']
+                  + (['libfabric1', 'libfabric-bin'] if 'libfabric' in families else []) }}"
         state: present
         update_cache: true
         cache_valid_time: 3600
@@ -41,13 +47,41 @@
         src: "{{ playbook_dir }}/../../build/target/release/{{ item }}-bench-{{ endpoint }}"
         dest: "~/bin/{{ item }}-bench-{{ endpoint }}"
         mode: '0755'
-      loop: [rdma, libfabric]
+      loop: "{{ families }}"
 
-    - name: Check that both programs load
+    - name: Check that the programs load
       ansible.builtin.command:
         argv: ["~/bin/{{ item }}-bench-{{ endpoint }}", --help]
-      loop: [rdma, libfabric]
+      loop: "{{ families }}"
       changed_when: false
+
+    - name: Install the privileged DPDK server and supervisor outside the login directory
+      when: deploy_dpdk | default(false) | bool and inventory_hostname == 'vm1'
+      become: true
+      vars:
+        libexec: /usr/local/libexec/net-bench
+      block:
+        - name: Create root-owned DPDK directory
+          ansible.builtin.file:
+            path: "{{ libexec }}"
+            state: directory
+            owner: root
+            group: root
+            mode: '0755'
+
+        - name: Install the controller-built server and supervisor
+          ansible.builtin.copy:
+            src: "{{ playbook_dir }}/../../{{ item }}"
+            dest: "{{ libexec }}/{{ item | basename }}"
+            owner: root
+            group: root
+            mode: '0755'
+          loop: [build/target/release/dpdk-bench-server, bench/ssh_endpoint.py, bench/dpdk_probe.py]
+
+        - name: Check that the DPDK binary loads without opening a device
+          ansible.builtin.command:
+            argv: ["{{ libexec }}/dpdk-bench-server", --help]
+          changed_when: false
 
     - name: Create the benchmark certificate and keep its private key on the server
       ansible.builtin.command:

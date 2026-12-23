@@ -2,10 +2,8 @@ default:
     @just --list
 
 inventory := env("ANSIBLE_INVENTORY", "build/inventory.json")
-prefix := env("AZURE_NAME_PREFIX", "rdma")
 admin := env("AZURE_ADMIN_USER", "azureuser")
 ssh_key := env("AZURE_SSH_KEY", home_directory() / ".ssh/id_ed25519")
-server_size := env("AZURE_VM_SIZE", "Standard_F1als_v7")
 
 init:
     git submodule update --init --recursive
@@ -19,24 +17,34 @@ deck port="8000":
 azure-group:
     az group create --name {{quote(env("AZURE_RESOURCE_GROUP"))}} --location {{quote(env("AZURE_LOCATION"))}} -o none
 
-azure-validate: (_azure "validate")
+azure-validate profile="rdma": (_azure "validate" profile)
 
-azure-deploy: (_azure "create") inventory-refresh
+azure-deploy profile="rdma": (_azure "create" profile) (inventory-refresh profile)
 
-_azure action:
+_azure action profile:
     #!/usr/bin/env bash
     set -euo pipefail
+    profile={{quote(profile)}}
+    case "$profile" in
+      rdma) server_size="${AZURE_VM_SIZE:-Standard_F1als_v7}" ;;
+      dpdk|combined) server_size="${AZURE_VM_SIZE:?Set AZURE_VM_SIZE to a size supporting two accelerated NICs}" ;;
+      *) echo "Expected rdma, dpdk or combined" >&2; exit 1 ;;
+    esac
     public_key="$(cat {{quote(ssh_key + ".pub")}})"
     az deployment group {{action}} --resource-group {{quote(env("AZURE_RESOURCE_GROUP"))}} \
         --name net-bench --template-file infra/azure/main.bicep \
-        --parameters location={{quote(env("AZURE_LOCATION"))}} namePrefix={{quote(prefix)}} \
+        --parameters location={{quote(env("AZURE_LOCATION"))}} namePrefix={{quote(env("AZURE_NAME_PREFIX", profile))}} profile="$profile" \
           adminUsername={{quote(admin)}} adminPublicKey="$public_key" sshSource={{quote(env("AZURE_SSH_SOURCE"))}} \
-          serverSize={{quote(server_size)}} clientSize={{quote(env("AZURE_CLIENT_SIZE", server_size))}} \
+          serverSize="$server_size" clientSize="${AZURE_CLIENT_SIZE:-$server_size}" \
         --query properties.provisioningState -o tsv
 
-inventory-refresh:
+inventory-refresh profile="rdma":
     @python3 infra/azure/inventory.py --group {{quote(env("AZURE_RESOURCE_GROUP"))}} \
-        --prefix {{quote(prefix)}} --user {{quote(admin)}} --key {{quote(ssh_key)}}
+        --profile {{quote(profile)}} --prefix {{quote(env("AZURE_NAME_PREFIX", profile))}} \
+        --user {{quote(admin)}} --key {{quote(ssh_key)}}
+
+prepare-dpdk:
+    ANSIBLE_HOST_PATTERN_MISMATCH=error ansible-playbook -i {{quote(inventory)}} infra/ansible/prepare_dpdk.yml
 
 prepare-rdma:
     ANSIBLE_HOST_PATTERN_MISMATCH=error ansible-playbook -i {{quote(inventory)}} infra/ansible/prepare_rdma.yml
@@ -47,8 +55,18 @@ rping-test:
 build:
     python3 bench/cli.py build
 
+build-dpdk:
+    cargo build --locked --release --target-dir build/target -p dpdk-net-bench
+
+test-dpdk:
+    cargo test --locked --release -p dpdk-net-bench
+
 deploy: build
     ansible-playbook -i {{quote(inventory)}} infra/ansible/deploy.yml
+
+deploy-dpdk: build-dpdk
+    cargo build --locked --release --target-dir build/target -p rdma-io-bench
+    ANSIBLE_HOST_PATTERN_MISMATCH=error ansible-playbook -i {{quote(inventory)}} infra/ansible/deploy.yml -e deploy_dpdk=true
 
 deploy-mana-fix:
     python3 infra/build_mana.py

@@ -1,0 +1,24 @@
+---
+- name: Require a dual-NIC inventory before using DPDK
+  ansible.builtin.assert:
+    that:
+      - management_ip is defined
+      - data_ip is defined
+      - data_mac is defined
+      - dpdk_hugepages | default(1024) | int > 0
+    fail_msg: Use a dpdk or combined inventory and a positive 2 MiB page count
+
+- name: Verify both data routes and identify the server VF without rebinding it
+  ansible.builtin.command:
+    argv:
+      - python3
+      - -c
+      - "{{ lookup('ansible.builtin.file', playbook_dir + '/../../bench/dpdk_probe.py') }}"
+      - "{{ inventory_hostname }}"
+      - "{{ management_ip }}"
+      - "{{ data_ip }}"
+      - "{{ data_mac }}"
+      - "{{ hostvars['vm2' if inventory_hostname == 'vm1' else 'vm1'].data_ip }}"
+  register: dpdk_path
+  changed_when: false
+  check_mode: false

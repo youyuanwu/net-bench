@@ -11,7 +11,14 @@ import time
 import grid
 
 PLAYBOOKS = Path(__file__).resolve().parents[1] / "infra/ansible"
+SUPERVISOR = Path(__file__).with_name("ssh_endpoint.py").read_text()
+DPDK_SUPERVISOR = ["sudo", "-A", "/usr/bin/python3", "-I", "/usr/local/libexec/net-bench/ssh_endpoint.py"]
 MIN_AVAILABLE_MB = 256
+SERVER_GRACE = 60
+# MANA can spend up to 45s probing and switching drivers before the server
+# timer starts. Allow another minute for child exit, rebind and route recovery.
+DPDK_STARTUP = 60
+DPDK_RECOVERY = 60
 
 
 def discover(inventory, families, mana_rearm_fix=False, rdma=True):
@@ -63,11 +70,27 @@ def server_address(ip):
     return f"[{ip}]:50051" if ":" in ip else f"{ip}:50051"
 
 
+def endpoint_address(point, ip, rdma_ip):
+    # MANA supports RDMA-CM only on port 1, even when both ports report ACTIVE.
+    if rdma_ip and point["backend"] in grid.RDMA_BACKENDS:
+        return server_address(rdma_ip)
+    return server_address(ip)
+
+
 def endpoint_args(point, role, address, mana_sha256, rust_log):
     serving = role == "server"
-    limit = grid.client_timeout(point) + (60 if serving else 0)
+    limit = grid.client_timeout(point) + (SERVER_GRACE if serving else 0)
     args = [role, str(limit), str(MIN_AVAILABLE_MB), "--rust-log", rust_log]
-    if mana_sha256 and point["backend"] != "tcp":
+    if serving and point["backend"] == "dpdk":
+        if address != server_address(point["dpdk_ip"]):
+            raise ValueError("DPDK server address changed after data NIC discovery")
+        args.append("--dpdk")
+        if point["dpdk_pmd"] == "mana":
+            args.extend(["--mana-handoff", point["dpdk_management_ip"], point["dpdk_peer"]])
+        return [*args, "--bind", address, "--pci", point["dpdk_pci"],
+                "--mac", point["dpdk_mac"], "--gateway", point["dpdk_gateway"],
+                "--cores", point["dpdk_cores"], "--poll-mode", point["poll_mode"]]
+    if mana_sha256 and point["backend"] in grid.RDMA_BACKENDS:
         args.extend(["--mana-rearm-fix", mana_sha256])
     if point["backend"] == "libfabric":
         args.extend(["--libfabric", "--device", point[f"{role}_device"]])
@@ -79,8 +102,18 @@ def endpoint_args(point, role, address, mana_sha256, rust_log):
     return args
 
 
-def ready_message(address, fabric):
-    return ("libfabric " if fabric else "") + f"server listening on {address} "
+def endpoint_command(point, role, address, mana_sha256, rust_log):
+    args = endpoint_args(point, role, address, mana_sha256, rust_log)
+    if role == "server" and point["backend"] == "dpdk":
+        # Only the installed supervisor and server run privileged, never inline
+        # Python or a binary from the benchmark login's writable directory.
+        return [*DPDK_SUPERVISOR, *args]
+    return ["python3", "-c", SUPERVISOR, *args]
+
+
+def ready_message(address, backend):
+    prefix = {"libfabric": "libfabric ", "dpdk": "DPDK "}.get(backend, "")
+    return f"{prefix}server listening on {address} "
 
 
 def check_shutdown(log, fabric):
@@ -88,18 +121,19 @@ def check_shutdown(log, fabric):
         raise RuntimeError("missing graceful server shutdown")
 
 
-def ansible_launcher(inventory, ip, mana_sha256, rust_log):
-    address = server_address(ip)
-
+def ansible_launcher(inventory, ip, mana_sha256, rust_log, rdma_ip=None):
     def measure(point, directory):
+        address = endpoint_address(point, ip, rdma_ip)
         fabric = point["backend"] == "libfabric"
-        limit = grid.client_timeout(point)
-        extra = dict(bench_out=str(directory.resolve()), bench_timeout=limit, bench_fabric=fabric,
-                     bench_ready=ready_message(address, fabric),
-                     bench_server=endpoint_args(point, "server", address, mana_sha256, rust_log),
-                     bench_client=endpoint_args(point, "client", address, mana_sha256, rust_log))
+        dpdk = point["backend"] == "dpdk"
+        watchdog = grid.client_timeout(point) + SERVER_GRACE + (DPDK_STARTUP + DPDK_RECOVERY if dpdk else 20)
+        extra = dict(bench_out=str(directory.resolve()), bench_server_timeout=watchdog, bench_fabric=fabric,
+                     bench_ready_timeout=DPDK_STARTUP if dpdk else 20,
+                     bench_ready=ready_message(address, point["backend"]),
+                     bench_server=endpoint_command(point, "server", address, mana_sha256, rust_log),
+                     bench_client=endpoint_command(point, "client", address, mana_sha256, rust_log))
         result = subprocess.run(["ansible-playbook", "-i", inventory, PLAYBOOKS / "bench_run.yml",
-                                 "-e", json.dumps(extra)], timeout=limit + 150)
+                                 "-e", json.dumps(extra)], timeout=watchdog + 70)
         if result.returncode:
             raise RuntimeError(f"Ansible benchmark failed (exit {result.returncode})")
         check_shutdown(directory / "server.log", fabric)
@@ -118,24 +152,24 @@ def launcher(inventory, mana_sha256=None, rust_log="info"):
             raise ValueError(f"{name} requires an SSH connection")
     server = ssh_command(hosts["vm1"])
     client = ssh_command(hosts["vm2"])
-    ip = hosts["vm1"].get("rdma_ip", hosts["vm1"]["ansible_host"])
-    address = server_address(ip)
-    script = Path(__file__).with_name("ssh_endpoint.py").read_text()
+    server_host = hosts["vm1"]
+    ip = server_host.get("data_ip", server_host.get("rdma_ip", server_host["ansible_host"]))
 
     def measure(point, directory):
+        address = endpoint_address(point, ip, server_host.get("rdma_ip"))
         fabric = point.get("backend") == "libfabric"
+        dpdk = point["backend"] == "dpdk"
         limit = grid.client_timeout(point)
 
         def command(role):
-            return shlex.join(["python3", "-c", script,
-                               *endpoint_args(point, role, address, mana_sha256, rust_log)])
+            return shlex.join(endpoint_command(point, role, address, mana_sha256, rust_log))
 
         log = directory / "server.log"
         with log.open("w") as stderr, subprocess.Popen(
                 [*server, command("server")], stdin=subprocess.PIPE, stdout=stderr, stderr=stderr) as proc:
             try:
-                deadline = time.monotonic() + 20
-                ready = ready_message(address, fabric)
+                deadline = time.monotonic() + (DPDK_STARTUP if dpdk else 20)
+                ready = ready_message(address, point["backend"])
                 while ready not in log.read_text():
                     if proc.poll() is not None:
                         raise RuntimeError(f"server exited before listening ({proc.returncode})")
@@ -165,9 +199,9 @@ def launcher(inventory, mana_sha256=None, rust_log="info"):
             finally:
                 if proc.poll() is None:
                     try:
-                        # EOF cancels a failed libfabric run; only native servers
-                        # use the explicit stop request and SIGTERM handshake.
-                        proc.communicate(input=None if fabric else b"stop\n", timeout=20)
+                        # EOF cancels a failed libfabric run; other servers use SIGTERM.
+                        proc.communicate(input=None if fabric else b"stop\n",
+                                         timeout=DPDK_RECOVERY if dpdk else 20)
                     except subprocess.TimeoutExpired:
                         proc.kill()
                         raise RuntimeError("SSH server shutdown timed out") from None

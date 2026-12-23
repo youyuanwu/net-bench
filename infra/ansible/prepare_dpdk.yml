@@ -1,0 +1,62 @@
+---
+- name: Validate dedicated Azure data NICs and prepare the DPDK server
+  hosts: vm1:vm2
+  gather_facts: false
+  any_errors_fatal: true
+  vars:
+    required_pages: "{{ dpdk_hugepages | default(1024) | int }}"
+    page_dir: /sys/kernel/mm/hugepages/hugepages-2048kB
+  tasks:
+    - name: Validate the DPDK network
+      ansible.builtin.import_tasks: probe_dpdk.yml
+
+    - name: Show verified data path
+      ansible.builtin.debug:
+        msg: "{{ dpdk_path.stdout | from_json }}"
+
+    - name: Prepare vm1 only; vm2 runs the kernel TCP client
+      when: inventory_hostname == 'vm1'
+      become: true
+      block:
+        - name: Install Ubuntu DPDK and accelerated networking providers
+          ansible.builtin.apt:
+            name: [libdpdk-dev, libjitterentropy3-dev, pkgconf, rdma-core, ibverbs-providers]
+            state: present
+            update_cache: "{{ not ansible_check_mode }}"
+            cache_valid_time: 3600
+          register: packages
+
+        - name: Check DPDK 25.11 and the data NIC's poll mode driver
+          ansible.builtin.shell: |
+            set -eu
+            version=$(pkg-config --modversion libdpdk)
+            echo "libdpdk $version"
+            test "$(echo "$version" | cut -d. -f1,2)" = 25.11
+            ldconfig -p | grep -F "librte_net_${PMD}.so"
+          environment:
+            PMD: "{{ (dpdk_path.stdout | from_json).pmd }}"
+          changed_when: false
+          check_mode: false
+          when: not ansible_check_mode or not packages.changed
+
+        - name: Ensure the system huge page filesystem is mounted
+          ansible.builtin.systemd_service:
+            name: dev-hugepages.mount
+            state: started
+
+        - name: Read current 2 MiB page reservation
+          ansible.builtin.command: cat {{ page_dir }}/nr_hugepages
+          register: reserved
+          check_mode: false
+          changed_when: false
+
+        - name: Increase the reservation without shrinking an existing pool
+          ansible.builtin.shell: |
+            echo {{ required_pages | int }} > {{ page_dir }}/nr_hugepages
+          when: reserved.stdout | int < required_pages | int
+
+        - name: Require enough free pages before starting DPDK
+          ansible.builtin.command: cat {{ page_dir }}/free_hugepages
+          register: free_pages
+          changed_when: false
+          failed_when: free_pages.rc != 0 or free_pages.stdout | int < required_pages | int

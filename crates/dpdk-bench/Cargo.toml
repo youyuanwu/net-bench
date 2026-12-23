@@ -1,0 +1,21 @@
+[package]
+name = "dpdk-net-bench"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "dpdk-bench-server"
+path = "src/server.rs"
+
+[dependencies]
+bench-common.workspace = true
+clap.workspace = true
+ctrlc.workspace = true
+dpdk-net.workspace = true
+dpdk-net-util.workspace = true
+tokio.workspace = true
+tokio-util = { workspace = true, features = ["rt"] }
+tracing-subscriber.workspace = true

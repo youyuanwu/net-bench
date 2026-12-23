@@ -21,7 +21,7 @@ TARGET = ROOT / "build/target"
 
 
 def build(families):
-    for repo in (ROOT / "rdma-io", ROOT / "libfabric-io"):
+    for repo in (ROOT / "rdma-io", ROOT / "libfabric-io", ROOT / "dpdk-net"):
         if not (repo / "Cargo.toml").is_file():
             raise ValueError(f"missing {repo.name}; run git submodule update --init --recursive")
     hashes = {}
@@ -106,7 +106,7 @@ def run(points, cfg, directory, measure):
 
 def prepare(args, settings, points):
     families = sorted({grid.binary_family(p) for p in points})
-    rdma = any(p["backend"] != "tcp" for p in points)
+    rdma = any(p["backend"] in grid.RDMA_BACKENDS for p in points)
     if args.local:
         hosts = local.environment(args.device, settings["threads"], rdma)
         if rdma:
@@ -117,6 +117,15 @@ def prepare(args, settings, points):
                 hosts["fi_info"] = subprocess.check_output(["fi_info", "--version"], text=True).strip()
     else:
         hosts = ssh_runner.discover(args.inventory, families, args.mana_rearm_fix, rdma)
+        if "dpdk" in families:
+            device = hosts["vm1"]["dpdk"]
+            for point in points:
+                if point["backend"] == "dpdk":
+                    point.update(dpdk_pci=device["pci"], dpdk_mac=device["mac"],
+                                 dpdk_pmd=device["pmd"], dpdk_peer=device["peer"],
+                                 dpdk_management_ip=device["management_ip"],
+                                 dpdk_gateway=device["gateway"], dpdk_ip=device["ip"],
+                                 dpdk_cores=",".join(map(str, device["cpus"][:point["threads"]])))
         if "libfabric" in families:
             devices = ssh_runner.devices(vars(args), hosts)
             for point in points:
@@ -129,7 +138,11 @@ def prepare(args, settings, points):
 def execute(args, settings, points):
     revisions = {"net-bench": revision(ROOT), "rdma-io": revision(ROOT / "rdma-io"),
                  "libfabric-io": revision(ROOT / "libfabric-io")}
+    if any(p["backend"] == "dpdk" for p in points):
+        revisions["dpdk-net"] = revision(ROOT / "dpdk-net")
     hosts, points, excluded = prepare(args, settings, points)
+    if not args.local and hosts["vm1"].get("rdma_ip"):
+        settings["split_networks"] = True
     for item in excluded:
         print(report.exclusion(item), flush=True)
     if args.local and points:
@@ -155,7 +168,7 @@ def execute(args, settings, points):
         mana_sha256 = hosts["vm1"]["mana"]["sha256"] if args.mana_rearm_fix else None
         if settings["runner"] == "ansible":
             measure = ssh_runner.ansible_launcher(args.inventory, hosts["vm1"]["address"],
-                                                 mana_sha256, settings["rust_log"])
+                                                 mana_sha256, settings["rust_log"], hosts["vm1"].get("rdma_ip"))
         else:
             measure = ssh_runner.launcher(args.inventory, mana_sha256, settings.get("rust_log", "info"))
     run(points, settings, directory, measure)

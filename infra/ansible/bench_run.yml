@@ -5,7 +5,6 @@
   vars:
     # Avoid module staging round trips during the 5 s libfabric accept window.
     ansible_pipelining: true
-    supervisor: "{{ lookup('ansible.builtin.file', playbook_dir + '/../../bench/ssh_endpoint.py') }}"
   tasks:
     - name: Allocate a private server directory
       ansible.builtin.tempfile:
@@ -26,10 +25,10 @@
           ansible.builtin.shell: |
             set -e
             mkfifo control
-            exec python3 -c {{ supervisor | quote }} {{ bench_server | map('quote') | join(' ') }} 0<>control >server.log 2>&1
+            exec {{ bench_server | map('quote') | join(' ') }} 0<>control >server.log 2>&1
           args:
             chdir: "{{ server_dir.path }}"
-          async: "{{ bench_timeout + 80 }}"
+          async: "{{ bench_server_timeout }}"
           poll: 0
           register: server_job
 
@@ -39,20 +38,20 @@
               ansible.builtin.wait_for:
                 path: "{{ server_dir.path }}/server.log"
                 search_regex: "{{ bench_ready | regex_escape }}"
-                timeout: 20
+                timeout: "{{ bench_ready_timeout }}"
 
             - name: Run supervised client
               ansible.builtin.shell: |
                 set -e
                 mkfifo control
-                exec python3 -c {{ supervisor | quote }} {{ bench_client | map('quote') | join(' ') }} 0<>control >bench-client.json 2>client.log
+                exec {{ bench_client | map('quote') | join(' ') }} 0<>control >bench-client.json 2>client.log
               args:
                 chdir: "{{ client_dir.path }}"
               delegate_to: vm2
               register: client
               failed_when: false
           always:
-            - name: Stop native server or cancel an incomplete libfabric cohort
+            - name: Stop server or cancel an incomplete libfabric cohort
               ansible.builtin.command:
                 cmd: timeout 3 sh -c 'echo stop >control'
                 chdir: "{{ server_dir.path }}"
@@ -65,7 +64,7 @@
                 jid: "{{ server_job.ansible_job_id }}"
               register: server
               until: server.finished | bool
-              retries: "{{ bench_timeout + 80 }}"
+              retries: "{{ bench_server_timeout }}"
               delay: 1
               failed_when: false
 

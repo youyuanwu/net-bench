@@ -4,6 +4,11 @@
   gather_facts: false
   any_errors_fatal: true
   tasks:
+    - name: Require an RDMA inventory before changing the hosts
+      ansible.builtin.assert:
+        that: hostvars['vm1'].rdma_ip is defined
+        fail_msg: Use an rdma or combined inventory for hardware RDMA
+
     - name: Install hardware verbs and RDMA-CM tools
       become: true
       ansible.builtin.apt:
@@ -32,7 +37,8 @@
         hard: "{{ limits.stdout_lines[2] }}"
         target: "{{ limits.stdout_lines[3] | int }}"
       ansible.builtin.copy:
-        dest: /etc/security/limits.d/99-net-bench-memlock.conf
+        # Apply after the legacy rdma-io playbook's 99-rdma-memlock.conf.
+        dest: /etc/security/limits.d/99-rdma-net-bench-memlock.conf
         owner: root
         group: root
         mode: '0644'

@@ -44,6 +44,22 @@ def fabric_problem(point, info):
 
 
 def endpoint_problem(point, host, client, local):
+    if point["backend"] == "dpdk":
+        if client:
+            return None
+        device = host["dpdk"]
+        if device["pmd"] == "mana":
+            if point["threads"] > 1:
+                return "compatibility", ("MANA can deliver ARP to nonzero queues; dpdk-net only "
+                                         "distributes ARP replies from queue 0. Use --threads 1")
+            if point["poll_mode"] != "busy":
+                return "compatibility", "NetVSC 25.11 lacks per-queue RX interrupts. Use --flavor dpdk"
+        for resource, need, limit in (("queues", point["threads"], device["queues"]),
+                                      ("cores", point["threads"], len(device["cpus"])),
+                                      ("free 2 MiB hugepages", device["required_pages"], device["free_pages"])):
+            if need > limit:
+                return "capacity", f"{device['interface']} {resource}: need {need}, limit {limit}"
+        return None
     limits = host["limits"]
     device = limits["device"]
     backend = point["backend"]
