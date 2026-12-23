@@ -33,9 +33,18 @@ root [Cargo.lock](Cargo.lock). Local collection builds only the required pairs.
 
 ### Rust endpoints
 
-Initialize both submodules for Cargo dependency resolution. Build one package
-at a time to avoid enabling the other backend's dependency features. Only the
-selected backend needs its native development libraries.
+Local builds with rustup and CI use the Rust version pinned in
+[rust-toolchain.toml](rust-toolchain.toml).
+
+[CI](.github/workflows/ci.yml) builds the Rust workspace in release mode, runs
+Clippy with warnings treated as errors, and runs a one-second TCP echo smoke
+test on loopback for pushes and pull requests to `main`. No RDMA device is
+required.
+
+Initialize both submodules for Cargo dependency resolution. For benchmark
+measurements, build one package at a time to avoid enabling the other backend's
+dependency features. Only the selected backend needs its native development
+libraries.
 
 ```sh
 cargo build --locked --release -j 2 -p rdma-io-bench
