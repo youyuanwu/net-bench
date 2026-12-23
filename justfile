@@ -10,6 +10,12 @@ server_size := env("AZURE_VM_SIZE", "Standard_F1als_v7")
 init:
     git submodule update --init --recursive
 
+# Serve the presentation locally, caching reveal.js on first use.
+deck port="8000":
+    python3 infra/prepare_deck.py
+    @echo {{quote("Open http://127.0.0.1:" + port + "/ (Ctrl+C to stop)")}}
+    python3 -m http.server --bind 127.0.0.1 --directory build/deck {{quote(port)}}
+
 azure-group:
     az group create --name {{quote(env("AZURE_RESOURCE_GROUP"))}} --location {{quote(env("AZURE_LOCATION"))}} -o none
 

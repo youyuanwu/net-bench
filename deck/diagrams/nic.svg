@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 550 556" role="img" aria-labelledby="title">
+  <title id="title">Packet paths between two network adapters</title>
+  <defs>
+    <pattern id="dots" width="22" height="22" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1.3" fill="#497085"/>
+    </pattern>
+    <linearGradient id="board" x2="1" y2="1">
+      <stop stop-color="#25636c"/><stop offset="1" stop-color="#133b52"/>
+    </linearGradient>
+    <g id="module" stroke-linejoin="round">
+      <path d="M0 0 168 84 276 30V49L168 103 0 19Z" fill="#0a1b2d" stroke="#55979e" stroke-width="2"/>
+      <path d="M0 0 108-54 276 30 168 84Z" fill="url(#board)" stroke="#6ae6ca" stroke-width="2"/>
+      <path d="M168 84V103M12 13l64 32m-64-26 64 32" stroke="#367188" stroke-width="2"/>
+      <g transform="matrix(1 .5 -1 .5 108 -54)" stroke="#65cabc" fill="none" stroke-width="2">
+        <path d="M49 6V23L74 48H128M59 6V20L81 42H136M69 6V17L88 36H144M79 6V14L95 30H152"/>
+        <path d="M66 91H115L145 61H160M66 84H108L138 54H160M66 77H101L119 59H127"/>
+        <path d="M12 38H64V90H12Z" fill="#091c2e"/>
+        <path d="M19 45H57V83H19Z" fill="#183f52"/>
+        <path d="M29 55H47V73H29Z" fill="#6ae6ca"/>
+        <path d="M14 10H39V28H14Z M106 8H155V20H106Z M126 85H154V98H126Z" fill="#10283a"/>
+        <path d="M8 35V92M69 55V94M9 96H66" stroke-dasharray="3 4" stroke-width="5"/>
+      </g>
+      <path d="M191 81l17-8m8-4 17-8m8-4 17-8" stroke="#ff8958" stroke-width="6"/>
+    </g>
+    <g id="packet">
+      <path d="M0 0 17-8.5 34 0 17 8.5Z" fill="#ffbd93"/>
+      <path d="M0 0 17 8.5V22L0 13.5Z" fill="#e56338"/>
+      <path d="M34 0 17 8.5V22L34 13.5Z" fill="#ff8958"/>
+    </g>
+  </defs>
+  <path d="M20 120 250 5 534 129V447L317 552 20 422Z" fill="url(#dots)" opacity=".62"/>
+  <g fill="none" stroke-linejoin="round">
+    <path d="M16 174 201 266 512 111M28 395 368 225 538 310M76 442 282 545 515 428" stroke="#265169" stroke-width="2"/>
+    <path d="M127 147V269L310 361V411 M153 135V256L336 348V398 M179 122V243L362 335V385" stroke="#60d9c4" stroke-width="3"/>
+    <path d="M229 163V230L412 322V406 M255 150V217L438 309V394" stroke="#fa8956" stroke-width="3" stroke-dasharray="7 5"/>
+  </g>
+  <use href="#module" x="36" y="90"/>
+  <use href="#packet" x="110" y="218"/>
+  <use href="#packet" x="183" y="269"/>
+  <use href="#packet" x="255" y="283"/>
+  <use href="#packet" x="345" y="347"/>
+  <use href="#packet" x="295" y="247"/>
+  <use href="#module" x="228" y="410"/>
+  <g font-family="monospace" font-size="16" font-weight="bold" letter-spacing="2" fill="#afe5df">
+    <text x="336" y="120">HOST A</text>
+    <text x="124" y="428">HOST B</text>
+  </g>
+</svg>
