@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
 members = ["crates/bench-common", "crates/rdma-bench", "crates/libfabric-bench"]
-exclude = ["rdma-io", "libfabric-io"]
+exclude = ["rdma-io", "libfabric-io", "dpdk-net"]
 
 [workspace.package]
 edition = "2024"

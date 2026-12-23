@@ -74,6 +74,14 @@ class SSHRunnerTests(unittest.TestCase):
         self.assertIn("--warmup 1", args)
         self.assertTrue((self.root / "results/00000-1.json").exists())
 
+    def test_data_address_takes_precedence_over_management_address(self):
+        hosts = json.loads(self.inventory)
+        hosts["_meta"]["hostvars"]["vm1"].update(data_ip="192.0.2.1", rdma_ip="192.0.2.2")
+        self.inventory = json.dumps(hosts)
+        self.measure = self.launcher()
+        self.run_point()
+        self.assertIn("--connect 192.0.2.1:50051", (self.root / "client.args").read_text())
+
     def test_valid_json_cannot_mask_either_endpoint_failing(self):
         for server, client in ((1, 0), (0, 2)):
             with self.assertRaisesRegex(RuntimeError, f"server exit {server}, client exit {client}"):

@@ -3,7 +3,8 @@
 Compare network transports under the same load. Pick a **flavor** rather than
 combining backend, provider, polling and threading flags. The collector owns
 planning, execution and reports. The [Rust workspace](Cargo.toml) owns both
-endpoint pairs. The two Git submodules supply the pinned transport libraries.
+endpoint pairs. The [dpdk-net](dpdk-net/README.md) submodule is a separate
+Rust workspace and is not yet used by the benchmarks.
 
 See [benchmark results and methodology](docs/bench/README.md) for the
 historical Azure MANA and local RXE studies, how to read their tables,
@@ -41,10 +42,10 @@ Clippy with warnings treated as errors, and runs a one-second TCP echo smoke
 test on loopback for pushes and pull requests to `main`. No RDMA device is
 required.
 
-Initialize both submodules for Cargo dependency resolution. For benchmark
-measurements, build one package at a time to avoid enabling the other backend's
-dependency features. Only the selected backend needs its native development
-libraries.
+Cargo needs the `rdma-io` and `libfabric-io` submodules to resolve dependencies.
+For benchmark measurements, build one package at a time to avoid enabling the
+other backend's dependency features. Only the selected backend needs its native
+development libraries.
 
 ```sh
 cargo build --locked --release -j 2 -p rdma-io-bench
@@ -319,8 +320,9 @@ direct SSH supervisors cancel on stdin EOF.
 Without `--local`, collection uses prepared Linux hosts `vm1` (server) and
 `vm2` (client). Provide an Ansible inventory, noninteractive OpenSSH,
 Python 3.10+ and Linux `pidfd_open` on the hosts. The controller needs
-`ansible-core`. Set `ansible_host` for each VM, and optionally `rdma_ip`
-for the private server address. Allow port 50051 between them.
+`ansible-core`. Set `ansible_host` for SSH and `data_ip` for the private
+benchmark address. For older inventories the runner falls back to `rdma_ip`,
+then `ansible_host`. Allow port 50051 between the hosts.
 
 ```sh
 export ANSIBLE_INVENTORY=/absolute/path/to/inventory
@@ -338,6 +340,25 @@ Deployment does not provision VMs or configure RDMA. For libfabric, the
 per-role device flags override inventory `libfabric_device`. Otherwise the
 planner matches the server address and client route to active RDMA links.
 SSH does not change host CPU affinity.
+
+### Azure deployment profiles
+
+The [Azure template](infra/azure/main.bicep) provisions two Ubuntu 26.04 VMs.
+Choose the same profile for `azure-validate`, `azure-deploy` and
+`inventory-refresh`. The profile defaults to `rdma` and supplies the default
+`AZURE_NAME_PREFIX`. Use a new dedicated resource group for each pair; do not
+change the profile of an existing deployment.
+
+| Profile | NICs per VM | Benchmark network | Guest RDMA |
+|---|---:|---|---|
+| `rdma` | 1 | Primary private IP | Primary NIC |
+| `dpdk` | 2 | Private secondary NIC | Disabled |
+| `combined` | 2 | Private secondary NIC | Secondary NIC |
+
+Both dual-NIC profiles require VM sizes supporting two accelerated NICs.
+`combined` also requires Guest RDMA support. The primary NIC carries SSH on
+`10.0.1.0/24` via its public IP; the secondary NIC has no public IP and uses
+`10.0.2.0/24`. The separate subnets let the kernel route TCP over the data NIC.
 
 ### Azure Boost Guest RDMA
 
@@ -377,7 +398,7 @@ just deploy                       # install the benchmark endpoints
 just bench collect --profile smoke --preflight
 ```
 
-The [generator](infra/azure/inventory.py) checks that `<prefix>-nic-0` and
+For `rdma`, the [generator](infra/azure/inventory.py) checks that `<prefix>-nic-0` and
 `-nic-1` are attached to the matching VMs, both NIC flags are enabled, and
 each has one IP configuration. It maps VM 0 to `vm1` (server) and VM 1 to
 `vm2` (client), using the attached public IP for SSH and the private IP
@@ -390,6 +411,34 @@ It raises the login's locked-memory limit to one eighth of RAM if lower,
 reconnects and verifies the effective allowance and active route device.
 This avoids exhausting Ubuntu's default 8 MiB during queue setup. Neither
 preparation nor testing reboots the VMs.
+
+### Azure DPDK host preparation
+
+This prepares infrastructure only. There is no DPDK benchmark flavor yet.
+Use the Azure CLI, SSH key and environment setup above, with a fresh resource
+group. Set `AZURE_VM_SIZE` explicitly for dual-NIC deployments; use
+`AZURE_CLIENT_SIZE` to override the client size.
+
+```sh
+export AZURE_VM_SIZE=Standard_D4s_v6  # example; validate regional support and quota
+just azure-validate dpdk
+just azure-deploy dpdk               # billable; writes build/inventory.json
+just inventory-refresh dpdk          # only needed for existing or changed hosts
+just prepare-dpdk
+```
+
+Use `combined` instead of `dpdk` in the Azure commands to also run
+`just prepare-rdma` and `just rping-test` on the data network. Both profiles
+record `management_ip`, `data_ip` and `data_mac` in the inventory. `combined`
+also sets `rdma_ip` to the data address.
+
+[DPDK preparation](infra/ansible/prepare_dpdk.yml) requires both private IPs
+to be configured in each guest. It verifies the data MAC and peer route on
+both VMs, identifies the server's MANA or mlx5 VF and queue count, and leaves
+kernel drivers bound. Only `vm1` gets DPDK 25.11 and a reservation of at least
+1024 free 2 MiB hugepages (2 GiB by default; set `dpdk_hugepages` in inventory
+to adjust). Rerun after reboot. `vm2` uses kernel TCP. The checks do not start
+a poll mode driver or certify hardware performance.
 
 ### Azure MANA smoke checks
 

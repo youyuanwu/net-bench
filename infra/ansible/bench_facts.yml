@@ -76,7 +76,7 @@
       environment:
         BENCH_FAMILIES: "{{ bench_families | join(',') }}"
         BENCH_ROLE: "{{ 'server' if inventory_hostname == 'vm1' else 'client' }}"
-        BENCH_ADDRESS: "{{ rdma_ip | default(ansible_host) }}"
+        BENCH_ADDRESS: "{{ data_ip | default(rdma_ip | default(ansible_host)) }}"
         LIBFABRIC_DEVICE: "{{ libfabric_device | default('') }}"
         BENCH_MANA_FIX: "{{ (bench_mana_fix | default(false) | bool) | ternary('1', '0') }}"
       register: hardware
@@ -88,7 +88,7 @@
           - python3
           - -c
           - "{{ lookup('ansible.builtin.file', playbook_dir + '/../../bench/probe.py') }}"
-          - "{{ hostvars['vm1'].rdma_ip | default(hostvars['vm1'].ansible_host) }}"
+          - "{{ hostvars['vm1'].data_ip | default(hostvars['vm1'].rdma_ip | default(hostvars['vm1'].ansible_host)) }}"
           - "{{ bench_families | join(',') }}"
       environment:
         BENCH_MANA_FIX: "{{ (bench_mana_fix | default(false) | bool) | ternary('1', '0') }}"

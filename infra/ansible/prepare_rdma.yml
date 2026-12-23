@@ -4,6 +4,11 @@
   gather_facts: false
   any_errors_fatal: true
   tasks:
+    - name: Require an RDMA inventory before changing the hosts
+      ansible.builtin.assert:
+        that: hostvars['vm1'].rdma_ip is defined
+        fail_msg: Use an rdma or combined inventory for hardware RDMA
+
     - name: Install hardware verbs and RDMA-CM tools
       become: true
       ansible.builtin.apt:

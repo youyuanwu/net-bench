@@ -1,10 +1,13 @@
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import dpdk_probe
 from infra.azure import inventory
 
 
@@ -30,9 +33,42 @@ class AzureInventoryTests(unittest.TestCase):
         public = args[args.index("--ids") + 1]
         return {"pip-0": "192.0.2.20", "pip-1": "192.0.2.10"}[public]
 
-    def resolve(self):
+    def resolve(self, profile="rdma"):
         with patch.object(inventory, "az", side_effect=self.query):
-            return inventory.inventory("pair", "test", "login", Path("/keys/test"))["vms"]["hosts"]
+            return inventory.inventory("pair", "test", "login", Path("/keys/test"), profile)["vms"]["hosts"]
+
+    def dual_nics(self, rdma=False):
+        for i in range(2):
+            primary = self.nics[f"test-nic-{i}"]
+            primary.update(primary=True, enableGuestRdma=False)
+            self.nics[f"test-data-nic-{i}"] = dict(
+                primary=False, virtualMachine=primary["virtualMachine"],
+                enableAcceleratedNetworking=True, enableGuestRdma=rdma,
+                macAddress=f"00-0D-3A-01-02-0{i}",
+                ipConfigurations=[{"properties": {"privateIPAddress": f"10.0.2.{4 + i}"}}])
+
+    def test_dpdk_separates_ssh_from_data_and_combined_uses_data_for_rdma(self):
+        self.dual_nics()
+        server = self.resolve("dpdk")["vm1"]
+        self.assertEqual(server, dict(vm_name="test-vm-0", ansible_host="192.0.2.20",
+                                      management_ip="10.0.1.5", data_ip="10.0.2.4",
+                                      data_mac="00:0d:3a:01:02:00"))
+        with self.assertRaisesRegex(ValueError, "enableGuestRdma"):
+            self.resolve("combined")
+        self.dual_nics(rdma=True)
+        self.assertEqual(self.resolve("combined")["vm1"], dict(server, rdma_ip="10.0.2.4"))
+
+    def test_rejects_unsafe_data_nics(self):
+        self.dual_nics()
+        nic = self.nics["test-data-nic-1"]
+        for change in (dict(primary=True), dict(virtualMachine=None), dict(enableAcceleratedNetworking=False),
+                       dict(macAddress=None), dict(macAddress="00-0D-3A-01-02-00")):
+            with self.subTest(change=change), patch.dict(nic, change), self.assertRaises(ValueError):
+                self.resolve("dpdk")
+        config = nic["ipConfigurations"][0]["properties"]
+        for change in (dict(publicIPAddress={"id": "pip-1"}), dict(privateIPAddress="10.0.1.5")):
+            with patch.dict(config, change), self.assertRaises(ValueError):
+                self.resolve("dpdk")
 
     def test_roles_follow_attachments_not_address_order(self):
         self.assertEqual(self.resolve(), {
@@ -56,3 +92,41 @@ class AzureInventoryTests(unittest.TestCase):
                        dict(privateIPAddress="10.0.1.5"), dict(publicIPAddress={"id": "pip-0"})):
             with patch.dict(configs[0]["properties"], change), self.assertRaises(ValueError):
                 self.resolve()
+
+
+class DpdkProbeTests(unittest.TestCase):
+    def test_requires_distinct_interfaces_and_data_route(self):
+        management_ip, data_ip = "10.0.1.4", "10.0.2.5"
+        mac = "00:0d:3a:01:02:03"
+        management = dict(ifname="eth0", address="00:0d:3a:04:05:06", addr_info=[dict(local=management_ip)])
+        data = dict(ifname="eth2", address=mac, addr_info=[dict(local=data_ip)])
+        route = dict(dev="eth2", prefsrc=data_ip)
+        args = ([management, data], route, management_ip, data_ip, mac)
+        self.assertEqual(dpdk_probe.data_interface(*args), "eth2")
+        for obj, change in ((route, dict(dev="eth0")), (route, dict(prefsrc=management_ip)),
+                            (data, dict(address=management["address"])), (data, dict(address="wrong")),
+                            (data, dict(ifname="eth0"))):
+            with self.subTest(change=change), patch.dict(obj, change), self.assertRaises(ValueError):
+                dpdk_probe.data_interface(*args)
+
+    def test_resolves_netvsc_lower_device_and_rejects_ambiguous_vfs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            nic, vf, pci = root / "eth2", root / "vf0", root / "c001:00:02.0"
+            for path in (nic, vf, pci, root / "mana"):
+                path.mkdir()
+            for path in (nic, vf):
+                (path / "address").write_text("00:0d:3a:01:02:03\n")
+            (nic / "lower_vf0").symlink_to(vf)
+            (vf / "device").symlink_to(pci)
+            (pci / "driver").symlink_to(root / "mana")
+            for queue in ("rx-0", "tx-0", "rx-1"):
+                (vf / "queues" / queue).mkdir(parents=True)
+            self.assertEqual(dpdk_probe.server_device(nic),
+                             dict(vf="vf0", pci=pci.name, driver="mana", pmd="mana", queues=1))
+            (vf / "address").write_text("00:0d:3a:01:02:04\n")
+            with self.assertRaisesRegex(ValueError, "VF MAC"):
+                dpdk_probe.server_device(nic)
+            (nic / "lower_vf1").symlink_to(root)
+            with self.assertRaisesRegex(ValueError, "ambiguous"):
+                dpdk_probe.server_device(nic)

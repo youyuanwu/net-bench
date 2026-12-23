@@ -15,8 +15,16 @@ param sshSource string
 param serverSize string
 param clientSize string = serverSize
 
+@allowed([
+  'rdma'
+  'dpdk'
+  'combined'
+])
+param profile string = 'rdma'
+
 var sizes = [serverSize, clientSize]
-var subnetPrefix = '10.0.1.0/24'
+var dualNic = profile != 'rdma'
+var subnets = dualNic ? ['subnet', 'data'] : ['subnet']
 
 resource nsg 'Microsoft.Network/networkSecurityGroups@2024-05-01' = {
   name: '${namePrefix}-nsg'
@@ -49,17 +57,15 @@ resource vnet 'Microsoft.Network/virtualNetworks@2024-05-01' = {
         '10.0.0.0/16'
       ]
     }
-    subnets: [
-      {
-        name: '${namePrefix}-subnet'
-        properties: {
-          addressPrefix: subnetPrefix
-          networkSecurityGroup: {
-            id: nsg.id
-          }
+    subnets: [for (name, i) in subnets: {
+      name: '${namePrefix}-${name}'
+      properties: {
+        addressPrefix: '10.0.${i + 1}.0/24'
+        networkSecurityGroup: {
+          id: nsg.id
         }
       }
-    ]
+    }]
   }
 }
 
@@ -74,24 +80,44 @@ resource publicIps 'Microsoft.Network/publicIPAddresses@2024-05-01' = [for (size
   }
 }]
 
-// Guest RDMA and accelerated networking must be enabled on the same Ethernet NIC.
+// The original single-NIC profile shares the primary NIC with Guest RDMA.
 resource nics 'Microsoft.Network/networkInterfaces@2026-07-01' = [for (size, i) in sizes: {
   name: '${namePrefix}-nic-${i}'
   location: location
   properties: {
     enableAcceleratedNetworking: true
-    enableGuestRdma: true
+    enableGuestRdma: !dualNic
     ipConfigurations: [
       {
         name: 'ipconfig1'
         properties: {
           subnet: {
-            id: vnet.properties.subnets[0].id
+            id: '${vnet.id}/subnets/${namePrefix}-subnet'
           }
           privateIPAllocationMethod: 'Dynamic'
           publicIPAddress: {
             id: publicIps[i].id
           }
+        }
+      }
+    ]
+  }
+}]
+
+resource dataNics 'Microsoft.Network/networkInterfaces@2026-07-01' = [for (size, i) in sizes: if (dualNic) {
+  name: '${namePrefix}-data-nic-${i}'
+  location: location
+  properties: {
+    enableAcceleratedNetworking: true
+    enableGuestRdma: profile == 'combined'
+    ipConfigurations: [
+      {
+        name: 'ipconfig1'
+        properties: {
+          subnet: {
+            id: '${vnet.id}/subnets/${namePrefix}-data'
+          }
+          privateIPAllocationMethod: 'Dynamic'
         }
       }
     ]
@@ -135,11 +161,21 @@ resource vms 'Microsoft.Compute/virtualMachines@2024-07-01' = [for (size, i) in 
       }
     }
     networkProfile: {
-      networkInterfaces: [
+      networkInterfaces: concat([
         {
           id: nics[i].id
+          properties: {
+            primary: true
+          }
         }
-      ]
+      ], dualNic ? [
+        {
+          id: dataNics[i]!.id
+          properties: {
+            primary: false
+          }
+        }
+      ] : [])
     }
   }
 }]

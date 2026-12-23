@@ -118,7 +118,8 @@ def launcher(inventory, mana_sha256=None, rust_log="info"):
             raise ValueError(f"{name} requires an SSH connection")
     server = ssh_command(hosts["vm1"])
     client = ssh_command(hosts["vm2"])
-    ip = hosts["vm1"].get("rdma_ip", hosts["vm1"]["ansible_host"])
+    server_host = hosts["vm1"]
+    ip = server_host.get("data_ip", server_host.get("rdma_ip", server_host["ansible_host"]))
     address = server_address(ip)
     script = Path(__file__).with_name("ssh_endpoint.py").read_text()
 
