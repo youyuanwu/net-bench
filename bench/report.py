@@ -60,6 +60,9 @@ def generate(directory):
              f"{settings['profile']} / {settings['runner']} / {settings['threads']} worker(s) per endpoint / "
              f"median of {settings['repeats']} run(s). CPU and RSS are client-side.", "",
              "Revisions: " + ", ".join(f"{k} `{v}`" for k, v in plan["revisions"].items())]
+    if settings.get("mana_rearm_fix"):
+        lines.extend(["", "RDMA endpoints used the private MANA CQ rearm backport "
+                      "(`2e9811b6`), not the system provider."])
     for (workload, payload, connections, depth), group in groups.items():
         lines.extend(["", f"## {workload} / {payload} B / {connections} connection(s) / depth {depth}", "",
                       "| Flavor | Req/s | p50 us | p99 us | CPU us/op | RSS MiB |",

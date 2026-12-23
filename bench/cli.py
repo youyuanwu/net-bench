@@ -50,6 +50,8 @@ def parser():
     p.add_argument("--inventory", type=Path)
     p.add_argument("--server-device", help="SSH server libfabric domain")
     p.add_argument("--client-device", help="SSH client libfabric domain")
+    p.add_argument("--mana-rearm-fix", action="store_true",
+                   help="use the private MANA CQ rearm backport for SSH RDMA endpoints")
     p.add_argument("--output", type=Path, default=collect.ROOT / "build/bench")
     p.add_argument("--resume", type=Path, help="continue with matching options, hardware and revisions")
     return root
@@ -63,6 +65,10 @@ def main(argv=None):
         report.generate(args.directory)
     else:
         settings, points = grid.plan(args)
+        if args.mana_rearm_fix:
+            if args.local or all(p["backend"] == "tcp" for p in points):
+                raise ValueError("--mana-rearm-fix requires an SSH RDMA flavor")
+            settings["mana_rearm_fix"] = True
         if args.local and (args.inventory or args.server_device or args.client_device):
             raise ValueError("inventory and server/client devices are SSH options")
         if args.device and (not args.local or all(p["backend"] == "tcp" for p in points)):
@@ -70,6 +76,8 @@ def main(argv=None):
         if (args.server_device or args.client_device) and not any(p["backend"] == "libfabric" for p in points):
             raise ValueError("server/client device selection requires a fabric flavor")
         if args.dry_run:
+            if args.mana_rearm_fix:
+                print("MANA: private CQ rearm backport (2e9811b6) for RDMA endpoints")
             for p in points:
                 print(" ".join(f"{k}={p[k]}" for k in ("flavor", "workload", "payload", "connections",
                                                         "in_flight", "threads")))

@@ -45,6 +45,16 @@ class FlavorTests(unittest.TestCase):
         self.assertNotIn("--threading", grid.endpoint_args(credit))
         self.assertEqual(credit["ring_queue_depth"], 7)
 
+    def test_fabric_send_busy_is_a_separate_non_ring_experiment(self):
+        _, points = plan("--profile", "smoke", "--flavor", "fabric-send,fabric-send-busy")
+        fd, busy = (grid.endpoint_args(p) for p in points)
+        self.assertEqual(fd[fd.index("--completion-mode") + 1], "fd")
+        self.assertEqual(busy[busy.index("--completion-mode") + 1], "busy-poll")
+        self.assertEqual(busy[busy.index("--transport") + 1], "send-recv")
+        self.assertNotIn("--ring-queue-depth", busy)
+        with self.assertRaisesRegex(ValueError, "does not support grpc"):
+            plan("--workload", "grpc", "--flavor", "fabric-send-busy")
+
     def test_default_tls_comparisons_and_http_depth(self):
         _, points = plan("--workload", "grpc,http1", "--connections", "1", "--payload", "64")
         self.assertEqual([(p["mode"], p["in_flight"]) for p in points],
@@ -68,6 +78,17 @@ class FlavorTests(unittest.TestCase):
             env = local.environment(None, 1, False)
             self.assertEqual(env["ip"], "127.0.0.1")
             query.assert_not_called()
+
+    def test_mana_fix_requires_explicit_remote_rdma_collection(self):
+            with patch.object(collect, "execute") as execute:
+                for options in (["--local", "--flavor", "fabric"], ["--flavor", "tcp"]):
+                    with self.assertRaisesRegex(ValueError, "SSH RDMA flavor"):
+                        cli.main(["collect", "--mana-rearm-fix", *options])
+                execute.assert_not_called()
+                cli.main(["collect", "--flavor", "fabric"])
+                self.assertNotIn("mana_rearm_fix", execute.call_args.args[1])
+                cli.main(["collect", "--flavor", "fabric", "--mana-rearm-fix"])
+                self.assertTrue(execute.call_args.args[1]["mana_rearm_fix"])
 
 
 class ArchiveTests(unittest.TestCase):

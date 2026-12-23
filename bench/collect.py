@@ -90,13 +90,14 @@ def execute(args, settings, points):
                 hosts["fi_info"] = subprocess.check_output(["fi_info", "--version"], text=True).strip()
         measure = local.launcher(TARGET / "release", hosts)
     else:
-        hosts = ssh_runner.discover(args.inventory, families)
+        hosts = ssh_runner.discover(args.inventory, families, args.mana_rearm_fix)
         if "libfabric" in families:
             devices = ssh_runner.devices(vars(args), hosts)
             for point in points:
                 if point["backend"] == "libfabric":
                     point.update(devices)
-        measure = ssh_runner.launcher(args.inventory)
+        mana_sha256 = hosts["vm1"]["mana"]["sha256"] if args.mana_rearm_fix else None
+        measure = ssh_runner.launcher(args.inventory, mana_sha256)
     plan = dict(settings=settings, points=points, revisions=revisions)
     if args.resume:
         directory = args.resume.resolve()
