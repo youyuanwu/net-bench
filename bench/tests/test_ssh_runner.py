@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -27,12 +28,8 @@ class SSHRunnerTests(unittest.TestCase):
         self.addCleanup(home.stop)
         hosts = {"vm1": dict(ansible_host="server", rdma_ip="192.0.2.1"),
                  "vm2": dict(ansible_host="client")}
-        inventory = json.dumps({"_meta": {"hostvars": hosts}})
-        # Run the real endpoint supervisors locally, without Ansible, network or RDMA.
-        with patch.object(ssh_runner, "ssh_command", return_value=["sh", "-c"]), \
-                patch.object(subprocess, "run") as query:
-            query.return_value.stdout = inventory
-            self.measure = ssh_runner.launcher("inventory")
+        self.inventory = json.dumps({"_meta": {"hostvars": hosts}})
+        self.measure = self.launcher()
         self.cfg, (self.point,) = grid.plan(cli.parser().parse_args(
             ["collect", "--profile", "smoke", "--flavor", "rsocket"]))
         self.executable("server", """
@@ -50,9 +47,16 @@ class SSHRunnerTests(unittest.TestCase):
             exit "$client_rc"
         """)
 
+    def launcher(self, sha256=None):
+        # Run the real endpoint supervisors locally, without Ansible, network or RDMA.
+        with patch.object(ssh_runner, "ssh_command", return_value=["sh", "-c"]), \
+                patch.object(subprocess, "run") as query:
+            query.return_value.stdout = self.inventory
+            return ssh_runner.launcher("inventory", sha256)
+
     def executable(self, role, script, prefix="rdma"):
         binary = self.root / "bin" / f"{prefix}-bench-{role}"
-        binary.write_text("#!/bin/sh\n" + script)
+        binary.write_text(f'#!/bin/sh\necho "$RDMAV_DRIVERS" >{role}.driver\n' + script)
         binary.chmod(0o755)
 
     def run_point(self, server=0, client=0):
@@ -123,6 +127,32 @@ class SSHRunnerTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "server exit 3, client exit 0"):
             self.run_point(server=3)
         self.assertFalse(list((self.root / "results").iterdir()))
+
+    def test_only_rdma_endpoints_use_the_selected_mana_provider(self):
+        self.libfabric_endpoints()
+        driver = self.root / "bin/libmana-2e9811b6"
+        Path(f"{driver}-rdmav59.so").write_bytes(b"backport")
+        selected = self.launcher(hashlib.sha256(b"backport").hexdigest())
+        with patch.dict(os.environ, RDMAV_DRIVERS="", server_rc="0", client_rc="0"):
+            for measure, expected in ((self.measure, ""), (selected, str(driver))):
+                (self.root / "client.args").unlink(missing_ok=True)
+                measure(self.point, self.root)
+                for role in ("server", "client"):
+                    self.assertEqual((self.root / f"{role}.driver").read_text().strip(), expected)
+            _, (tcp,) = grid.plan(cli.parser().parse_args(
+                ["collect", "--profile", "smoke", "--flavor", "tcp"]))
+            selected(tcp, self.root)
+            for role in ("server", "client"):
+                self.assertEqual((self.root / f"{role}.driver").read_text().strip(), "")
+
+    def test_changed_mana_provider_fails_before_server_launch(self):
+        self.libfabric_endpoints()
+        (self.root / "bin/libmana-2e9811b6-rdmav59.so").write_bytes(b"changed")
+        self.measure = self.launcher(hashlib.sha256(b"original").hexdigest())
+        with self.assertRaisesRegex(RuntimeError, "before listening"):
+            self.run_point()
+        self.assertFalse((self.root / "server.args").exists())
+        self.assertIn("provider changed", next(self.root.glob("failures/*/server.log")).read_text())
 
     def test_failed_libfabric_client_cancels_waiting_server(self):
         self.libfabric_endpoints()

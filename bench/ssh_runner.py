@@ -14,13 +14,16 @@ PLAYBOOKS = Path(__file__).resolve().parents[1] / "infra/ansible"
 MIN_AVAILABLE_MB = 256
 
 
-def discover(inventory, families):
+def discover(inventory, families, mana_rearm_fix=False):
     with tempfile.TemporaryDirectory() as tmp:
-        extra = {"bench_facts_dir": tmp, "bench_families": families}
+        extra = {"bench_facts_dir": tmp, "bench_families": families, "bench_mana_fix": mana_rearm_fix}
         subprocess.run(["ansible-playbook", "-i", inventory, PLAYBOOKS / "bench_facts.yml",
                         "-e", json.dumps(extra)], check=True, timeout=120)
-        return {host: json.loads((Path(tmp) / f"{host}.json").read_text())
-                for host in ("vm1", "vm2")}
+        hosts = {host: json.loads((Path(tmp) / f"{host}.json").read_text())
+                 for host in ("vm1", "vm2")}
+        if mana_rearm_fix and hosts["vm1"]["mana"] != hosts["vm2"]["mana"]:
+            raise ValueError("MANA providers differ between hosts; run just deploy-mana-fix")
+        return hosts
 
 
 def devices(cfg, hosts):
@@ -35,6 +38,8 @@ def devices(cfg, hosts):
         if not isinstance(device, str) or not device.strip():
             raise ValueError(f"set --{key.replace('_', '-')} or {name}'s libfabric_device; "
                              f"detected devices: {sorted(available)}")
+        if cfg.get("mana_rearm_fix") and available.get(device, {}).get("driver") != "mana":
+            raise ValueError(f"{name}: --mana-rearm-fix requires a MANA domain, got {device}")
         selected[key] = device
     return selected
 
@@ -53,7 +58,7 @@ def ssh_command(host):
     return [*cmd, "--", host["ansible_host"]]
 
 
-def launcher(inventory):
+def launcher(inventory, mana_sha256=None):
     result = subprocess.run(["ansible-inventory", "-i", inventory, "--list"],
                             text=True, stdout=subprocess.PIPE, check=True, timeout=30)
     hosts = json.loads(result.stdout).get("_meta", {}).get("hostvars", {})
@@ -79,6 +84,8 @@ def launcher(inventory):
         def command(role):
             serving = role == "server"
             args = ["python3", "-c", script, role, str(limit + 60 if serving else limit), minimum]
+            if mana_sha256 and point["backend"] != "tcp":
+                args.extend(["--mana-rearm-fix", mana_sha256])
             if fabric:
                 args.extend(["--libfabric", "--device", point[f"{role}_device"]])
             args.extend(["--bind" if serving else "--connect", address, *common])

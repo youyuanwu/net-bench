@@ -44,7 +44,8 @@ Echo is the default workload. These four primary flavors run by default:
 | `rsocket` | librdmacm rsocket, blocking | echo |
 
 The opt-in experiments are `rdma-send`, `rdma-credit`, `rdma-shared-fd`,
-`rdma-busy`, `fabric-send`, `fabric-credit`, `fabric-local` and `fabric-busy`.
+`rdma-busy`, `fabric-send`, `fabric-send-busy`, `fabric-credit`, `fabric-local`
+and `fabric-busy`.
 `fabric-local` runs on one `LocalSet` owner. Busy polling is echo-only.
 The other RDMA experiments support all three workloads. The pinned libfabric
 benchmark measures echo only. Both read-ring implementations use 4096-byte
@@ -95,13 +96,52 @@ Deployment does not provision VMs or configure RDMA. For libfabric, the
 per-role device flags override inventory `libfabric_device`, otherwise a
 single detected device is required. SSH does not change host CPU affinity.
 
+### Azure MANA smoke checks
+
+The pinned [libfabric-io](libfabric-io/README.md) supports preposted RC
+ring notifications on libfabric 2.1. On Ubuntu 26.04 with
+`ibverbs-providers 61.0-2ubuntu3`, a separate MANA CQ rearm bug can stall
+libfabric FD polling. Start with these system-provider checks after
+`just deploy`. Use the verbs domain reported by `fi_info -p verbs -t FI_EP_MSG`
+on each VM. Explicit flavors exclude [rsocket](https://github.com/youyuanwu/rust-rdma-io/issues/116),
+which has additional failures even with the rearm fix.
+
+```sh
+just bench collect --profile smoke --workload grpc,http1 \
+    --flavor tcp,rdma,rdma-send,rdma-credit,rdma-shared-fd --payload 64,8192
+just bench collect --profile smoke --payload 64,8192 \
+    --flavor tcp,rdma,rdma-send,rdma-credit,rdma-shared-fd,rdma-busy,fabric-busy,fabric-send-busy \
+    --server-device roceP30832p0s0 --client-device roceP30832p0s0
+```
+
+For FD comparisons on these guests, optionally build and stage the
+[upstream rearm fix](https://github.com/linux-rdma/rdma-core/commit/2e9811b6e7feaa33db8b65ca652a6cbccbe7ce11).
+The controller needs a compatible Ubuntu build environment (`build-essential`,
+`cmake`, `dpkg-dev`, `patch`, `pkg-config`, `libnl-3-dev`, `libnl-route-3-dev`,
+`libudev-dev` and `python3-dev`). The build verifies the Ubuntu source and
+patch checksums and builds only the MANA target. Both VMs must have
+`libibverbs1` and `ibverbs-providers` version `61.0-2ubuntu3` and `ibv_devices`.
+
+```sh
+just deploy-mana-fix
+just bench collect --profile smoke --payload 64,8192 --mana-rearm-fix \
+    --flavor fabric,fabric-send,fabric-credit,fabric-local \
+    --server-device roceP30832p0s0 --client-device roceP30832p0s0
+```
+
+Staging copies a private provider to `~/bin` without replacing system
+packages. Only `--mana-rearm-fix` selects it, for every non-TCP SSH endpoint
+in that collection. Repeat the flag on resume. The report labels these
+results separately from stock runs. There is no polling or transport fallback.
+
 ## Results
 
 Each timestamped directory under `build/bench` (or `--output`) contains:
 
 - `plan.json`: resolved points, CPU budget and controller checkout revisions.
 - `environment.json`: host details, device information and actual binary
-  hashes. On SSH these identify the deployed binaries; redeploy after updates.
+  hashes. On Ubuntu MANA hosts this includes verbs package versions and the
+  selected provider filename and SHA-256. Redeploy after updates.
 - `results/` and `logs/`: validated per-repeat JSON and endpoint logs.
   Failed attempts go to `failures/` and never enter a median.
 - `summary.csv` and `report.md`: one median per flavor and matched load.

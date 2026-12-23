@@ -6,6 +6,22 @@
   vars:
     endpoint: "{{ 'server' if inventory_hostname == 'vm1' else 'client' }}"
   tasks:
+    - name: Stage the optional Ubuntu 26.04 MANA provider outside system search paths
+      tags: [never, mana-fix]
+      block:
+        - name: Check the installed verbs ABI and provider package
+          ansible.builtin.command:
+            argv: [dpkg-query, -W, '-f=${Version}\n', libibverbs1, ibverbs-providers]
+          register: verbs
+          changed_when: false
+          failed_when: verbs.rc != 0 or verbs.stdout_lines != ['61.0-2ubuntu3', '61.0-2ubuntu3']
+
+        - name: Copy the private provider alongside the benchmark binaries
+          ansible.builtin.copy:
+            src: "{{ playbook_dir }}/../../build/mana/libmana-2e9811b6-rdmav59.so"
+            dest: ~/bin/libmana-2e9811b6-rdmav59.so
+            mode: '0644'
+
     - name: Install runtime dependencies
       become: true
       ansible.builtin.apt:

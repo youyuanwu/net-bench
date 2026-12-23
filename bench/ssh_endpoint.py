@@ -1,5 +1,6 @@
 """Run on a benchmark VM via SSH; stdin controls the endpoint lifetime."""
 
+import hashlib
 import os
 from pathlib import Path
 import resource
@@ -10,6 +11,13 @@ import sys
 
 def main():
     role, timeout, minimum, *args = sys.argv[1:]
+    if args[:1] == ["--mana-rearm-fix"]:
+        _, expected, *args = args
+        provider = Path.home() / "bin/libmana-2e9811b6-rdmav59.so"
+        if hashlib.sha256(provider.read_bytes()).hexdigest() != expected:
+            sys.exit("MANA provider changed after discovery")
+        # libibverbs appends its own private ABI suffix to absolute driver names.
+        os.environ["RDMAV_DRIVERS"] = str(provider).removesuffix("-rdmav59.so")
     fabric = args[:1] == ["--libfabric"]
     if fabric:
         args.pop(0)

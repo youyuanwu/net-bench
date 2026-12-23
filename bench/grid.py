@@ -28,6 +28,7 @@ FLAVORS = {
     "rdma-shared-fd": Flavor("rdma", "read-ring", "shared-fd"),
     "rdma-busy": Flavor("rdma", "read-ring", "busy-poll"),
     "fabric-send": Flavor("libfabric", "send-recv"),
+    "fabric-send-busy": Flavor("libfabric", "send-recv", "busy-poll"),
     "fabric-credit": Flavor("libfabric", "credit-ring"),
     "fabric-local": Flavor("libfabric", "read-ring", threading="local"),
     "fabric-busy": Flavor("libfabric", "read-ring", "busy-poll"),
