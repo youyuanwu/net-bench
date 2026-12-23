@@ -1,0 +1,6 @@
+[submodule "rdma-io"]
+	path = rdma-io
+	url = https://github.com/youyuanwu/rust-rdma-io.git
+[submodule "libfabric-io"]
+	path = libfabric-io
+	url = https://github.com/youyuanwu/rust-libfabric-io.git

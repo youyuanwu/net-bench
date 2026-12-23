@@ -1,0 +1,113 @@
+"""Build pinned binaries and archive a validated sample for each planned repeat."""
+
+import hashlib
+import json
+import os
+import shutil
+from datetime import datetime, timezone
+from pathlib import Path
+import subprocess
+import tempfile
+
+import grid
+import local
+import report
+import ssh_runner
+
+ROOT = Path(__file__).resolve().parents[1]
+TARGET = ROOT / "build/target"
+
+
+def build(families):
+    hashes = {}
+    for family in families:
+        repo = ROOT / f"{family}-io"
+        if not (repo / "Cargo.toml").is_file():
+            raise ValueError(f"missing {repo.name}; run git submodule update --init --recursive")
+        subprocess.run(["cargo", "build", "--locked", "--release", "-j", "2",
+                        "--target-dir", TARGET, "-p", f"{family}-io-bench"], cwd=repo, check=True)
+        for role in ("server", "client"):
+            path = TARGET / "release" / f"{family}-bench-{role}"
+            hashes[path.name] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return hashes
+
+
+def revision(repo):
+    def git(*args):
+        return subprocess.check_output(["git", "-C", repo, *args], text=True).strip()
+
+    if not (repo / ".git").exists():
+        raise ValueError(f"uninitialized repository {repo}; run just init")
+    return git("rev-parse", "HEAD") + ("-dirty" if git("status", "--porcelain") else "")
+
+
+def save(path, data):
+    path.write_text(json.dumps(data, indent=2, allow_nan=False) + "\n")
+
+
+def run(points, cfg, directory, measure):
+    for index, point in enumerate(points):
+        for repeat in range(1, cfg["repeats"] + 1):
+            name = f"{index:05d}-{repeat}"
+            dest = directory / "results" / f"{name}.json"
+            if dest.exists():
+                report.read_sample(dest, point)
+                continue
+            print(f"{name}: {point['flavor']} {point['workload']} {point['payload']} B, "
+                  f"{point['connections']} connections, depth {point['in_flight']}", flush=True)
+            with tempfile.TemporaryDirectory(dir=directory) as tmp:
+                work = Path(tmp)
+                try:
+                    counters = measure(point, work)
+                    raw = work / "bench-client.json"
+                    data = report.read_sample(raw, point, archived=False)
+                    if counters:
+                        data["rxe"] = counters
+                    save(raw, {**data, **point})
+                except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
+                    failed = directory / "failures" / f"{name}-{work.name}"
+                    failed.mkdir(parents=True)
+                    for artifact in work.iterdir():
+                        artifact.replace(failed / artifact.name)
+                    raise RuntimeError(f"{name}: {exc}; see {failed}") from exc
+                raw.replace(dest)
+                logs = directory / "logs" / name
+                logs.mkdir(parents=True, exist_ok=True)
+                for log in work.glob("*.log"):
+                    log.replace(logs / log.name)
+
+
+def execute(args, settings, points):
+    families = sorted({grid.binary_family(p) for p in points})
+    revisions = {"net-bench": revision(ROOT), "rdma-io": revision(ROOT / "rdma-io"),
+                 "libfabric-io": revision(ROOT / "libfabric-io")}
+    if args.local:
+        hosts = local.environment(args.device, settings["threads"], any(p["backend"] != "tcp" for p in points))
+        hosts["sha256"] = build(families)
+        if "libfabric" in families:
+            hosts["mr_cache_monitor"] = os.getenv("FI_MR_CACHE_MONITOR", "disabled")
+            if shutil.which("fi_info"):
+                hosts["fi_info"] = subprocess.check_output(["fi_info", "--version"], text=True).strip()
+        measure = local.launcher(TARGET / "release", hosts)
+    else:
+        hosts = ssh_runner.discover(args.inventory, families)
+        if "libfabric" in families:
+            devices = ssh_runner.devices(vars(args), hosts)
+            for point in points:
+                if point["backend"] == "libfabric":
+                    point.update(devices)
+        measure = ssh_runner.launcher(args.inventory)
+    plan = dict(settings=settings, points=points, revisions=revisions)
+    if args.resume:
+        directory = args.resume.resolve()
+        original = json.loads((directory / "environment.json").read_text())
+        if original != hosts or json.loads((directory / "plan.json").read_text()) != plan:
+            raise ValueError("plan, revisions, binaries or environment changed; start a new collection")
+    else:
+        directory = args.output.resolve() / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
+        (directory / "results").mkdir(parents=True)
+        save(directory / "environment.json", hosts)
+        save(directory / "plan.json", plan)
+    print(f"Collection: {directory}", flush=True)
+    run(points, settings, directory, measure)
+    report.generate(directory)
