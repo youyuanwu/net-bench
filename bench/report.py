@@ -7,6 +7,7 @@ import statistics
 from collections import defaultdict
 
 import grid
+from local import RXE_COUNTERS
 
 LOAD = ("workload", "payload", "connections", "in_flight", "threads", "flavor")
 METRICS = ("throughput_rps", "cpu_us_per_op", "peak_rss_kb")
@@ -134,6 +135,30 @@ def fd_metrics(points, rows):
             shared[field] = percent_change(shared[metric], fd[metric])
 
 
+def rxe_metrics(row, samples):
+    for sample in samples:
+        counters = sample.get("rxe")
+        if not isinstance(counters, dict) or any(type(counters.get(k)) is not int or counters[k] < 0
+                                                for k in RXE_COUNTERS):
+            raise ValueError(f"{row['flavor']}: invalid RXE counters")
+        worst = sample["latency_us"].get("max")
+        if type(worst) not in (int, float) or not math.isfinite(worst) or worst < 0:
+            raise ValueError(f"{row['flavor']}: invalid maximum latency")
+    row["max_us"] = max(s["latency_us"]["max"] for s in samples)
+    for key in RXE_COUNTERS:
+        row[key] = sum(s["rxe"][key] for s in samples)
+
+
+def native_changes(points, rows):
+    def key(point):
+        return grid.load_key(point), point["transport"], point["completion_mode"]
+
+    native = {key(p): row["throughput_rps"] for p, row in zip(points, rows) if p["backend"] == "rdma"}
+    for point, row in zip(points, rows):
+        if point["backend"] == "libfabric":
+            row["throughput_vs_native_pct"] = percent_change(row["throughput_rps"], native.get(key(point)))
+
+
 def summarize(directory, *, compare_rates=False):
     plan = json.loads((directory / "plan.json").read_text())
     settings = plan["settings"]
@@ -142,6 +167,7 @@ def summarize(directory, *, compare_rates=False):
     paired = settings.get("comparison") == "fd-compare"
     rates = settings.get("rates", [])
     matched = len(rates) == 1
+    rxe = settings["runner"] == "local" and not (staged or paired or rates)
     if paired and (rates or staged):
         raise ValueError("fd-compare requires exhaustive sampling without offered rates")
     if rates and staged:
@@ -175,11 +201,15 @@ def summarize(directory, *, compare_rates=False):
             row[key + "_us"] = statistics.median(sample["latency_us"][key] for sample in samples)
         if rates:
             rate_metrics(row, samples, point["target_rps"], matched or compare_rates)
+        if rxe and point["backend"] != "tcp":
+            rxe_metrics(row, samples)
         rows.append(row)
     if not rows and not plan.get("exclusions"):
         raise ValueError("empty collection")
     if paired:
         fd_metrics(points, rows)
+    if rxe:
+        native_changes(points, rows)
     return plan, rows
 
 
@@ -280,6 +310,7 @@ def generate(directory):
     rates = settings.get("rates", [])
     matched = len(rates) == 1
     groups = defaultdict(list)
+    rxe = any("max_us" in row for row in rows)
     for row in rows:
         if row.get("stage") != "discovery":
             groups[row["workload"], row["payload"], row["connections"], row["in_flight"]].append(row)
@@ -302,6 +333,10 @@ def generate(directory):
     if paired:
         lines.extend(["", "Changes compare SharedFd to dedicated FD at the same load and transport. "
                       "Higher req/s and lower CPU us/op are better."])
+    if rxe:
+        lines.extend(["", "Libfabric req/s changes use native RDMA at the same load, transport and completion mode. "
+                      "Worst latency is the maximum across repeats. RXE counters are link-wide totals "
+                      "including setup, warmup and unrelated traffic."])
     if rates:
         title = "Matched throughput" if matched else "Loaded latency"
         lines.extend(["", f"## {title}", "",
@@ -316,8 +351,10 @@ def generate(directory):
             lines.extend(rate_table(group, matched, settings["repeats"]))
             continue
         extra = " Req/s vs FD | CPU/op vs FD |" if paired else ""
+        if rxe:
+            extra = " Req/s vs native | Worst us | RNR | Retries | Out of seq |"
         lines.extend(["| Flavor | Req/s | p50 us | p99 us | CPU us/op | RSS MiB |" + extra,
-                      "|---|---:|---:|---:|---:|---:|" + ("---:|---:|" if paired else "")])
+                      "|---|---:|---:|---:|---:|---:|" + "---:|" * extra.count("|")])
         for row in group:
             line = (f"| {row['flavor']} | {row['throughput_rps']:,.1f} | {row['p50_us']:.1f} | "
                     f"{row['p99_us']:.1f} | {row['cpu_us_per_op']:.3f} | {row['peak_rss_kb']/1024:.2f} |")
@@ -325,6 +362,10 @@ def generate(directory):
                 for field in FD_CHANGES.values():
                     value = row.get(field)
                     line += f" {value:+.1f}% |" if value is not None else " n/a |"
+            if rxe:
+                change = row.get("throughput_vs_native_pct")
+                line += f" {change:+.1f}% |" if change is not None else " n/a |"
+                line += "".join(f" {row.get(k, 'n/a')} |" for k in ("max_us", *RXE_COUNTERS))
             lines.append(line)
     if exclusions:
         lines.extend(["", f"## Excluded points ({len(exclusions)})", ""])
@@ -335,6 +376,8 @@ def generate(directory):
             fields.extend(["stage", "samples"])
         if paired:
             fields.extend(FD_CHANGES.values())
+        if rxe:
+            fields.extend(["throughput_vs_native_pct", "max_us", *RXE_COUNTERS])
         if rates:
             fields.extend(RATE_FIELDS)
             if matched:

@@ -59,16 +59,27 @@ Select other polling modes and transports explicitly:
 Native FD and SharedFd support all three workloads. `rsocket-busy` uses
 the cooperative busy-poll driver instead of the blocking rsocket driver.
 Both rsocket modes are echo-only and subject to the same MANA exclusions.
-Libfabric experiments are `fabric-send`, `fabric-send-busy`, `fabric-credit`,
-`fabric-local` (one `LocalSet` owner) and `fabric-busy`. The pinned libfabric
-benchmark measures echo only. By default both read-ring implementations use 4096-byte
+
+Libfabric verbs supports echo only:
+
+| Transport | Shared FD | Shared busy-poll | LocalSet FD | LocalSet busy-poll |
+|---|---|---|---|---|
+| Read-ring | `fabric` | `fabric-busy` | `fabric-local` | `fabric-local-busy` |
+| SEND/RECV | `fabric-send` | `fabric-send-busy` | `fabric-send-local` | `fabric-send-local-busy` |
+| Credit-ring | `fabric-credit` | `fabric-credit-busy` | `fabric-credit-local` | `fabric-credit-local-busy` |
+
+Here **shared** means Tokio worker scheduling, not native SharedFd.
+`-local` selects one `LocalSet` owner per endpoint and requires `--threads 1`.
+Either scheduler works on remote hosts or with `--local` (both processes on
+one host). By default both read-ring implementations use 4096-byte
 WRITEs and depth 43. Credit-ring limits differ: 4096/7 for rdma-io versus
 65536/8 for libfabric. These are end-to-end comparisons.
 
 ```sh
 just bench collect --flavor rdma,fabric
 just bench collect --flavor rdma,rdma-send,rdma-credit
-just bench collect --local --flavor fabric,fabric-local --threads 1
+just bench collect --local --device rxe0 --flavor rdma,fabric,fabric-local \
+    --threads 1 --payload 64 --connections 1 --in-flight 4
 just bench collect --workload grpc,http1 --payload 8192 --connections 1,4
 just bench collect --threads 4 --profile full
 ```
@@ -86,6 +97,13 @@ mixed runs use the selected RXE interface address. A local RDMA run needs
 one active RXE link or an explicit `--device`; no devices are configured.
 Local `collect` records `RUST_LOG` from the controller (`error` if unset)
 and passes that exact filter to both endpoints. `run` uses `--rust-log`.
+
+Regular exhaustive local RXE reports include worst latency across repeats
+and link-wide RNR, retry and out-of-sequence totals (including setup,
+warmup and unrelated traffic). For libfabric, the throughput change uses
+the native median at the same load, transport and completion mode. Select
+both flavors explicitly, e.g. `rdma-credit-busy,fabric-credit-local-busy`.
+An absent or excluded native control yields `n/a`, not a different baseline.
 
 ### Adaptive native ring sizing
 

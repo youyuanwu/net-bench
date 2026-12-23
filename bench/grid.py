@@ -35,8 +35,14 @@ FLAVORS = {
     "fabric-send": Flavor("libfabric", "send-recv"),
     "fabric-send-busy": Flavor("libfabric", "send-recv", "busy-poll"),
     "fabric-credit": Flavor("libfabric", "credit-ring"),
-    "fabric-local": Flavor("libfabric", "read-ring", threading="local"),
+    "fabric-credit-busy": Flavor("libfabric", "credit-ring", "busy-poll"),
     "fabric-busy": Flavor("libfabric", "read-ring", "busy-poll"),
+    "fabric-local": Flavor("libfabric", "read-ring", threading="local"),
+    "fabric-local-busy": Flavor("libfabric", "read-ring", "busy-poll", "local"),
+    "fabric-send-local": Flavor("libfabric", "send-recv", threading="local"),
+    "fabric-send-local-busy": Flavor("libfabric", "send-recv", "busy-poll", "local"),
+    "fabric-credit-local": Flavor("libfabric", "credit-ring", threading="local"),
+    "fabric-credit-local-busy": Flavor("libfabric", "credit-ring", "busy-poll", "local"),
 }
 FD_PAIRS = {
     "read-ring": ("rdma", "rdma-shared-fd"),
@@ -129,7 +135,7 @@ def plan(args):
             if not flavor.supports(workload):
                 raise ValueError(f"{name} does not support {workload}")
             if flavor.threading == "local" and args.threads != 1:
-                raise ValueError("fabric-local requires --threads 1")
+                raise ValueError(f"{name} requires --threads 1")
             modes = TCP_MODES if flavor.backend == "tcp" else STREAM_MODES
             point = dict(flavor=name, workload=workload, backend=flavor.backend,
                          transport=flavor.transport, threading=flavor.threading,
