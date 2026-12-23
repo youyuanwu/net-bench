@@ -11,6 +11,8 @@ import tempfile
 
 import grid
 import local
+import preflight
+import probe
 import report
 import ssh_runner
 
@@ -77,28 +79,37 @@ def run(points, cfg, directory, measure):
                     log.replace(logs / log.name)
 
 
-def execute(args, settings, points):
+def prepare(args, settings, points):
     families = sorted({grid.binary_family(p) for p in points})
-    revisions = {"net-bench": revision(ROOT), "rdma-io": revision(ROOT / "rdma-io"),
-                 "libfabric-io": revision(ROOT / "libfabric-io")}
+    rdma = any(p["backend"] != "tcp" for p in points)
     if args.local:
-        hosts = local.environment(args.device, settings["threads"], any(p["backend"] != "tcp" for p in points))
-        hosts["sha256"] = build(families)
+        hosts = local.environment(args.device, settings["threads"], rdma)
+        if rdma:
+            hosts["limits"] = probe.discover(hosts["ip"], "libfabric" in families, hosts["device"])
         if "libfabric" in families:
             hosts["mr_cache_monitor"] = os.getenv("FI_MR_CACHE_MONITOR", "disabled")
             if shutil.which("fi_info"):
                 hosts["fi_info"] = subprocess.check_output(["fi_info", "--version"], text=True).strip()
-        measure = local.launcher(TARGET / "release", hosts)
     else:
-        hosts = ssh_runner.discover(args.inventory, families, args.mana_rearm_fix)
+        hosts = ssh_runner.discover(args.inventory, families, args.mana_rearm_fix, rdma)
         if "libfabric" in families:
             devices = ssh_runner.devices(vars(args), hosts)
             for point in points:
                 if point["backend"] == "libfabric":
                     point.update(devices)
-        mana_sha256 = hosts["vm1"]["mana"]["sha256"] if args.mana_rearm_fix else None
-        measure = ssh_runner.launcher(args.inventory, mana_sha256)
-    plan = dict(settings=settings, points=points, revisions=revisions)
+    eligible, excluded = preflight.partition(points, hosts, args.local)
+    return hosts, eligible, excluded
+
+
+def execute(args, settings, points):
+    revisions = {"net-bench": revision(ROOT), "rdma-io": revision(ROOT / "rdma-io"),
+                 "libfabric-io": revision(ROOT / "libfabric-io")}
+    hosts, points, excluded = prepare(args, settings, points)
+    for item in excluded:
+        print(report.exclusion(item), flush=True)
+    if args.local and points:
+        hosts["sha256"] = build(sorted({grid.binary_family(p) for p in points}))
+    plan = dict(settings=settings, points=points, exclusions=excluded, revisions=revisions)
     if args.resume:
         directory = args.resume.resolve()
         original = json.loads((directory / "environment.json").read_text())
@@ -110,5 +121,13 @@ def execute(args, settings, points):
         save(directory / "environment.json", hosts)
         save(directory / "plan.json", plan)
     print(f"Collection: {directory}", flush=True)
+    if not points:
+        report.generate(directory)
+        raise ValueError("all requested points excluded by hardware preflight")
+    if args.local:
+        measure = local.launcher(TARGET / "release", hosts)
+    else:
+        mana_sha256 = hosts["vm1"]["mana"]["sha256"] if args.mana_rearm_fix else None
+        measure = ssh_runner.launcher(args.inventory, mana_sha256)
     run(points, settings, directory, measure)
     report.generate(directory)

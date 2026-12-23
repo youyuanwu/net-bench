@@ -10,7 +10,8 @@ Rust benchmark binaries; TCP and rsocket use the `rdma-io` benchmark binary.
 Use Linux, Python 3.10+, Git and `just`. For local runs or deployment, install
 Rust and the build dependencies listed in [rdma-io](rdma-io/README.md) and
 [libfabric-io](libfabric-io/README.md). Local runs use `taskset`, `openssl`
-for TLS, and `rdma` and `ip` from iproute2 for RXE. The Python CLI needs only
+for TLS, and `rdma` and `ip` from iproute2 plus `ibv_devinfo` (`ibverbs-utils`) for RXE.
+Libfabric runs also need `fi_info` (`libfabric-bin`). The Python CLI needs only
 the standard library for previews, local execution and reports.
 
 ```sh
@@ -72,6 +73,39 @@ disjoint sets of that many physical cores. TCP-only runs use loopback;
 mixed runs use the selected RXE interface address. A local RDMA run needs
 one active RXE link or an explicit `--device`; no devices are configured.
 
+## Hardware preflight
+
+Profile counts above are **before exclusions**. `--dry-run` remains fully
+offline. Use `--preflight` to see which points fit the actual hosts without
+building, running benchmarks or creating a collection. Remote previews
+require prepared hosts with the requested binaries deployed.
+
+```sh
+just bench collect --profile smoke --preflight
+just bench collect --preflight --flavor rdma,rdma-busy,rdma-shared-fd \
+    --connections 1,22,23,45,46,64 --in-flight 1 --payload 64
+just bench collect --local --device rxe0 --preflight
+```
+
+Collections apply the same checks automatically. The planner checks both
+endpoints for active devices, QP and CQ capacity, READ support, registered
+memory and memlock limits, and requested libfabric capabilities. Local
+endpoints share NIC resources but have separate process memlock limits.
+TCP-only plans do not probe RDMA limits.
+
+Native dedicated FD uses one CQ pair per connection. Shared FD and busy
+polling reserve the aggregate depth in one pair; busy polling is also
+capped at 1,024 entries per direction. For example, the read-ring receive
+depth is 43 + 2, so 64 shared connections need 2,880 entries, exceeding a
+device limit of 2,048. Memory checks use lower bounds for persistent buffers,
+not a prediction of provider overhead or currently free resources.
+
+The first blocking reason for each excluded point is printed and archived.
+No polling mode, device or transport is substituted. If every point is
+excluded, collection writes the exclusion report and exits unsuccessfully.
+An unexpected runtime failure still stops collection and retains the logs;
+it is not converted to a preflight exclusion.
+
 ## Two-host SSH
 
 Without `--local`, collection uses prepared Linux hosts `vm1` (server) and
@@ -93,8 +127,9 @@ the Ubuntu VMs with Ansible privilege escalation, copies role-specific
 binaries to `~/bin`, and sets up a self-signed test certificate. The private
 key stays on `vm1`. Use hosts compatible with the controller's binaries.
 Deployment does not provision VMs or configure RDMA. For libfabric, the
-per-role device flags override inventory `libfabric_device`, otherwise a
-single detected device is required. SSH does not change host CPU affinity.
+per-role device flags override inventory `libfabric_device`. Otherwise the
+planner matches the server address and client route to active RDMA links.
+SSH does not change host CPU affinity.
 
 ### Azure MANA smoke checks
 
@@ -103,8 +138,10 @@ ring notifications on libfabric 2.1. On Ubuntu 26.04 with
 `ibverbs-providers 61.0-2ubuntu3`, a separate MANA CQ rearm bug can stall
 libfabric FD polling. Start with these system-provider checks after
 `just deploy`. Use the verbs domain reported by `fi_info -p verbs -t FI_EP_MSG`
-on each VM. Explicit flavors exclude [rsocket](https://github.com/youyuanwu/rust-rdma-io/issues/116),
-which has additional failures even with the rearm fix.
+on each VM if selecting domains explicitly. On this provider version,
+preflight excludes libfabric FD without the backport and
+[rsocket](https://github.com/youyuanwu/rust-rdma-io/issues/116) even with
+the backport. These are compatibility exclusions, not queue limits.
 
 ```sh
 just bench collect --profile smoke --workload grpc,http1 \
@@ -138,13 +175,16 @@ results separately from stock runs. There is no polling or transport fallback.
 
 Each timestamped directory under `build/bench` (or `--output`) contains:
 
-- `plan.json`: resolved points, CPU budget and controller checkout revisions.
+- `plan.json`: eligible points, CPU budget, controller checkout revisions and
+  `exclusions` with the original point, endpoint role, category and reason.
 - `environment.json`: host details, device information and actual binary
   hashes. On Ubuntu MANA hosts this includes verbs package versions and the
-  selected provider filename and SHA-256. Redeploy after updates.
+  selected provider filename and SHA-256. RDMA runs record the probed limits.
+  Redeploy after updates.
 - `results/` and `logs/`: validated per-repeat JSON and endpoint logs.
   Failed attempts go to `failures/` and never enter a median.
-- `summary.csv` and `report.md`: one median per flavor and matched load.
+- `summary.csv` and `report.md`: one median per eligible flavor and matched
+  load. The Markdown report lists excluded points separately.
   CPU and RSS are client-side. Local RXE counters in JSON are link-wide.
 
 To resume, repeat the same collection command with `--resume <directory>`.

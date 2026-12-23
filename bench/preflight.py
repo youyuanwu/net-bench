@@ -1,0 +1,126 @@
+"""Compare planned loads with the limits of the actual endpoint devices."""
+
+FRAME = 65536
+
+
+def native_requirements(point, client):
+    # Mirror the pinned v3 stream queue reservations. Count only persistent
+    # data registrations, not alignment, temporary tokens or provider overhead.
+    transport = point["transport"]
+    if transport == "send-recv":
+        depth = point["in_flight"]
+        send = depth + 1
+        recv = max(2 * depth, 8) + (3 if client else 2)
+        size = min(point["payload"], FRAME) if point["workload"] == "echo" else FRAME
+        return max(send, recv), [send * size, recv * size]
+    queue = point["ring_queue_depth"]
+    if transport == "read-ring":
+        return queue + 2, [FRAME, FRAME]
+    return max(16, 2 * queue + 3), [FRAME, queue * point["ring_max_msg"]]
+
+
+def fabric_problem(point, info):
+    if not info:
+        return "no verbs FI_EP_MSG provider"
+    if point["threading"] == "shared" and info["threading"] != "FI_THREAD_SAFE":
+        return "shared scheduling requires FI_THREAD_SAFE"
+    if info["max_msg_size"] < FRAME or "FI_ORDER_SAS" not in info["order"]:
+        return "streams require ordered 64 KiB messages"
+    if point["transport"] == "send-recv":
+        return None
+    required = {"FI_RMA", "FI_READ", "FI_WRITE", "FI_REMOTE_READ", "FI_REMOTE_WRITE"}
+    if not required.issubset(info["caps"]) or info["cq_data_size"] < 4:
+        return "rings require RMA and 32-bit CQ data"
+    if not {"FI_ORDER_WAW", "FI_ORDER_WAS"}.issubset(info["order"]) or info["max_order_waw_size"] < FRAME:
+        return "rings require ordered 64 KiB WRITEs"
+    if point["transport"] == "read-ring":
+        if info["protocol"] != "FI_PROTO_RDMA_CM_IB_RC" or not info["posted"]:
+            return "read-ring requires RC with FI_RX_CQ_DATA"
+        if "FI_MR_VIRT_ADDR" not in info["mr_mode"] or "FI_ORDER_SAW" not in info["order"]:
+            return "read-ring requires virtual addresses and SEND-after-WRITE"
+    return None
+
+
+def endpoint_problem(point, host, client, local):
+    limits = host["limits"]
+    device = limits["device"]
+    backend = point["backend"]
+    if backend == "libfabric" and not local:
+        device = point.get("client_device" if client else "server_device")
+    caps = limits["devices"].get(device)
+    if not caps:
+        return "device", f"no active RDMA device for {device or 'the server route'}"
+
+    mana = host.get("rdma", {}).get(device, {}).get("driver") == "mana"
+    if mana and host.get("ibverbs_providers") == "61.0-2ubuntu3":
+        if backend == "rsocket":
+            return "compatibility", "MANA rsocket inline and control writes (youyuanwu/rust-rdma-io#116)"
+        if (backend == "libfabric" and point["completion_mode"] == "fd"
+                and host.get("mana", {}).get("file") != "libmana-2e9811b6-rdmav59.so"):
+            return "compatibility", "MANA idle CQ rearm (youyuanwu/rust-libfabric-io#3); see --mana-rearm-fix"
+
+    count = point["connections"]
+    # A local run shares the NIC, but each process has its own memlock limit.
+    qps = count * (2 if local else 1)
+    checks = [("max_qp", qps, caps["max_qp"])]
+    transport = point["transport"]
+    if transport == "read-ring" or (backend == "rdma" and transport == "credit-ring"):
+        if client or transport == "read-ring":
+            checks.append(("max_qp_init_rd_atom", 1, caps["max_qp_init_rd_atom"]))
+        if not client or transport == "read-ring":
+            checks.append(("max_qp_rd_atom", 1, caps["max_qp_rd_atom"]))
+
+    regions = []
+    if backend == "rdma":
+        depth, regions = native_requirements(point, client)
+        mode = point["completion_mode"]
+        shared = mode in ("shared-fd", "busy-poll")
+        cq_limit = min(caps["max_cqe"], 1024) if mode == "busy-poll" else caps["max_cqe"]
+        pairs = (2 if local else 1) if shared else qps
+        checks.extend([("max_qp_wr", depth, caps["max_qp_wr"]),
+                       ("max_cq", 2 * pairs, caps["max_cq"]),
+                       (f"{mode} CQ entries", depth * (count if shared else 1), cq_limit)])
+    elif backend == "libfabric":
+        info = caps.get("fabric")
+        problem = fabric_problem(point, info)
+        if problem:
+            return "provider", problem
+        depth = min(info["tx"], info["rx"], 128)
+        queue = point.get("ring_queue_depth", 0)
+        required = {"read-ring": queue + 2, "credit-ring": 2 * queue + 3, "send-recv": 1}[transport]
+        entries = 2 * depth + (128 if transport != "send-recv" and not info["posted"] else 0)
+        checks.extend([("verbs queue depth", required, depth), ("max_qp_wr", required, caps["max_qp_wr"]),
+                       ("max_cq", qps, caps["max_cq"]), ("max_cqe", entries, caps["max_cqe"])])
+        if transport == "read-ring":
+            regions = [FRAME, 8]
+        elif transport == "credit-ring":
+            regions = [queue * FRAME + 1] + [FRAME] * queue
+        elif "FI_MR_LOCAL" in info["mr_mode"]:
+            regions = [FRAME] * (2 * min(depth, 8))
+
+    if regions:
+        checks.extend([("max_mr", len(regions) * qps, caps["max_mr"]),
+                       ("max_mr_size", max(regions), caps["max_mr_size"])])
+        if limits["memlock_bytes"] >= 0:
+            checks.append(("memlock bytes", sum(regions) * count, limits["memlock_bytes"]))
+    for resource, need, limit in checks:
+        if need > limit:
+            return "capacity", f"{device} {resource}: need {need}, limit {limit}"
+    return None
+
+
+def partition(points, hosts, local):
+    allowed, excluded = [], []
+    for point in points:
+        if point["backend"] == "tcp":
+            allowed.append(point)
+            continue
+        for name, role in (("vm1", "server"), ("vm2", "client")):
+            problem = endpoint_problem(point, hosts if local else hosts[name], role == "client", local)
+            if problem:
+                kind, reason = problem
+                excluded.append(dict(point=point, role=role, kind=kind, reason=reason))
+                break
+        else:
+            allowed.append(point)
+    return allowed, excluded

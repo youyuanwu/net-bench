@@ -44,7 +44,9 @@ def parser():
     p.add_argument("--warmup", type=lambda value: number(value, 0))
     p.add_argument("--duration", type=number)
     p.add_argument("--repeats", type=number)
-    p.add_argument("--dry-run", action="store_true", help="preview offline without builds or host access")
+    preview = p.add_mutually_exclusive_group()
+    preview.add_argument("--dry-run", action="store_true", help="preview offline without builds or host access")
+    preview.add_argument("--preflight", action="store_true", help="probe hardware and preview eligible loads without running them")
     p.add_argument("--local", action="store_true", help="pin local processes instead of using SSH")
     p.add_argument("--device", help="local RXE device")
     p.add_argument("--inventory", type=Path)
@@ -75,7 +77,15 @@ def main(argv=None):
             raise ValueError("--device requires a local RDMA flavor")
         if (args.server_device or args.client_device) and not any(p["backend"] == "libfabric" for p in points):
             raise ValueError("server/client device selection requires a fabric flavor")
-        if args.dry_run:
+        args.inventory = args.inventory or os.getenv("ANSIBLE_INVENTORY", collect.ROOT / "build/inventory.json")
+        if args.preflight:
+            if args.resume:
+                raise ValueError("--preflight cannot resume a collection")
+            _, points, excluded = collect.prepare(args, settings, points)
+            for item in excluded:
+                print(report.exclusion(item))
+            print(f"{len(excluded)} excluded points")
+        if args.dry_run or args.preflight:
             if args.mana_rearm_fix:
                 print("MANA: private CQ rearm backport (2e9811b6) for RDMA endpoints")
             for p in points:
@@ -83,7 +93,6 @@ def main(argv=None):
                                                         "in_flight", "threads")))
             print(f"{settings['runner']}: {len(points)} points, {len(points) * settings['repeats']} samples")
             return
-        args.inventory = args.inventory or os.getenv("ANSIBLE_INVENTORY", collect.ROOT / "build/inventory.json")
         collect.execute(args, settings, points)
 
 

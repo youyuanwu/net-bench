@@ -14,9 +14,10 @@ PLAYBOOKS = Path(__file__).resolve().parents[1] / "infra/ansible"
 MIN_AVAILABLE_MB = 256
 
 
-def discover(inventory, families, mana_rearm_fix=False):
+def discover(inventory, families, mana_rearm_fix=False, rdma=True):
     with tempfile.TemporaryDirectory() as tmp:
-        extra = {"bench_facts_dir": tmp, "bench_families": families, "bench_mana_fix": mana_rearm_fix}
+        extra = {"bench_facts_dir": tmp, "bench_families": families, "bench_mana_fix": mana_rearm_fix,
+                 "bench_rdma": rdma}
         subprocess.run(["ansible-playbook", "-i", inventory, PLAYBOOKS / "bench_facts.yml",
                         "-e", json.dumps(extra)], check=True, timeout=120)
         hosts = {host: json.loads((Path(tmp) / f"{host}.json").read_text())
@@ -31,10 +32,10 @@ def devices(cfg, hosts):
     selected = {}
     for name, key in (("vm1", "server_device"), ("vm2", "client_device")):
         host = hosts[name]
-        device = cfg.get(key) or host.get("libfabric_device")
+        device = cfg.get(key) or host.get("libfabric_device") or host["limits"]["device"]
         available = host.get("rdma", {})
-        if not device and len(available) == 1:
-            device = next(iter(available))
+        if not device and not host["limits"]["devices"]:
+            continue
         if not isinstance(device, str) or not device.strip():
             raise ValueError(f"set --{key.replace('_', '-')} or {name}'s libfabric_device; "
                              f"detected devices: {sorted(available)}")

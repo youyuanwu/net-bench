@@ -14,6 +14,8 @@ import cli
 import collect
 import grid
 import local
+import preflight
+import probe
 import report
 
 
@@ -89,6 +91,127 @@ class FlavorTests(unittest.TestCase):
                 self.assertNotIn("mana_rearm_fix", execute.call_args.args[1])
                 cli.main(["collect", "--flavor", "fabric", "--mana-rearm-fix"])
                 self.assertTrue(execute.call_args.args[1]["mana_rearm_fix"])
+
+
+class PreflightTests(unittest.TestCase):
+    def setUp(self):
+        self.hosts = {}
+        for name in ("vm1", "vm2"):
+            caps = dict(max_qp=256, max_cq=1024, max_cqe=2048, max_qp_wr=2048,
+                        max_mr=8192, max_mr_size=2**32, max_qp_init_rd_atom=16, max_qp_rd_atom=64)
+            self.hosts[name] = dict(limits=dict(device="nic", devices={"nic": caps}, memlock_bytes=-1))
+
+    def test_bound_server_address_selects_active_network_device_not_first_adapter(self):
+        address = "192.0.2.1"
+        devices = [{"ifname": "rdma0", "state": "ACTIVE"},
+                   {"ifname": "roce0", "netdev": "eth0", "state": "ACTIVE"}]
+        limits = self.hosts["vm1"]["limits"]["devices"]["nic"]
+        outputs = [json.dumps(devices), json.dumps([dict(type="local", dev="lo", dst=address)]),
+                   json.dumps([dict(ifname="eth0", addr_info=[dict(local=address)])]),
+                   "\n".join(f"{k}: {v}" for k, v in limits.items())]
+        with patch.object(probe.subprocess, "check_output", side_effect=outputs) as query:
+            result = probe.discover(address, False)
+        self.assertEqual(result["device"], "roce0")
+        self.assertEqual(result["devices"], {"roce0": limits})
+        self.assertEqual(query.call_args.args[0][-1], "roce0")
+
+    def test_shared_cq_boundaries_do_not_reject_dedicated_fd(self):
+        _, points = plan("--profile", "smoke", "--flavor", "rdma,rdma-shared-fd,rdma-busy",
+                         "--connections", "22,23,45,46")
+        allowed, excluded = preflight.partition(points, self.hosts, False)
+        self.assertEqual([(e["point"]["flavor"], e["point"]["connections"]) for e in excluded],
+                         [("rdma-busy", 23), ("rdma-busy", 45),
+                          ("rdma-shared-fd", 46), ("rdma-busy", 46)])
+        self.assertEqual(len(allowed), 8)
+        self.assertIn("need 2070, limit 2048", excluded[2]["reason"])
+
+    def test_client_headroom_and_registered_memory_are_per_endpoint(self):
+        _, points = plan("--profile", "smoke", "--flavor", "rdma-send,tcp", "--in-flight", "4")
+        client = self.hosts["vm2"]["limits"]
+        client["devices"]["nic"]["max_qp_wr"] = 10
+        allowed, (skip,) = preflight.partition(points, self.hosts, False)
+        self.assertEqual(allowed, [points[1]])
+        self.assertEqual(skip["role"], "client")
+        self.assertIn("max_qp_wr: need 11", skip["reason"])
+        client["devices"]["nic"]["max_qp_wr"] = 11
+        client["memlock_bytes"] = 16 * 64
+        self.assertEqual(preflight.partition(points, self.hosts, False), (points, []))
+        client["memlock_bytes"] -= 1
+        self.assertIn("memlock", preflight.partition(points, self.hosts, False)[1][0]["reason"])
+
+    def test_local_device_is_shared_by_both_processes(self):
+        _, points = plan("--profile", "smoke", "--flavor", "rdma", "--connections", "128,129")
+        allowed, (skip,) = preflight.partition(points, self.hosts["vm1"], True)
+        self.assertEqual(allowed, points[:1])
+        self.assertIn("max_qp: need 258", skip["reason"])
+
+    def test_mana_backport_only_removes_the_fd_exclusion(self):
+        _, points = plan("--profile", "smoke", "--flavor", "rsocket,fabric-send,fabric-send-busy")
+        for point in points[1:]:
+            point.update(server_device="nic", client_device="nic")
+        for host in self.hosts.values():
+            host.update(rdma={"nic": dict(driver="mana")}, ibverbs_providers="61.0-2ubuntu3",
+                        mana=dict(file="libmana-rdmav59.so"))
+            host["limits"]["devices"]["nic"]["fabric"] = dict(
+                tx=384, rx=384, order=["FI_ORDER_SAS"], max_msg_size=65536,
+                threading="FI_THREAD_SAFE", mr_mode=["FI_MR_LOCAL"])
+        allowed, excluded = preflight.partition(points, self.hosts, False)
+        self.assertEqual(allowed, points[2:])
+        self.assertEqual([e["kind"] for e in excluded], ["compatibility", "compatibility"])
+        for host in self.hosts.values():
+            host["mana"]["file"] = "libmana-2e9811b6-rdmav59.so"
+        allowed, (skip,) = preflight.partition(points, self.hosts, False)
+        self.assertEqual(allowed, points[1:])
+        self.assertIn("rsocket", skip["reason"])
+
+    def test_libfabric_domain_and_queue_depth_apply_to_the_selected_host(self):
+        info = probe.fabric_limits("""fi_info:
+    caps: [ FI_RMA, FI_READ, FI_WRITE, FI_REMOTE_READ, FI_REMOTE_WRITE ]
+    mode: [ FI_RX_CQ_DATA ]
+    fi_tx_attr:
+        msg_order: [ FI_ORDER_SAS, FI_ORDER_WAW, FI_ORDER_WAS, FI_ORDER_SAW ]
+        size: 45
+    fi_rx_attr:
+        mode: [ ]
+        msg_order: [ FI_ORDER_SAS, FI_ORDER_WAW, FI_ORDER_WAS, FI_ORDER_SAW ]
+        size: 45
+    fi_ep_attr:
+        protocol: FI_PROTO_RDMA_CM_IB_RC
+        max_msg_size: 65536
+        max_order_waw_size: 65536
+    fi_domain_attr:
+        cq_data_size: 4
+        threading: FI_THREAD_SAFE
+        mr_mode: [ FI_MR_VIRT_ADDR ]
+""")
+        _, points = plan("--profile", "smoke", "--flavor", "fabric,fabric-credit")
+        for point in points:
+            point.update(server_device="nic", client_device="other")
+        server = self.hosts["vm1"]["limits"]["devices"]["nic"]
+        server["fabric"] = info
+        self.hosts["vm2"]["limits"]["devices"]["other"] = dict(server, fabric=dict(info, rx=44))
+        allowed, (skip,) = preflight.partition(points, self.hosts, False)
+        self.assertEqual(allowed, points[1:])
+        self.assertEqual(skip["role"], "client")
+        self.assertIn("need 45, limit 44", skip["reason"])
+        info["cq_data_size"] = 2
+        self.assertEqual(preflight.partition(points, self.hosts, False)[0], [])
+
+    def test_all_excluded_never_launches_and_preserves_report(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()), \
+                patch.object(collect, "revision", return_value="test"), \
+                patch.object(collect.ssh_runner, "discover", return_value=self.hosts), \
+                patch.object(collect.ssh_runner, "launcher") as launch:
+            with self.assertRaisesRegex(ValueError, "all requested points excluded"):
+                cli.main(["collect", "--output", tmp, "--profile", "smoke",
+                          "--flavor", "rdma-shared-fd", "--connections", "64"])
+            launch.assert_not_called()
+            directory, = Path(tmp).iterdir()
+            archive = json.loads((directory / "plan.json").read_text())
+            self.assertEqual(archive["points"], [])
+            self.assertEqual(archive["exclusions"][0]["point"]["connections"], 64)
+            self.assertIn("need 2880, limit 2048", (directory / "report.md").read_text())
+            self.assertEqual(len((directory / "summary.csv").read_text().splitlines()), 1)
 
 
 class ArchiveTests(unittest.TestCase):
