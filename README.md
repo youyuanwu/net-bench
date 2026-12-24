@@ -42,8 +42,9 @@ Ubuntu 26.04, runs Clippy with warnings denied, and runs the DPDK virtual-ring
 echo tests and a one-second TCP loopback smoke test. These tests require no
 physical NIC or hugepages.
 
-Run `just init` to initialize all three submodules for Cargo dependency
-resolution. Full workspace builds and tests require the [DPDK SDK](#dpdk-tcp-echo).
+Run `just init` to initialize all submodules. [xdp-net](xdp-net/README.md)
+is a separate Rust workspace and is not yet used by the benchmarks.
+Full workspace builds and tests require the [DPDK SDK](#dpdk-tcp-echo).
 Without it, build the RDMA or libfabric package individually.
 For benchmark measurements, build one package at a time to avoid enabling the
 other backend's dependency features. Only the selected backend needs its native
