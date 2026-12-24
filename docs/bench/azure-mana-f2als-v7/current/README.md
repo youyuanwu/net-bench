@@ -1,0 +1,67 @@
+# Azure MANA on Standard_F2als_v7
+
+| Date (UTC) | Report | Samples |
+|---|---|---:|
+| 2026-12-24 | [Busy-poll latency: 64-byte echo](latency-busy.md) | 15/15 |
+
+## Test environment
+
+Two Azure `Standard_F2als_v7` VMs in UK South ran a separate client and
+server. Each had two physical AMD EPYC 9V45 cores, no SMT, one NUMA node
+and 3905 MiB of guest-visible RAM. Both ran Ubuntu 26.04.1 LTS with kernel
+`7.0.0-1024-azure`. The benchmark used one worker per endpoint.
+
+The three RDMA paths used the primary NIC's MANA RoCEv2 port
+`roceP30832p0s0/1`. DPDK and AF_XDP used the dedicated secondary NIC on
+each VM. The two NICs share a MANA PCI function. These are end-to-end
+comparisons across different network paths, not just different APIs.
+
+| Path | Configuration on both hosts |
+|---|---|
+| Native RDMA | rdma-io v3 read-ring, 4096-byte maximum message, depth 43 |
+| Libfabric | libfabric 2.1.0, verbs provider, read-ring, 4096-byte maximum message, depth 43 |
+| Rsocket | librdmacm, zero-timeout `rpoll` on the shared Tokio runtime while I/O is pending |
+| DPDK | 25.11.3, NetVSC with MANA VF, one queue on lcore 0, 128 RX and 128 TX descriptors requested, 1024 reserved 2 MiB hugepages |
+| AF_XDP | Native XDP attachment, copy mode, one queue, 256 descriptors and 512 frames per direction, no worker pinning |
+
+**These are not stock rdma-core results.** Both VMs had Ubuntu rdma-core,
+ibverbs-providers, libibverbs and librdmacm `61.0-2ubuntu3`. All three RDMA
+paths used the [private MANA CQ rearm backport](../../../../README.md#azure-mana-smoke-checks)
+(`2e9811b6`). Only rsocket also used the [patched librdmacm](../../../../infra/mana_rsocket.patch)
+with inline data disabled and the address and key initialized for empty
+control writes.
+
+## Measured software
+
+The controller and native client/server sources (including rsocket) were
+at net-bench `867d893712a525a79991938e20bd538a2cd49991`. The deployed
+libfabric, DPDK and XDP pairs matched the binaries from the
+`9bcff6230d53ce12475374f296f39937d1d46b96` collection by SHA-256.
+Their benchmark crates, shared measurement code and submodule pins were
+unchanged between revisions.
+
+| Submodule | Commit |
+|---|---|
+| rdma-io | `e9a58a585d09c07c72b9582544aaf3261bf81ac2` |
+| libfabric-io | `7f0f79ca928c1b59e8e4e5008e2c2eab56b1324d` |
+| dpdk-net | `57b0511ea2ddefdb220987947d4e85e93fe4e582` |
+| xdp-net | `70c1f772ec0eac7464ae350b58e7b15897004aac` |
+
+<details>
+<summary>Deployed SHA-256 digests (libraries identical on both hosts)</summary>
+
+```text
+fe3897e6954d245e157e6c9087707f3f4112ae9b5bbc6b84b8196560609a51b1  rdma-bench-server
+6dc624246bb466f28d247f11972b9934a3aa01974ff9bda4e6ec6d454109143c  rdma-bench-client
+3f6743e7faedd37caf3e42bd69664a1e14ec2583425555829fea98cd804b83eb  libfabric-bench-server
+2d0c7ac8c9a69181abd12429dd1afd7b1295cda95598765edb85c04ee4baa728  libfabric-bench-client
+bade7423d209ee787be7298164fb5d87a686215a6b393a9df47d9dffad6ac757  dpdk-bench-server
+ffe7987c7bd09096292befe76414a93eaae600577c73360de6b998f6db1dc51b  dpdk-bench-client
+8975ae2fae6e73114e8ad3bdae86c2cd0dd425054d6e0bbb7b61ff5280da3b49  xdp-bench-server
+29275821c09b74fb5eeab8bd100a34dbbe9a8264dce284355d8e40b664843013  xdp-bench-client
+cb7a09d780dea4e14039b16cd87d0fde4b89fa737204c2c217514e8f0d4ae965  libfabric.so.1
+090d7fdf900a1d1ca6865f584feaf398f208e8fc107d673456bede32b0b6b59c  libmana-2e9811b6-rdmav59.so
+f54a5f9e953df23cc39d2a614037205567b2444124c35d1a07023ec857788615  mana-rsocket/librdmacm.so.1
+```
+
+</details>

@@ -5,6 +5,12 @@ The [historical reports](#historical-reports) below came from rust-rdma-io.
 They document the software, hardware and sampling methods used at the time.
 Their commands and defaults are not instructions for the standalone runner.
 
+## Current results
+
+| Date (UTC) | Environment | Case | Coverage |
+|---|---|---|---|
+| 2026-12-24 | [Azure MANA, Standard_F2als_v7](azure-mana-f2als-v7/current/README.md) | [Busy-poll echo latency](azure-mana-f2als-v7/current/latency-busy.md) | 64 B, one outstanding request, five paths, three repeats each |
+
 ## Reading a comparison
 
 - **Echo** measures a complete request and reply without TLS or application
