@@ -1,0 +1,185 @@
+"""Native RDMA and libfabric share verbs limits, but reserve different resources."""
+
+from dataclasses import replace
+import os
+import shutil
+import subprocess
+
+from model import (BenchmarkPoint, DeviceLimits, EndpointSpec, FabricInfo, Flavor,
+                   HostFacts, Load, Problem, Role, Settings)
+from .base import Backend, STREAM_MODES
+
+FRAME = 65536
+
+
+class Verbs(Backend):
+    uses_rdma = True
+    credit_limits = (4096, 7)
+
+    def plan(self, flavor: Flavor, load: Load, settings: Settings) -> BenchmarkPoint:
+        sizes = {"send-recv": (0, 0), "read-ring": (4096, 43), "credit-ring": self.credit_limits}
+        return BenchmarkPoint(load, flavor, STREAM_MODES[load.workload], *sizes[flavor.transport])
+
+    def device(self, point: BenchmarkPoint, host: HostFacts, role: Role, local: bool) -> str | None:
+        return host.device
+
+    def requirements(self, point, host, role, local, caps, checks):
+        raise NotImplementedError
+
+    def check(self, point: BenchmarkPoint, host: HostFacts, role: Role, local: bool) -> Problem | None:
+        device = self.device(point, host, role, local)
+        if not device or device not in host.devices:
+            return "device", f"no active RDMA device for {device or 'the server route'}"
+        caps = host.devices[device]
+        count = point.load.connections
+        # A local run shares the NIC, but each process has its own memlock limit.
+        qps = count * (2 if local else 1)
+        checks = [("max_qp", qps, caps.max_qp)]
+        problem, regions = self.requirements(point, host, role, local, caps, checks)
+        if problem:
+            return problem
+        if regions:
+            checks.extend([("max_mr", len(regions) * qps, caps.max_mr),
+                           ("max_mr_size", max(regions), caps.max_mr_size)])
+            if host.memlock_bytes is None:
+                raise ValueError(f"missing {role} memlock limit")
+            if host.memlock_bytes >= 0:
+                checks.append(("memlock bytes", sum(regions) * count, host.memlock_bytes))
+        for resource, need, limit in checks:
+            if need > limit:
+                return "capacity", f"{device} {resource}: need {need}, limit {limit}"
+        return None
+
+
+def read_limits(caps: DeviceLimits, checks, role: Role, transport: str):
+    if role == "client" or transport == "read-ring":
+        checks.append(("max_qp_init_rd_atom", 1, caps.max_qp_init_rd_atom))
+    if role == "server" or transport == "read-ring":
+        checks.append(("max_qp_rd_atom", 1, caps.max_qp_rd_atom))
+
+
+class Rdma(Verbs):
+    family = "rdma"
+
+    def supports(self, flavor: Flavor, workload: str) -> bool:
+        return workload == "echo" or flavor.completion != "busy-poll"
+
+    def requirements(self, point: BenchmarkPoint, host, role: Role, local: bool, caps: DeviceLimits, checks):
+        # Count persistent registrations, not temporary tokens or provider overhead.
+        load, transport = point.load, point.flavor.transport
+        if transport == "send-recv":
+            send = load.in_flight + 1
+            recv = max(2 * load.in_flight, 8) + (3 if role == "client" else 2)
+            size = min(load.payload, FRAME) if load.workload == "echo" else FRAME
+            depth, regions = max(send, recv), [send * size, recv * size]
+        else:
+            read_limits(caps, checks, role, transport)
+            queue = point.ring_queue_depth
+            if transport == "read-ring":
+                depth, regions = queue + 2, [FRAME, FRAME]
+            else:
+                depth, regions = max(16, 2 * queue + 3), [FRAME, queue * point.ring_max_msg]
+        mode = point.flavor.completion
+        shared = mode in ("shared-fd", "busy-poll")
+        cq_limit = min(caps.max_cqe, 1024) if mode == "busy-poll" else caps.max_cqe
+        pairs = (2 if local else 1) * (1 if shared else load.connections)
+        checks.extend([("max_qp_wr", depth, caps.max_qp_wr), ("max_cq", 2 * pairs, caps.max_cq),
+                       (f"{mode} CQ entries", depth * (load.connections if shared else 1), cq_limit)])
+        return None, regions
+
+
+def fabric_problem(transport: str, info: FabricInfo) -> str | None:
+    if info.threading != "FI_THREAD_SAFE":
+        return "shared scheduling requires FI_THREAD_SAFE"
+    if info.max_msg_size < FRAME or "FI_ORDER_SAS" not in info.order:
+        return "streams require ordered 64 KiB messages"
+    if transport == "send-recv":
+        return None
+    required = {"FI_RMA", "FI_READ", "FI_WRITE", "FI_REMOTE_READ", "FI_REMOTE_WRITE"}
+    if not required.issubset(info.caps) or info.cq_data_size < 4:
+        return "rings require RMA and 32-bit CQ data"
+    if not {"FI_ORDER_WAW", "FI_ORDER_WAS"}.issubset(info.order) or info.max_order_waw_size < FRAME:
+        return "rings require ordered 64 KiB WRITEs"
+    if transport == "read-ring":
+        if info.protocol != "FI_PROTO_RDMA_CM_IB_RC" or not info.posted:
+            return "read-ring requires RC with FI_RX_CQ_DATA"
+        if "FI_MR_VIRT_ADDR" not in info.mr_mode or "FI_ORDER_SAW" not in info.order:
+            return "read-ring requires virtual addresses and SEND-after-WRITE"
+    return None
+
+
+class Libfabric(Verbs):
+    family = "libfabric"
+    drains = True
+    credit_limits = (65536, 8)
+
+    def local_env(self, facts: dict) -> dict[str, str]:
+        return {"FI_MR_CACHE_MONITOR": facts["mr_cache_monitor"]}
+
+    def bind(self, point, host: HostFacts, role: Role, device, mana_fix) -> str | None:
+        selected = device or host.libfabric_device or host.device
+        if not selected and not host.devices:
+            return None
+        name = "vm1" if role == "server" else "vm2"
+        if not isinstance(selected, str) or not selected.strip():
+            raise ValueError(f"set --{role}-device or {name}'s libfabric_device; "
+                             f"detected devices: {sorted(host.drivers)}")
+        if mana_fix and host.drivers.get(selected) != "mana":
+            raise ValueError(f"{name}: --mana-rearm-fix requires a MANA domain, got {selected}")
+        return selected
+
+    def device(self, point: BenchmarkPoint, host: HostFacts, role: Role, local: bool) -> str | None:
+        if local:
+            return host.device
+        binding = point.server if role == "server" else point.client
+        return binding if isinstance(binding, str) else None
+
+    def requirements(self, point: BenchmarkPoint, host: HostFacts, role: Role, local: bool,
+                     caps: DeviceLimits, checks):
+        device = self.device(point, host, role, local)
+        if (device and host.drivers.get(device) == "mana" and host.ibverbs_providers == "61.0-2ubuntu3"
+                and point.flavor.completion == "fd" and host.mana_file != "libmana-2e9811b6-rdmav59.so"):
+            return ("compatibility", "MANA idle CQ rearm (youyuanwu/rust-libfabric-io#3); see --mana-rearm-fix"), []
+        info = caps.fabric
+        if not info:
+            return ("provider", "no verbs FI_EP_MSG provider"), []
+        transport = point.flavor.transport
+        problem = fabric_problem(transport, info)
+        if problem:
+            return ("provider", problem), []
+        if transport == "read-ring":
+            read_limits(caps, checks, role, transport)
+        depth = min(info.tx, info.rx, 128)
+        queue = point.ring_queue_depth
+        required = {"read-ring": queue + 2, "credit-ring": 2 * queue + 3, "send-recv": 1}[transport]
+        entries = 2 * depth + (128 if transport != "send-recv" and not info.posted else 0)
+        qps = point.load.connections * (2 if local else 1)
+        checks.extend([("verbs queue depth", required, depth), ("max_qp_wr", required, caps.max_qp_wr),
+                       ("max_cq", qps, caps.max_cq), ("max_cqe", entries, caps.max_cqe)])
+        regions = []
+        if transport == "read-ring":
+            regions = [FRAME, 8]
+            if "FI_MR_LOCAL" in info.mr_mode:
+                # Notification bytes, a READ sample and one reusable WRITE slot.
+                regions.extend([1] * (required - 1) + [4, point.ring_max_msg])
+        elif transport == "credit-ring":
+            regions = [queue * FRAME + 1] + [FRAME] * queue
+        elif "FI_MR_LOCAL" in info.mr_mode:
+            regions = [FRAME] * (2 * min(depth, 8))
+        return None, regions
+
+    def endpoint(self, point: BenchmarkPoint, role: Role, address: str, *, mana_sha256: str | None = None,
+                 local_device: str | None = None, cert_dir: str = "certs") -> EndpointSpec:
+        spec = super().endpoint(point, role, address, mana_sha256=mana_sha256)
+        device = local_device or (point.server if role == "server" else point.client)
+        if not isinstance(device, str) or not device:
+            raise ValueError(f"missing {role} libfabric domain")
+        return replace(spec, arguments=("--device", device, *spec.arguments),
+                       supervisor_args=(*spec.supervisor_args, "--libfabric"))
+
+
+def local_fabric_facts() -> dict:
+    facts = {"mr_cache_monitor": os.getenv("FI_MR_CACHE_MONITOR", "disabled")}
+    if shutil.which("fi_info"):
+        facts["fi_info"] = subprocess.check_output(["fi_info", "--version"], text=True).strip()
+    return facts

@@ -1,29 +1,25 @@
 //! Libfabric verbs setup and caller-driven progress for stream echo.
 
 mod echo;
-mod report;
 
 pub use echo::{measure, stream_echo_conn};
-use libfabric_io::{ByteStream, Endpoint, Fabric, FabricInfo, Shared, StreamDriver, Threading};
-pub use report::{BenchResult, PollMode};
+use libfabric_io::{ByteStream, Endpoint, Fabric, FabricInfo, Shared, StreamDriver};
 use std::net::SocketAddr;
 use std::time::Duration;
-use tokio::task::{JoinSet, LocalSet};
+use tokio::task::JoinSet;
 
 pub type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 pub const SETUP: Duration = Duration::from_secs(5);
 pub const DRAIN: Duration = Duration::from_secs(5);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum, serde::Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Execution {
-    Local,
-    Shared,
-}
+pub type Stream = ByteStream<Shared>;
+pub type BenchResult = bench_common::BenchResult<PollMode>;
 
-pub enum Stream {
-    Local(ByteStream),
-    Shared(ByteStream<Shared>),
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PollMode {
+    Fd,
+    BusyPoll,
 }
 
 #[derive(clap::Args)]
@@ -37,8 +33,6 @@ pub struct Options {
     /// The verbs domain on the requested interface (e.g. rxe0).
     #[arg(long)]
     device: String,
-    #[arg(long, value_enum, default_value = "local")]
-    pub threading: Execution,
     #[arg(long, default_value_t = 1)]
     pub threads: usize,
     #[arg(long, default_value_t = 1)]
@@ -57,11 +51,6 @@ impl Options {
     pub fn validate(&self) -> Result {
         if self.threads == 0 || self.connections == 0 || self.in_flight == 0 || self.payload == 0 {
             return Err("threads, connections, in-flight and payload must be positive".into());
-        }
-        if self.threading == Execution::Local && self.threads != 1 {
-            return Err(
-                "local mode uses one owner; select --threading shared for multiple workers".into(),
-            );
         }
         let limits = match self.transport.as_str() {
             "read-ring" => Some((4096, 43)),
@@ -108,32 +97,18 @@ impl Options {
     }
 
     pub fn start(&self, ep: Endpoint, tasks: &mut JoinSet<Result>) -> Result<Stream> {
-        match self.threading {
-            Execution::Local => {
-                let (stream, driver) = match self.transport.as_str() {
-                    "send-recv" => ep.into_stream()?,
-                    "read-ring" => ep.into_read_ring()?,
-                    "credit-ring" => ep.into_credit_ring()?,
-                    _ => return Err("unsupported libfabric stream".into()),
-                };
-                tasks.spawn_local(drive(driver, self.fd()));
-                Ok(Stream::Local(stream))
-            }
-            Execution::Shared => {
-                let (stream, driver) = match self.transport.as_str() {
-                    "send-recv" => ep.into_shared_stream()?,
-                    "read-ring" => ep.into_shared_read_ring()?,
-                    "credit-ring" => ep.into_shared_credit_ring()?,
-                    _ => return Err("unsupported libfabric stream".into()),
-                };
-                tasks.spawn(drive(driver, self.fd()));
-                Ok(Stream::Shared(stream))
-            }
-        }
+        let (stream, driver) = match self.transport.as_str() {
+            "send-recv" => ep.into_shared_stream()?,
+            "read-ring" => ep.into_shared_read_ring()?,
+            "credit-ring" => ep.into_shared_credit_ring()?,
+            _ => return Err("unsupported libfabric stream".into()),
+        };
+        tasks.spawn(drive(driver, self.fd()));
+        Ok(stream)
     }
 }
 
-async fn drive<M: Threading>(driver: StreamDriver<M>, fd: bool) -> Result {
+async fn drive(driver: StreamDriver<Shared>, fd: bool) -> Result {
     if fd {
         driver.run_tokio().await?;
     } else {
@@ -154,8 +129,5 @@ pub fn run(opts: &Options, work: impl Future<Output = Result>) -> Result {
         .worker_threads(opts.threads)
         .enable_all()
         .build()?;
-    match opts.threading {
-        Execution::Local => LocalSet::new().block_on(&runtime, work),
-        Execution::Shared => runtime.block_on(work),
-    }
+    runtime.block_on(work)
 }

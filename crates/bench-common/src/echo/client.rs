@@ -2,23 +2,16 @@
 
 use super::{merge_connections, stream_client_conn};
 use crate::load::per_conn_rate;
-use crate::{Measurement, histogram, spawn_resource_sampler};
+use crate::{BenchResult, ClientArgs, Measurement, histogram, spawn_resource_sampler};
 use hdrhistogram::Histogram;
-use serde::Serialize;
 use std::io;
-use std::net::SocketAddrV4;
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::{Arc, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::Barrier;
 use tokio::task::JoinSet;
-
-#[derive(Clone, Copy, clap::ValueEnum)]
-pub enum Report {
-    Text,
-    Json,
-}
 
 #[derive(clap::Args)]
 pub struct Load {
@@ -34,27 +27,18 @@ pub struct Load {
     pub warmup: u64,
     #[arg(long)]
     pub duration: NonZeroU64,
-    #[arg(long)]
-    pub target_rps: Option<NonZeroU64>,
+    #[command(flatten)]
+    pub client: ClientArgs,
 }
 
-#[derive(Serialize)]
-pub struct ResultRow {
-    mode: &'static str,
-    transport: &'static str,
-    flavor: &'static str,
-    connections: usize,
-    threads: usize,
-    in_flight: usize,
-    #[serde(flatten)]
-    pub measurement: Measurement,
-}
-
-impl ResultRow {
-    pub fn print(&self, report: Report) -> io::Result<()> {
-        match report {
-            Report::Text => self.measurement.print_text(),
-            Report::Json => println!("{}", serde_json::to_string(self)?),
+impl Load {
+    pub fn validate_peer(&self, bind: Ipv4Addr) -> io::Result<()> {
+        let peer = *self.connect.ip();
+        if self.connect.port() == 0 || peer == bind || peer.octets()[..3] != bind.octets()[..3] {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "--connect requires a distinct peer on the data /24 and a nonzero port",
+            ));
         }
         Ok(())
     }
@@ -94,7 +78,10 @@ impl Group {
     ) -> io::Result<Sample> {
         let load = &self.load;
         let payload: Arc<[u8]> = vec![b'x'; load.payload.get()].into();
-        let rate = per_conn_rate(load.target_rps.map(NonZeroU64::get), load.connections.get());
+        let rate = per_conn_rate(
+            load.client.target_rps.map(NonZeroU64::get),
+            load.connections.get(),
+        );
         self.ready.wait().await;
         let start = *self
             .start
@@ -126,7 +113,7 @@ impl Group {
         &self,
         flavor: &'static str,
         samples: mpsc::Receiver<Sample>,
-    ) -> io::Result<ResultRow> {
+    ) -> io::Result<BenchResult> {
         let load = &self.load;
         let mut hist = histogram();
         let mut resources = None;
@@ -137,22 +124,24 @@ impl Group {
                 resources = sample.resources;
             }
         }
-        Ok(ResultRow {
-            mode: "echo",
-            transport: "tcp",
+        let mut row = BenchResult::new(
             flavor,
-            connections: load.connections.get(),
-            threads: self.workers,
-            in_flight: load.in_flight.get(),
-            measurement: Measurement::from_histogram(
+            "echo",
+            "tcp",
+            load.connections.get(),
+            self.workers,
+            load.in_flight.get(),
+            Measurement::from_histogram(
                 &hist,
                 load.duration.get(),
                 load.payload.get(),
                 0,
-                load.target_rps.map(NonZeroU64::get),
+                load.client.target_rps.map(NonZeroU64::get),
                 resources.ok_or_else(|| io::Error::other("Missing client resource sample"))?,
             ),
-        })
+        );
+        row.flavor = Some(flavor);
+        Ok(row)
     }
 }
 
@@ -166,7 +155,7 @@ fn merges_queue_histograms_with_one_process_sample() -> Result<(), Box<dyn std::
             payload: 64.try_into()?,
             warmup: 0,
             duration: 2.try_into()?,
-            target_rps: None,
+            client: ClientArgs::default(),
         },
         2,
     );
@@ -178,7 +167,10 @@ fn merges_queue_histograms_with_one_process_sample() -> Result<(), Box<dyn std::
         send.send(Sample { hist, resources })?;
     }
     drop(send);
-    let row = serde_json::to_value(group.combine("dpdk-both", receive)?)?;
+    let row = serde_json::to_value(group.combine("dpdk", receive)?)?;
+    assert_eq!(row["backend"], "dpdk");
+    assert_eq!(row["flavor"], "dpdk");
+    assert!(row.get("completion_mode").is_none());
     assert_eq!(row["throughput_rps"], 5.0);
     assert_eq!(row["latency_us"]["p50"], 100.0);
     assert_eq!(row["latency_us"]["p99"], 800.0);

@@ -2,115 +2,28 @@
 - name: Identify benchmark hosts
   hosts: vm1:vm2
   gather_facts: false
+  vars:
+    mana_fix: "{{ (bench_mana_fix | default(false) | bool) | ternary('1', '0') }}"
   tasks:
     - name: Validate the dedicated data network
-      ansible.builtin.import_tasks: probe_dpdk.yml
+      ansible.builtin.import_tasks: probe_nic.yml
       vars:
-        xdp_endpoint: "{{ 'xdp' in (bench_families if inventory_hostname == 'vm1' else bench_client_families) }}"
+        xdp_endpoint: "{{ 'xdp' in bench_families }}"
       when: "'dpdk' in bench_families or 'xdp' in bench_families"
 
-    - name: Read topology, available memory and RDMA drivers
+    - name: Read topology, device facts and binary hashes
       ansible.builtin.command:
-        argv:
-          - python3
-          - -c
-          - |
-            import hashlib, json, os, platform, shutil, subprocess
-            from pathlib import Path
-
-            def read(path):
-                return path.read_text().strip() if path.is_file() else None
-
-            cpus = os.sched_getaffinity(0)
-            topology = subprocess.check_output(["lscpu", "-p=cpu,core,socket,node"], text=True)
-            rows = [row.split(",") for row in topology.splitlines() if not row.startswith("#")]
-            rows = [row for row in rows if int(row[0]) in cpus]
-            physical = {}
-            for cpu, core, socket, node in rows:
-                physical.setdefault((core, socket), int(cpu))
-            cores = len(physical)
-            memory = {k.rstrip(":"): int(v) // 1024 for k, v, *_ in
-                      (line.split() for line in Path("/proc/meminfo").read_text().splitlines())}
-            devices = {}
-            for dev in sorted(Path("/sys/class/infiniband").glob("*")):
-                driver = dev / "device/driver"
-                devices[dev.name] = dict(driver=driver.resolve().name if driver.exists() else None,
-                                         version=read(driver / "module/version"),
-                                         firmware=read(dev / "fw_ver"))
-            facts = dict(vcpus=len(cpus), cores=cores, smt=len(cpus) > cores,
-                         numa_nodes=len({r[3] for r in rows if r[3]}),
-                         memory_mb=memory["MemTotal"], address=os.environ["BENCH_ADDRESS"],
-                         kernel=platform.release(), os=platform.freedesktop_os_release()["PRETTY_NAME"],
-                         rdma=devices, sha256={})
-            if os.environ["BENCH_RDMA_IP"] and os.environ["BENCH_RDMA_IP"] != facts["address"]:
-                facts["rdma_ip"] = os.environ["BENCH_RDMA_IP"]
-            families = os.environ["BENCH_FAMILIES"].split(",")
-            role = os.environ["BENCH_ROLE"]
-            if os.environ["BENCH_DATA_PATH"]:
-                path = json.loads(os.environ["BENCH_DATA_PATH"])
-                rss = path.pop("rss", None)
-                if "xdp" in families:
-                    facts["xdp"] = dict(path, cpus=sorted(cpus), rss=rss)
-                if os.environ["BENCH_DPDK"] == "1":
-                    facts["dpdk"] = path
-                if "dpdk" in families:
-                    pages = Path("/sys/kernel/mm/hugepages/hugepages-2048kB/free_hugepages")
-                    version = subprocess.check_output(["pkg-config", "--modversion", "libdpdk"], text=True).strip()
-                    if version.split(".")[:2] != ["25", "11"] or not os.path.ismount("/dev/hugepages"):
-                        raise SystemExit("Expected DPDK 25.11 and mounted hugepages; prepare the selected DPDK endpoints")
-                    facts["dpdk"].update(cpus=list(physical.values()), version=version,
-                                         required_pages=int(os.environ["BENCH_DPDK_PAGES"]),
-                                         free_pages=int(pages.read_text()))
-            for family in families:
-                directory = Path("/usr/local/libexec/net-bench") if family in ("dpdk", "xdp") else Path.home() / "bin"
-                binary = directory / f"{family}-bench-{role}"
-                facts["sha256"][binary.name] = hashlib.sha256(binary.read_bytes()).hexdigest()
-            fix = os.environ["BENCH_MANA_FIX"] == "1"
-            mana = [name for name, dev in devices.items() if dev["driver"] == "mana"]
-            if fix and not mana:
-                raise SystemExit("--mana-rearm-fix requires a MANA device")
-            if mana and not fix and (os.getenv("RDMAV_DRIVERS") or os.getenv("IBV_DRIVERS")):
-                raise SystemExit("Unexpected verbs driver override in MANA host environment")
-            if mana and shutil.which("dpkg-query"):
-                versions = subprocess.check_output(
-                    ["dpkg-query", "-W", "-f=${Version}\\n", "ibverbs-providers", "libibverbs1"],
-                    text=True).splitlines()
-                facts["ibverbs_providers"], facts["libibverbs"] = versions
-            drivers = list(Path("/usr/lib").glob("*/libibverbs/libmana-rdmav*.so")) if mana else []
-            if fix:
-                if (facts.get("ibverbs_providers"), facts.get("libibverbs")) != ("61.0-2ubuntu3",) * 2:
-                    raise SystemExit("--mana-rearm-fix requires Ubuntu rdma-core 61.0-2ubuntu3")
-                path = Path.home() / "bin/libmana-2e9811b6-rdmav59.so"
-                if not path.is_file():
-                    raise SystemExit("Missing MANA backport; run just deploy-mana-fix")
-                # libibverbs may warn and fall back to the system driver on a load failure.
-                probe = subprocess.run(["ibv_devices"], capture_output=True, text=True, check=True,
-                                       env=dict(os.environ, RDMAV_DRIVERS=str(path).removesuffix("-rdmav59.so")))
-                if "couldn't load driver" in probe.stderr or not any(n in probe.stdout for n in mana):
-                    raise SystemExit("MANA backport failed to load: " + probe.stderr)
-                drivers = [path]
-            if len(drivers) == 1:
-                path = drivers[0]
-                facts["mana"] = dict(file=path.name, sha256=hashlib.sha256(path.read_bytes()).hexdigest())
-            if "libfabric" in families:
-                if os.environ["LIBFABRIC_DEVICE"]:
-                    facts["libfabric_device"] = os.environ["LIBFABRIC_DEVICE"]
-                if shutil.which("fi_info"):
-                    facts["fi_info"] = subprocess.check_output(["fi_info", "--version"], text=True).strip()
-                paths = list(Path("/usr/lib").glob("*/libfabric.so.1"))
-                if len(paths) == 1:
-                    facts["sha256"]["libfabric.so.1"] = hashlib.sha256(paths[0].read_bytes()).hexdigest()
-            print(json.dumps(facts))
+        argv: [python3, -I, '-']
+        stdin: "{{ lookup('ansible.builtin.file', playbook_dir + '/../../bench/host_probe.py') }}"
       environment:
-        BENCH_FAMILIES: "{{ (bench_families if inventory_hostname == 'vm1' else bench_client_families) | join(',') }}"
-        BENCH_DATA_PATH: "{{ dpdk_path.stdout | default('') }}"
-        BENCH_DPDK: "{{ ('dpdk' in bench_families) | ternary('1', '0') }}"
+        BENCH_FAMILIES: "{{ bench_families | join(',') }}"
+        BENCH_DATA_PATH: "{{ nic_path.stdout | default('') }}"
         BENCH_DPDK_PAGES: "{{ dpdk_hugepages | default(1024) }}"
         BENCH_ROLE: "{{ 'server' if inventory_hostname == 'vm1' else 'client' }}"
         BENCH_ADDRESS: "{{ data_ip | default(rdma_ip | default(ansible_host)) }}"
         BENCH_RDMA_IP: "{{ rdma_ip | default('') }}"
         LIBFABRIC_DEVICE: "{{ libfabric_device | default('') }}"
-        BENCH_MANA_FIX: "{{ (bench_mana_fix | default(false) | bool) | ternary('1', '0') }}"
+        BENCH_MANA_FIX: "{{ mana_fix }}"
       register: hardware
       changed_when: false
 
@@ -118,12 +31,13 @@
       ansible.builtin.command:
         argv:
           - python3
-          - -c
-          - "{{ lookup('ansible.builtin.file', playbook_dir + '/../../bench/probe.py') }}"
+          - -I
+          - '-'
           - "{{ hostvars['vm1'].rdma_ip | default(hostvars['vm1'].data_ip | default(hostvars['vm1'].ansible_host)) }}"
           - "{{ bench_families | join(',') }}"
+        stdin: "{{ lookup('ansible.builtin.file', playbook_dir + '/../../bench/rdma_probe.py') }}"
       environment:
-        BENCH_MANA_FIX: "{{ (bench_mana_fix | default(false) | bool) | ternary('1', '0') }}"
+        BENCH_MANA_FIX: "{{ mana_fix }}"
       when: bench_rdma | default(false)
       register: limits
       changed_when: false

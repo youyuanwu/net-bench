@@ -28,7 +28,6 @@ nix = { version = "0.32", features = ["sched"] }
 openssl = "0.10"
 prost = "0.14"
 rdma-io = { path = "rdma-io/rdma-io", features = ["tokio"] }
-rdma-io-rsocket = { path = "rdma-io/rdma-io-rsocket" }
 rdma-io-tonic = { path = "rdma-io/rdma-io-tonic", features = ["tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -1,4 +1,4 @@
-//! Fixed-size byte echo over v3 streams, rsocket and a raw TCP baseline.
+//! Fixed-size byte echo over v3 streams and a raw TCP baseline.
 
 use std::collections::VecDeque;
 use std::future::Future;
@@ -11,8 +11,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, Semaphore};
 
+use crate::common::BenchResult;
 use crate::common::ClientOpts;
-use crate::report::BenchResult;
 pub(crate) use bench_common::echo::stream_echo_conn;
 use bench_common::echo::{merge_connections, stream_client_conn};
 use bench_common::load::{RateSchedule, per_conn_rate};
@@ -149,19 +149,21 @@ async fn tcp_client_conn(
 }
 
 /// Run the raw-TCP echo client (baseline for the RDMA transports).
-#[allow(clippy::too_many_arguments)]
 pub async fn run_tcp_echo_client(
-    addr: SocketAddr,
-    connections: usize,
+    opts: &ClientOpts,
     connect_retries: u32,
-    in_flight: usize,
-    payload: usize,
-    warmup: u64,
-    duration: u64,
-    threads: usize,
-    target_rps: Option<u64>,
-    report: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let ClientOpts {
+        connect: addr,
+        connections,
+        in_flight,
+        payload,
+        warmup,
+        duration,
+        threads,
+        target_rps,
+        ..
+    } = *opts;
     let payload_buf: Arc<[u8]> = vec![b'x'; payload].into();
 
     let mut streams = Vec::with_capacity(connections);
@@ -229,7 +231,8 @@ pub async fn run_tcp_echo_client(
         target_rps,
         sampler.await??,
     );
-    BenchResult::new("echo", "tcp", connections, threads, target, measurement).print(report);
+    opts.result("echo", "tcp", target, measurement)
+        .print(opts.report)?;
     Ok(())
 }
 
@@ -276,14 +279,7 @@ where
         opts.target_rps,
         sampler.await??,
     );
-    Ok(BenchResult::new(
-        "stream-echo",
-        transport,
-        opts.connections,
-        opts.threads,
-        opts.in_flight,
-        measurement,
-    ))
+    Ok(opts.result("stream-echo", transport, opts.in_flight, measurement))
 }
 
 #[tokio::test]
@@ -334,7 +330,7 @@ where
     S: Future<Output = ()>,
 {
     let listener = TcpListener::bind(bind).await?;
-    eprintln!("Echo server listening on {bind} (mode=echo, transport=tcp)");
+    bench_common::lifecycle::ready("tcp", listener.local_addr()?)?;
 
     tokio::pin!(shutdown);
     loop {

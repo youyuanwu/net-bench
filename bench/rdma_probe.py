@@ -1,4 +1,4 @@
-"""Read-only RDMA discovery, also run as a standalone script by Ansible."""
+"""Read-only RDMA device and provider limits, also run standalone by Ansible."""
 
 import errno
 import json

@@ -1,0 +1,232 @@
+"""Immutable benchmark inputs. archive() preserves the flat v2 JSON format."""
+
+from dataclasses import asdict, dataclass
+from types import MappingProxyType
+from typing import Iterable, Literal, Mapping
+
+Role = Literal["server", "client"]
+Problem = tuple[str, str]
+
+
+def cpu_list(cpus: Iterable[int]) -> str:
+    return ",".join(map(str, cpus))
+
+
+@dataclass(frozen=True)
+class Settings:
+    profile: str
+    runner: Literal["local", "ssh"]
+    threads: int
+    payload: tuple[int, ...]
+    connections: tuple[int, ...]
+    in_flight: tuple[int, ...]
+    warmup: int
+    duration: int
+    repeats: int
+    rates: tuple[int, ...] = ()
+    xdp_cores: tuple[int, ...] = ()
+    rust_log: str = "info"
+    save_logs: bool = True
+    mana_rearm_fix: bool = False
+    split_networks: bool = False
+
+    def archive(self) -> dict:
+        data = dict(profile=self.profile, runner=self.runner, threads=self.threads,
+                    payload=list(self.payload), connections=list(self.connections),
+                    in_flight=list(self.in_flight), warmup=self.warmup, duration=self.duration,
+                    repeats=self.repeats)
+        if self.rates:
+            data["rates"] = list(self.rates)
+        if self.xdp_cores:
+            data["xdp_cores"] = cpu_list(self.xdp_cores)
+        if self.runner == "local" or self.profile == "single":
+            data["rust_log"] = self.rust_log
+        if self.profile == "single":
+            data["save_logs"] = self.save_logs
+        if self.mana_rearm_fix:
+            data["mana_rearm_fix"] = True
+        if self.split_networks:
+            data["split_networks"] = True
+        return data
+
+
+@dataclass(frozen=True)
+class Load:
+    workload: str
+    threads: int
+    payload: int
+    connections: int
+    in_flight: int
+    warmup: int
+    duration: int
+    target_rps: int | None
+
+    @property
+    def client_timeout(self) -> int:
+        return self.warmup + self.duration + 30 + self.connections
+
+
+@dataclass(frozen=True)
+class Flavor:
+    name: str
+    backend: str
+    transport: str
+    completion: str | None
+    threading: str = "shared"
+
+
+@dataclass(frozen=True)
+class Nic:
+    ip: str
+    peer: str
+    management_ip: str
+    gateway: str
+    pci: str
+    mac: str
+    pmd: str
+    cores: tuple[int, ...] = ()
+    vf: str | None = None
+    rss: str | None = None
+
+    def archive(self) -> dict:
+        data = asdict(self)
+        if self.vf is None:
+            data["cores"] = cpu_list(self.cores)
+        else:
+            del data["cores"]
+        return {k: v for k, v in data.items() if v is not None}
+
+
+@dataclass(frozen=True)
+class BenchmarkPoint:
+    load: Load
+    flavor: Flavor
+    mode: str
+    ring_max_msg: int = 0
+    ring_queue_depth: int = 0
+    xdp_cores: tuple[int, ...] = ()
+    server: Nic | str | None = None
+    client: Nic | str | None = None
+
+    def nic(self, role: Role) -> Nic:
+        binding = self.server if role == "server" else self.client
+        if not isinstance(binding, Nic):
+            raise ValueError(f"{self.flavor.name}: missing {role} NIC")
+        return binding
+
+    def archive(self) -> dict:
+        f = self.flavor
+        data = dict(flavor=f.name, backend=f.backend, transport=f.transport, threading=f.threading,
+                    mode=self.mode, **asdict(self.load))
+        if self.load.target_rps is None:
+            del data["target_rps"]
+        if self.ring_queue_depth:
+            data.update(ring_max_msg=self.ring_max_msg, ring_queue_depth=self.ring_queue_depth)
+        if f.completion:
+            data["poll_mode" if f.transport == "tcp" else "completion_mode"] = f.completion
+        if f.backend == "xdp":
+            data.update(xdp_mode="native", xdp_io="copy")
+            if self.xdp_cores:
+                data["xdp_cores"] = cpu_list(self.xdp_cores)
+        if f.backend == "rdma":
+            data["api_version"] = "v3"
+        if f.backend == "libfabric":
+            data["provider"] = "verbs"
+        for role, binding in (("server", self.server), ("client", self.client)):
+            if isinstance(binding, Nic):
+                prefix = ("" if role == "server" else "client_") + f.backend + "_"
+                data.update({prefix + key: value for key, value in binding.archive().items()})
+            elif binding is not None:
+                data[f"{role}_device"] = binding
+        return data
+
+
+@dataclass(frozen=True)
+class Exclusion:
+    point: BenchmarkPoint
+    role: Role
+    kind: str
+    reason: str
+
+    def archive(self) -> dict:
+        return dict(point=self.point.archive(), role=self.role, kind=self.kind, reason=self.reason)
+
+
+@dataclass(frozen=True)
+class EndpointSpec:
+    binary: str
+    arguments: tuple[str, ...]
+    supervisor_args: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class NicFacts:
+    binding: Nic
+    interface: str
+    queues: int
+    cpus: tuple[int, ...]
+    version: str | None = None
+    required_pages: int | None = None
+    free_pages: int | None = None
+    qualified_rss: bool = False
+
+
+@dataclass(frozen=True)
+class FabricInfo:
+    tx: int
+    rx: int
+    threading: str
+    max_msg_size: int
+    order: frozenset[str]
+    mr_mode: frozenset[str]
+    caps: frozenset[str]
+    cq_data_size: int
+    max_order_waw_size: int
+    protocol: str
+    posted: bool
+
+
+@dataclass(frozen=True)
+class DeviceLimits:
+    max_qp: int
+    max_qp_wr: int
+    max_cq: int
+    max_cqe: int
+    max_mr: int
+    max_mr_size: int
+    max_qp_rd_atom: int
+    max_qp_init_rd_atom: int
+    fabric: FabricInfo | None = None
+
+
+@dataclass(frozen=True)
+class HostFacts:
+    """Only the facts used for admission. Keep the full discovery record for resume."""
+
+    cores: int | None
+    dpdk: NicFacts | None
+    xdp: NicFacts | None
+    device: str | None
+    libfabric_device: str | None
+    devices: Mapping[str, DeviceLimits]
+    drivers: Mapping[str, str | None]
+    memlock_bytes: int | None
+    ibverbs_providers: str | None
+    mana_file: str | None
+
+    @classmethod
+    def from_discovery(cls, raw: dict, dpdk: NicFacts | None, xdp: NicFacts | None) -> "HostFacts":
+        limits = raw.get("limits", {})
+        devices = {}
+        for name, values in limits.get("devices", {}).items():
+            fields = values.copy()
+            info = fields.pop("fabric", None)
+            if info:
+                flags = {key: frozenset(info[key]) for key in ("order", "mr_mode", "caps")}
+                fields["fabric"] = FabricInfo(**{**info, **flags})
+            devices[name] = DeviceLimits(**fields)
+        drivers = {name: device.get("driver") for name, device in raw.get("rdma", {}).items()}
+        return cls(cores=raw.get("cores"), dpdk=dpdk, xdp=xdp, device=limits.get("device"),
+                   libfabric_device=raw.get("libfabric_device"), devices=MappingProxyType(devices),
+                   drivers=MappingProxyType(drivers), memlock_bytes=limits.get("memlock_bytes"),
+                   ibverbs_providers=raw.get("ibverbs_providers"), mana_file=raw.get("mana", {}).get("file"))

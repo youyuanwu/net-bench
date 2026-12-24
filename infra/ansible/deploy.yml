@@ -10,7 +10,7 @@
     families: "{{ ['rdma'] if xdp_endpoint or deploy_dpdk | default(false) | bool else ['rdma', 'libfabric'] }}"
   tasks:
     - name: Require dedicated data NICs before DPDK deployment
-      ansible.builtin.import_tasks: probe_dpdk.yml
+      ansible.builtin.import_tasks: probe_nic.yml
       when: deploy_dpdk | default(false) | bool
 
     - name: Stage the optional Ubuntu 26.04 MANA provider outside system search paths
@@ -40,7 +40,7 @@
         cache_valid_time: 3600
 
     - name: Check XDP interfaces with the installed ethtool
-      ansible.builtin.import_tasks: probe_dpdk.yml
+      ansible.builtin.import_tasks: probe_nic.yml
       when: xdp_endpoint
 
     - name: Create endpoint directories
@@ -63,8 +63,7 @@
       changed_when: false
 
     - name: Install the privileged NIC endpoint and supervisor outside the login directory
-      when: xdp_endpoint or (deploy_dpdk | default(false) | bool and
-            (inventory_hostname == 'vm1' or dpdk_client | default(false) | bool))
+      when: xdp_endpoint or deploy_dpdk | default(false) | bool
       become: true
       vars:
         libexec: /usr/local/libexec/net-bench
@@ -86,8 +85,10 @@
             mode: '0755'
           loop:
             - "build/target/release/{{ nic_family }}-bench-{{ endpoint }}"
+            - bench/nic_probe.py
+            - bench/dpdk_handoff.py
+            - bench/xdp_handoff.py
             - bench/ssh_endpoint.py
-            - bench/dpdk_probe.py
 
         - name: Check that the NIC binary loads without opening a device
           ansible.builtin.command:

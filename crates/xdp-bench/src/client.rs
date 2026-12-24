@@ -1,5 +1,5 @@
-use anyhow::{Result, ensure};
-use bench_common::echo::client::{Group, Load, Report};
+use anyhow::Result;
+use bench_common::echo::client::{Group, Load};
 use clap::Parser;
 use std::{net::Ipv4Addr, sync::mpsc};
 use tokio_util::compat::FuturesAsyncReadCompatExt;
@@ -15,19 +15,12 @@ struct Args {
     bind: Ipv4Addr,
     #[command(flatten)]
     load: Load,
-    #[arg(long, value_enum, default_value = "text")]
-    report: Report,
 }
 
 fn main() -> Result<()> {
     let args = Args::parse();
     let peer = args.load.connect;
-    ensure!(
-        peer.port() != 0
-            && *peer.ip() != args.bind
-            && peer.ip().octets()[..3] == args.bind.octets()[..3],
-        "--connect requires a distinct peer on the data /24 and a nonzero port"
-    );
+    args.load.validate_peer(args.bind)?;
     let device = &args.device;
     let app = device.client_app(args.bind)?;
     let shutdown = app.shutdown_handle();
@@ -55,6 +48,8 @@ fn main() -> Result<()> {
     })?;
     log_stats(&stats);
     drop(send);
-    group.combine("xdp-both", receive)?.print(args.report)?;
+    group
+        .combine("xdp", receive)?
+        .print(group.load.client.report)?;
     Ok(())
 }

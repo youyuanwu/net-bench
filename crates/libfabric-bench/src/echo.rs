@@ -26,14 +26,7 @@ pub async fn measure(
     for stream in streams {
         let payload = payload.clone();
         let depth = opts.in_flight;
-        match stream {
-            Stream::Local(io) => {
-                tasks.spawn_local(stream_client_conn(io, payload, depth, start, end, rate))
-            }
-            Stream::Shared(io) => {
-                tasks.spawn(stream_client_conn(io, payload, depth, start, end, rate))
-            }
-        };
+        tasks.spawn(stream_client_conn(stream, payload, depth, start, end, rate));
     }
     let merged = merge_connections(tasks).await?;
     let measurement = Measurement::from_histogram(
@@ -44,7 +37,18 @@ pub async fn measure(
         target_rps,
         sampler.await??,
     );
-    Ok(BenchResult::new(opts, measurement))
+    let mut result = BenchResult::new(
+        "libfabric",
+        &opts.mode,
+        &opts.transport,
+        opts.connections,
+        opts.threads,
+        opts.in_flight,
+        measurement,
+    );
+    result.completion_mode = Some(opts.completion_mode);
+    result.threading = Some("shared");
+    Ok(result)
 }
 
 pub async fn stream_echo_conn(stream: impl AsyncRead + AsyncWrite + Unpin) -> Result {

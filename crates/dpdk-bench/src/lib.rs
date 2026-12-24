@@ -6,7 +6,6 @@ use dpdk_net::socket::TcpListener;
 use dpdk_net_util::WorkerContext;
 use std::ffi::CStr;
 use std::fs;
-use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::Path;
 use std::sync::Arc;
@@ -199,7 +198,7 @@ pub async fn serve(
 ) -> dpdk_net::Result<()> {
     let mut listener = TcpListener::bind_with_backlog(&ctx.reactor, bind.port(), 65536, 65536, 8)?;
     if remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
-        eprintln!("DPDK server listening on {bind} (mode=echo, transport=tcp)");
+        bench_common::lifecycle::ready("dpdk", bind)?;
     }
     let mut tasks = JoinSet::new();
     let queue_id = ctx.queue_id;
@@ -217,16 +216,8 @@ pub async fn serve(
                 connections += 1;
                 tracing::debug!(target: "dpdk_bench_server", queue_id, lcore, conn_id, "DPDK echo connection accepted");
                 tasks.spawn_local(async move {
-                    let result = match stream_echo_conn(&mut stream).await {
-                        Ok(()) => stream.shutdown().await,
-                        // The kernel client can close with outstanding replies at the cutoff.
-                        Err(error) if matches!(error.kind(), io::ErrorKind::NotConnected
-                            | io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe) => {
-                            eprintln!("DPDK echo peer disconnected: queue_id={queue_id} conn_id={conn_id}: {error}");
-                            Ok(())
-                        }
-                        Err(error) => Err(error),
-                    };
+                    stream_echo_conn(&mut stream).await?;
+                    let result = stream.shutdown().await;
                     tracing::debug!(target: "dpdk_bench_server", queue_id, lcore, conn_id, ?result, "DPDK echo connection closed");
                     result
                 });

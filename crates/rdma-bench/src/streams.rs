@@ -1,4 +1,4 @@
-//! Shared stream server with v3 and rsocket adapters. Only setup is dynamic;
+//! Shared stream server with v3 adapters. Only setup is dynamic;
 //! the workload runs on each concrete Tokio stream.
 
 use std::net::SocketAddr;
@@ -11,7 +11,6 @@ use rdma_io::v3::stream::{
     SendRecvStream, StreamAbort, StreamRole,
 };
 use rdma_io::v3::{CompletionMode, DriverHandle, QueueDepths, RdmaDriver, TokioReactor};
-use rdma_io_rsocket::{RSocketDriver, RSocketDriverMode, RSocketHandle};
 use rdma_io_tonic::{RdmaConnector, RdmaIncoming, TokioRdmaStream};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::watch;
@@ -24,6 +23,9 @@ use crate::common::{ClientOpts, ServerOpts};
 use crate::{echo, grpc, h1};
 
 type BenchResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+const READ_DEPTH: usize = 43;
+const CREDIT_WINDOW: usize = 7;
+const RING_MESSAGE_SIZE: usize = 4096;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum, serde::Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -31,7 +33,6 @@ pub enum PollMode {
     Fd,
     #[default]
     SharedFd,
-    Blocking,
     BusyPoll,
 }
 
@@ -42,16 +43,6 @@ pub fn validate(
     queue: usize,
     completion: Option<PollMode>,
 ) -> BenchResult {
-    if transport == "rsocket" {
-        if mode != "stream-echo" {
-            return Err("rsocket supports --mode stream-echo only".into());
-        }
-        PollMode::resolve(transport, completion).rsocket_mode()?;
-        return Ok(());
-    }
-    if completion == Some(PollMode::Blocking) {
-        return Err("blocking requires --transport rsocket".into());
-    }
     if completion == Some(PollMode::BusyPoll) && mode != "stream-echo" {
         return Err("busy-poll requires --mode stream-echo".into());
     }
@@ -67,11 +58,16 @@ pub fn validate(
     if !matches!(transport, "send-recv" | "read-ring" | "credit-ring") {
         return Err("v3 streams require an RDMA transport".into());
     }
-    if transport != "send-recv" && !(1..=65535).contains(&size) {
-        return Err("v3 rings require --ring-max-msg in 1..=65535".into());
+    if transport != "send-recv" && size != RING_MESSAGE_SIZE {
+        return Err("v3 rings require --ring-max-msg 4096".into());
     }
-    if transport == "read-ring" && queue != 0 && !(3..=i32::MAX as usize - 2).contains(&queue) {
-        return Err("v3 read-ring requires --ring-queue-depth 0 or 3..=2147483645".into());
+    let expected = match transport {
+        "read-ring" => READ_DEPTH,
+        "credit-ring" => CREDIT_WINDOW,
+        _ => 0,
+    };
+    if queue != 0 && queue != expected {
+        return Err("read-ring uses depth 43 and credit-ring uses depth 7".into());
     }
     Ok(())
 }
@@ -93,70 +89,35 @@ fn send_recv_config(mode: &str, depth: usize, payload: usize) -> rdma_io::Result
     Ok(config)
 }
 
-fn read_pipeline(queue: usize, depth: usize) -> usize {
-    if queue == 0 {
-        (depth * 2).max(16)
-    } else {
-        queue
-    }
-}
-
-fn read_config(size: usize, queue: usize, depth: usize) -> ReadRingConfig {
-    let pipeline = read_pipeline(queue, depth);
+fn read_config() -> ReadRingConfig {
     ReadRingConfig {
-        max_message_size: size,
-        send_pipeline: pipeline,
-        recv_pipeline: pipeline,
+        max_message_size: RING_MESSAGE_SIZE,
+        send_pipeline: READ_DEPTH,
+        recv_pipeline: READ_DEPTH,
         ..Default::default()
     }
 }
 
-fn credit_config(size: usize, queue: usize) -> rdma_io::Result<CreditRingConfig> {
-    // Preserve the seven-record benchmark window independently of control headroom.
-    let max = (QueueDepths::default().recv as usize - 1) / 2;
-    let window = if queue == 0 { max } else { queue };
-    if window > max {
-        return Err(rdma_io::Error::InvalidArg(format!(
-            "v3 credit-ring requires --ring-queue-depth <= {max}"
-        )));
-    }
-    Ok(CreditRingConfig {
-        max_message_size: size,
-        send_window: window,
-        recv_window: window,
+fn credit_config() -> CreditRingConfig {
+    CreditRingConfig {
+        max_message_size: RING_MESSAGE_SIZE,
+        send_window: CREDIT_WINDOW,
+        recv_window: CREDIT_WINDOW,
         ..Default::default()
-    })
+    }
 }
 
 impl PollMode {
-    pub fn resolve(transport: &str, requested: Option<Self>) -> Self {
-        requested.unwrap_or(if transport == "rsocket" {
-            Self::Blocking
-        } else {
-            Self::default()
-        })
-    }
-
-    fn rsocket_mode(self) -> BenchResult<RSocketDriverMode> {
-        match self {
-            Self::Blocking => Ok(RSocketDriverMode::Blocking),
-            Self::BusyPoll => Ok(RSocketDriverMode::BusyPoll),
-            _ => Err("rsocket requires blocking or busy-poll".into()),
-        }
-    }
-
     fn driver_mode(
         self,
         role: StreamRole,
         transport: &str,
         connections: usize,
         depth: usize,
-        queue: usize,
     ) -> BenchResult<CompletionMode> {
         match self {
             Self::Fd => return Ok(CompletionMode::Fd),
             Self::BusyPoll => return Ok(CompletionMode::BusyPoll),
-            Self::Blocking => return Err("blocking requires --transport rsocket".into()),
             Self::SharedFd => {}
         }
         if depth > i32::MAX as usize / 2 {
@@ -168,11 +129,11 @@ impl PollMode {
                 (slots.send as usize, slots.recv as usize)
             }
             "read-ring" => {
-                let pipeline = read_pipeline(queue, depth);
+                let pipeline = READ_DEPTH;
                 (pipeline + 1, pipeline + 2)
             }
             "credit-ring" => {
-                let qp = credit_config(1, queue)?.queue_depths()?;
+                let qp = credit_config().queue_depths()?;
                 (qp.send as usize, qp.recv as usize)
             }
             _ => return Err(format!("unsupported v3 transport: {transport}").into()),
@@ -414,7 +375,7 @@ async fn client<S, Fut>(
     mode: &str,
     transport: &str,
     protocols: &Protocols,
-) -> BenchResult<crate::report::BenchResult>
+) -> BenchResult<crate::common::BenchResult>
 where
     Fut: Future<Output = rdma_io::Result<S>> + Send,
     S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
@@ -445,79 +406,19 @@ where
     }
 }
 
-async fn with_rsocket<T>(
-    mode: PollMode,
-    connections: usize,
-    work: impl AsyncFnOnce(RSocketHandle, &Protocols) -> BenchResult<T>,
-) -> BenchResult<T> {
-    if connections == 0 {
-        return Err("rsocket requires at least one connection".into());
-    }
-    let (handle, driver) = RSocketDriver::with_mode(mode.rsocket_mode()?)?;
-    let supervisor = Protocols::new(connections);
-    let mut progress = tokio::spawn(driver.run());
-    let result = tokio::select! {
-        biased;
-        stopped = &mut progress => {
-            stopped??;
-            return Err("rsocket driver stopped during benchmark".into());
-        }
-        _ = supervisor.expired() => Err("rsocket benchmark deadline exceeded".into()),
-        result = work(handle.clone(), &supervisor) => result,
-    };
-    handle.shutdown();
-    let stopped = tokio::time::timeout(GRACE, progress)
-        .await
-        .map_err(|_| "rsocket driver shutdown timed out")?;
-    stopped??;
-    result
-}
-
 fn setup_deadline(opts: &ClientOpts) -> BenchResult<Instant> {
     (Instant::now() + Duration::from_secs(15))
         .checked_add(Duration::from_secs(opts.connections as u64))
         .ok_or_else(|| "stream setup deadline overflow".into())
 }
 
-pub async fn run_stream_client(
-    opts: &ClientOpts,
-    mode: &str,
-    transport: &str,
-    size: usize,
-    queue: usize,
-) -> BenchResult {
+pub async fn run_stream_client(opts: &ClientOpts, mode: &str, transport: &str) -> BenchResult {
     let addr = opts.connect;
-    if transport == "rsocket" {
-        let report = with_rsocket(
-            opts.completion_mode,
-            opts.connections,
-            async |handle, supervisor| {
-                supervisor
-                    .deadline
-                    .send_replace(Some(setup_deadline(opts)?));
-                echo::run_stream_client(
-                    async || {
-                        crate::common::retry_connect("rsocket", Duration::from_secs(15), || {
-                            handle.connect(addr)
-                        })
-                        .await
-                    },
-                    opts,
-                    transport,
-                    supervisor,
-                )
-                .await
-            },
-        )
-        .await?;
-        return print_result(report, opts);
-    }
     let completion = opts.completion_mode.driver_mode(
         StreamRole::Connector,
         transport,
         opts.connections,
         opts.in_flight,
-        queue,
     )?;
     let mut report = with_driver(
         addr,
@@ -542,7 +443,7 @@ pub async fn run_stream_client(
                     client(open, opts, mode, transport, &supervisor).await
                 }
                 "read-ring" => {
-                    let config = read_config(size, queue, opts.in_flight);
+                    let config = read_config();
                     let open = move |addr| {
                         let driver = handle.clone();
                         let protocols = protocols.clone();
@@ -556,7 +457,7 @@ pub async fn run_stream_client(
                     client(open, opts, mode, transport, &supervisor).await
                 }
                 "credit-ring" => {
-                    let config = credit_config(size, queue)?;
+                    let config = credit_config();
                     let open = move |addr| {
                         let driver = handle.clone();
                         let protocols = protocols.clone();
@@ -581,7 +482,7 @@ pub async fn run_stream_client(
     print_result(report, opts)
 }
 
-fn print_result(mut report: crate::report::BenchResult, opts: &ClientOpts) -> BenchResult {
+fn print_result(mut report: crate::common::BenchResult, opts: &ClientOpts) -> BenchResult {
     report.completion_mode = Some(opts.completion_mode);
     let measured = &report.measurement;
     if measured.errors != 0 || measured.total_requests == 0 {
@@ -591,7 +492,7 @@ fn print_result(mut report: crate::report::BenchResult, opts: &ClientOpts) -> Be
         )
         .into());
     }
-    report.print(&opts.report);
+    report.print(opts.report)?;
     Ok(())
 }
 
@@ -662,43 +563,13 @@ pub async fn run_stream_server(
     mode: &str,
     transport: &str,
     depth: usize,
-    size: usize,
-    queue: usize,
     shutdown: impl Future<Output = ()>,
 ) -> BenchResult {
-    if transport == "rsocket" {
-        return with_rsocket(
-            opts.completion_mode,
-            opts.connections,
-            async |handle, supervisor| {
-                let listener = handle.bind(opts.bind).await?;
-                eprintln!(
-                    "rsocket server listening on {} ({mode}/{transport}, {:?})",
-                    listener.local_addr(),
-                    opts.completion_mode
-                );
-                let incoming =
-                    futures_util::stream::try_unfold(listener, |mut listener| async move {
-                        let (stream, _) = listener.accept().await?;
-                        Ok(Some((stream, listener)))
-                    });
-                let stop = async {
-                    shutdown.await;
-                    supervisor
-                        .deadline
-                        .send_replace(Some(Instant::now() + GRACE));
-                };
-                serve_connections(Box::pin(incoming), stop, echo::stream_echo_conn).await
-            },
-        )
-        .await;
-    }
     let completion = opts.completion_mode.driver_mode(
         StreamRole::Acceptor,
         transport,
         opts.connections,
         depth,
-        queue,
     )?;
     with_driver(
         opts.bind,
@@ -706,10 +577,7 @@ pub async fn run_stream_server(
         opts.connections,
         async |handle, protocols| {
             let listener = Arc::new(handle.listen(opts.bind).await?);
-            eprintln!(
-                "v3 server listening on {} ({mode}/{transport}, {completion:?})",
-                listener.local_addr()
-            );
+            bench_common::lifecycle::ready("rdma", listener.local_addr())?;
             let supervisor = protocols.clone();
             match transport {
                 "send-recv" => {
@@ -726,7 +594,7 @@ pub async fn run_stream_server(
                     serve(streams, opts, mode, shutdown, &supervisor).await
                 }
                 "read-ring" => {
-                    let config = read_config(size, queue, depth);
+                    let config = read_config();
                     let streams = RdmaIncoming::fail_fast(move || {
                         let l = listener.clone();
                         let protocols = protocols.clone();
@@ -739,7 +607,7 @@ pub async fn run_stream_server(
                     serve(streams, opts, mode, shutdown, &supervisor).await
                 }
                 "credit-ring" => {
-                    let config = credit_config(size, queue)?;
+                    let config = credit_config();
                     let streams = RdmaIncoming::fail_fast(move || {
                         let l = listener.clone();
                         let protocols = protocols.clone();
@@ -769,22 +637,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn echo_wait_modes_are_transport_specific() {
+    fn busy_poll_requires_stream_echo() {
         use PollMode::*;
-        assert_eq!(PollMode::resolve("rsocket", None), Blocking);
         for transport in ["send-recv", "read-ring", "credit-ring"] {
-            assert_eq!(PollMode::resolve(transport, None), SharedFd);
-            assert_eq!(PollMode::resolve(transport, Some(Fd)), Fd);
+            validate("stream-echo", transport, 4096, 0, Some(BusyPoll)).unwrap();
+            assert!(validate("rh1", transport, 4096, 0, Some(BusyPoll)).is_err());
         }
-        for transport in ["rsocket", "send-recv", "read-ring", "credit-ring"] {
-            validate("stream-echo", transport, 1500, 0, Some(BusyPoll)).unwrap();
-        }
-        for mode in [Fd, SharedFd] {
-            assert!(validate("stream-echo", "rsocket", 1500, 0, Some(mode)).is_err());
-        }
-        assert!(validate("stream-echo", "send-recv", 1500, 0, Some(Blocking)).is_err());
-        assert!(validate("rh2", "rsocket", 1500, 0, None).is_err());
-        assert!(validate("rh1", "send-recv", 1500, 0, Some(BusyPoll)).is_err());
     }
 
     #[test]
@@ -805,19 +663,19 @@ mod tests {
 
     #[test]
     fn shared_fd_reserves_all_qp_slots() {
-        for (role, transport, depth, queue, send, recv) in [
-            (StreamRole::Connector, "send-recv", 1, 0, 8, 44),
-            (StreamRole::Acceptor, "send-recv", 1, 0, 8, 40),
-            (StreamRole::Connector, "send-recv", 8, 0, 36, 76),
-            (StreamRole::Acceptor, "send-recv", 8, 0, 36, 72),
-            (StreamRole::Connector, "read-ring", 1, 0, 68, 72),
-            (StreamRole::Acceptor, "read-ring", 1, 7, 32, 36),
-            (StreamRole::Connector, "credit-ring", 1, 0, 64, 68),
-            (StreamRole::Acceptor, "credit-ring", 1, 2, 64, 28),
+        for (role, transport, depth, send, recv) in [
+            (StreamRole::Connector, "send-recv", 1, 8, 44),
+            (StreamRole::Acceptor, "send-recv", 1, 8, 40),
+            (StreamRole::Connector, "send-recv", 8, 36, 76),
+            (StreamRole::Acceptor, "send-recv", 8, 36, 72),
+            (StreamRole::Connector, "read-ring", 1, 176, 180),
+            (StreamRole::Acceptor, "read-ring", 32, 176, 180),
+            (StreamRole::Connector, "credit-ring", 1, 64, 68),
+            (StreamRole::Acceptor, "credit-ring", 32, 64, 68),
         ] {
             assert_eq!(
                 PollMode::SharedFd
-                    .driver_mode(role, transport, 4, depth, queue)
+                    .driver_mode(role, transport, 4, depth)
                     .unwrap(),
                 CompletionMode::SharedFdSized(QueueDepths { send, recv })
             );
@@ -830,7 +688,7 @@ mod tests {
         for n in [0, i32::MAX as usize / 8 + 1, usize::MAX] {
             assert!(
                 PollMode::SharedFd
-                    .driver_mode(StreamRole::Connector, "send-recv", n, 1, 0)
+                    .driver_mode(StreamRole::Connector, "send-recv", n, 1)
                     .is_err()
             );
         }
@@ -944,14 +802,11 @@ mod tests {
     #[test]
     fn reject_invalid_v3_ring_settings_before_listening() {
         let check = |transport, size, queue| validate("rh2", transport, size, queue, None);
-        for depth in [1, 2] {
-            assert!(check("read-ring", 1500, depth).is_err());
-        }
-        for transport in ["read-ring", "credit-ring"] {
-            assert!(check(transport, 0, 0).is_err());
-            assert!(check(transport, 65536, 0).is_err());
-            check(transport, 1500, 0).unwrap();
-            check(transport, 1500, 3).unwrap();
+        for (transport, depth) in [("read-ring", 43), ("credit-ring", 7)] {
+            assert!(check(transport, 8192, depth).is_err());
+            assert!(check(transport, 4096, 16).is_err());
+            check(transport, 4096, 0).unwrap();
+            check(transport, 4096, depth).unwrap();
         }
     }
 

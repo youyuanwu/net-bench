@@ -50,14 +50,14 @@ def main():
             sys.exit(f"{family.upper()} requires the installed endpoint supervisor")
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         if family == "xdp":
-            from dpdk_probe import xdp_handoff
+            import xdp_handoff
             management_ip, peer, mac, pci, *args = args
-            handoff = xdp_handoff(management_ip, peer, mac, pci, args)
+            handoff = xdp_handoff.handoff(management_ip, peer, mac, pci, args)
             notice = termination_notice()
         elif args[:1] == ["--mana-handoff"]:
-            from dpdk_probe import mana_handoff
+            import dpdk_handoff
             _, management_ip, peer, *args = args
-            handoff = mana_handoff(management_ip, peer, args)
+            handoff = dpdk_handoff.handoff(management_ip, peer, args)
             notice = termination_notice()
     elif args[:1] == ["--mana-rearm-fix"]:
         _, expected, *args = args
