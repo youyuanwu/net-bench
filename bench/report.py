@@ -55,10 +55,14 @@ def read_sample(path, point, *, archived=True):
     return data
 
 
+def workload_label(point):
+    return f"{point['workload']} / {point['case']}" if "case" in point else point["workload"]
+
+
 def exclusion(item):
     p = item["point"]
     rate = f", target={p['target_rps']} req/s" if "target_rps" in p else ""
-    return (f"Excluded {p['flavor']} {p['workload']} {p['payload']} B, "
+    return (f"Excluded {p['flavor']} {workload_label(p)} {p['payload']} B, "
             f"connections={p['connections']}, depth={p['in_flight']}{rate} "
             f"({item['role']}, {item['kind']}): {item['reason']}")
 
@@ -227,6 +231,8 @@ def summarize(directory, *, compare_rates=False):
             samples.extend(read_sample(directory / "results" / f"{index:05d}-{n}.json", point)
                            for n in range(len(samples) + 1, settings["repeats"] + 1))
         row = {k: point[k] for k in LOAD}
+        if "case" in point:
+            row["case"] = point["case"]
         if staged:
             row.update(stage="confirmed" if confirmed else "discovery", samples=len(samples))
         for key in METRICS:
@@ -281,7 +287,9 @@ def comparison_input(directory):
     context = (runner, settings.get("mana_rearm_fix", False), settings.get("rust_log", "info"), env)
     indexed = {}
     for point, row in zip(plan["points"], rows, strict=True):
-        key = archived_family(plan, point, "client"), tuple(sorted(point.items()))
+        # A named case and an identical custom sweep measure the same load.
+        identity = tuple(sorted((k, v) for k, v in point.items() if k != "case"))
+        key = archived_family(plan, point, "client"), identity
         if key in indexed:
             raise ValueError(f"{directory}: duplicate load in plan")
         indexed[key] = row
@@ -302,6 +310,8 @@ def compare(directory, baseline):
         if any(r.get("stage") == "discovery" for r in (prior, row)):
             continue
         result = {k: row[k] for k in LOAD}
+        if "case" in row:
+            result["case"] = row["case"]
         result["target_rps"] = row.get("target_rps")
         for metric in metrics:
             field = "matched_cpu_us_per_op" if metric == "cpu_us_per_op" and "target_rps" in row else metric
@@ -327,7 +337,7 @@ def compare(directory, baseline):
                   "Req/s | CPU us/op | p99 us |",
                   "|---|---:|---:|---:|---:|---|---:|---:|---:|---:|"])
     for row in rows:
-        cells = [row[k] for k in ("workload", "payload", "threads", "connections", "in_flight", "flavor")]
+        cells = [workload_label(row), row["payload"], row["threads"], row["connections"], row["in_flight"], row["flavor"]]
         cells.append(row["target_rps"] or "-")
         for metric, precision in zip(metrics, (1, 3, 1)):
             values = [f"{v:,.{precision}f}" if v is not None else "n/a"
@@ -358,7 +368,7 @@ def generate(directory):
     rxe = any("max_us" in row for row in rows)
     for row in rows:
         if row.get("stage") != "discovery":
-            groups[row["workload"], row["payload"], row["connections"], row["in_flight"]].append(row)
+            groups[workload_label(row), row["payload"], row["connections"], row["in_flight"]].append(row)
 
     lines = ["# Dedicated FD vs SharedFd" if paired else "# Network benchmark", "",
              f"{settings['profile']} / {settings['runner']} / {settings['threads']} worker(s) per endpoint / "
@@ -435,6 +445,8 @@ def generate(directory):
         lines.extend("- " + exclusion(item) for item in exclusions)
     with (directory / "summary.csv").open("w", newline="") as stream:
         fields = [*LOAD, *METRICS, "p50_us", "p99_us"]
+        if settings.get("cases"):
+            fields.append("case")
         if staged:
             fields.extend(["stage", "samples"])
         if paired:

@@ -102,7 +102,7 @@ class SSHRunnerTests(unittest.TestCase):
         self.run_point()
         self.assertIn("--connect 192.0.2.1:50051", (self.root / "client.args").read_text())
         _, points = grid.plan(cli.parser().parse_args(
-            ["collect", "--profile", "smoke", "--flavor", "tcp,dpdk,rdma-read,fabric"]))
+            ["collect", "--profile", "smoke", "--flavor", "tcp,dpdk,rdma-read,fabric-read"]))
         self.assertEqual([ssh_runner.endpoint_address(p, "192.0.2.2", "192.0.2.1") for p in points],
                          ["192.0.2.2:50051"] * 2 + ["192.0.2.1:50051"] * 2)
 
@@ -163,7 +163,7 @@ class SSHRunnerTests(unittest.TestCase):
 
     def test_xdp_supervises_both_roles_and_rejects_route_drift(self):
         _, (native,) = grid.plan(cli.parser().parse_args(
-            ["collect", "--profile", "smoke", "--flavor", "xdp", "--rate", "500"]))
+            ["sweep", "--profile", "smoke", "--flavor", "xdp", "--rate", "500"]))
         address = "10.0.2.4:50051"
         device = Nic("10.0.2.4", "10.0.2.5", "10.0.1.4", "10.0.2.1", "7870:00:00.0",
                      "00:0d:3a:01:02:03", "mana", vf="ens1d1")
@@ -261,7 +261,7 @@ def handoff(*args):
         self.assertTrue((self.root / "results/00000-1.json").is_file())
 
     def test_debug_run_forwards_provider_devices_and_client_only_rate(self):
-        _, (point,) = grid.plan(cli.parser().parse_args(["run", "--flavor", "fabric", "--rate", "100"]))
+        _, (point,) = grid.plan(cli.parser().parse_args(["run", "--flavor", "fabric-read", "--rate", "100"]))
         point = replace(point, server="server0", client="client1")
         address = ssh_runner.endpoint_address(point, "192.0.2.2", "192.0.2.1")
         for role, device in (("server", "server0"), ("client", "client1")):
@@ -277,7 +277,7 @@ def handoff(*args):
 
     def libfabric_endpoints(self):
         self.cfg, (self.point,) = grid.plan(cli.parser().parse_args(
-            ["collect", "--profile", "smoke", "--flavor", "fabric"]))
+            ["collect", "--profile", "smoke", "--flavor", "fabric-read"]))
         self.point = replace(self.point, server="server0", client="client1")
         self.executable("server", """
             echo "$@" >server.args

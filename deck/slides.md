@@ -259,7 +259,7 @@ Here handle and tasks are clones reserved for the factory. The supervisor retain
 |---|---|---|
 | `tcp` | Kernel sockets with Tokio | Echo, gRPC, HTTP/1.1 |
 | `rdma-read` | Native v3 read ring, SharedFd | Echo, gRPC, HTTP/1.1 |
-| `fabric` | Libfabric read ring, shared Tokio scheduling | Echo |
+| `fabric-read` | Libfabric read ring, shared Tokio scheduling | Echo |
 
 > Shared Tokio scheduling and native SharedFd are different choices.
 
@@ -275,13 +275,13 @@ These are the default paths for echo. Both endpoints must agree. A net-bench wor
 Use one worker per endpoint to compare shared and dedicated completion queues.
 
 ```sh
-just bench collect --local --device rxe0 --threads 1 \
-  --flavor rdma-read,rdma-read-fd,fabric --payload 64 \
+just bench sweep --local --device rxe0 --threads 1 \
+  --flavor rdma-read,rdma-read-fd,fabric-read --payload 64 \
   --connections 4 --in-flight 4
 ```
 
 - **rdma-read** shares a completion queue pair across connections.
-- **fabric** can schedule both on the worker pool. It requires a thread-safe provider.
+- **fabric-read** can schedule both on the worker pool. It requires a thread-safe provider.
 - **rdma-read-fd** is the native dedicated FD read-ring control at the same load.
 
 Note:
@@ -356,7 +356,7 @@ This is a timing illustration, not measured speedup. At saturation, total outsta
 > A fast TCP run at a different load is not a matched control.
 
 Note:
-The collector repeats every eligible load. Compare medians at matching loads.
+Use `collect` for named echo cases or `sweep` for custom loads. The five default cases are unpaced. Run `efficiency` separately at one explicit rate. Compare medians at matching loads.
 
 ---
 
@@ -365,7 +365,7 @@ The collector repeats every eligible load. Compare medians at matching loads.
 ## Run a matched-rate experiment
 
 ```sh
-just bench collect --workload echo --flavor tcp,rdma-read-fd,rdma-read \
+just bench sweep --workload echo --flavor tcp,rdma-read-fd,rdma-read \
   --threads 1 --payload 64 --connections 4 --in-flight 4 \
   --rate 1000 --repeats 3
 ```
@@ -392,6 +392,7 @@ Use --dry-run to preview. A missed target is not a zero-cost result. For several
 Azure MANA · stock provider · median of 3 runs · 23 Dec 2026
 
 Historical labels: `rdma` used dedicated FD and `rdma-shared-fd` used SharedFd.
+`fabric-busy` is now `fabric-read-busy`.
 
 ```csv
 workload,payload,connections,in_flight,threads,flavor,throughput_rps,cpu_us_per_op,p99_us

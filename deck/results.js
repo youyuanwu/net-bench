@@ -31,7 +31,8 @@ function readSummary(text) {
     }
     if (row.throughput_rps === 0) throw invalid;
     const rate = row.target_rps ? ` · ${row.target_rps} req/s` : '';
-    const label = `${row.workload}${rate} · ${row.payload} B · ${row.connections} conn · depth ${row.in_flight} · ${row.threads} thr`;
+    const workload = row.case ? `${row.workload} / ${row.case}` : row.workload;
+    const label = `${workload}${rate} · ${row.payload} B · ${row.connections} conn · depth ${row.in_flight} · ${row.threads} thr`;
     if (!result.has(label)) result.set(label, []);
     const rows = result.get(label);
     if (rows.some(r => r.flavor === row.flavor)) throw invalid;

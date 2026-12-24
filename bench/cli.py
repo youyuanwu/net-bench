@@ -31,18 +31,22 @@ def axis(choices=None):
     return parse
 
 
-def load_options(p, single=False):
+def load_options(p, *, single=False, named=False):
     p.add_argument("--flavor", type=axis(grid.FLAVORS), default=["rdma-read"] if single else None,
                    help=("one of: " if single else "comma-separated: ") + ", ".join(grid.FLAVORS))
-    p.add_argument("--workload", type=axis(STREAM_MODES), default=["echo"], help="echo, grpc, http1")
-    for key in ("payload", "connections", "in-flight"):
-        p.add_argument("--" + key, type=axis(), help="positive integer" if single else "comma-separated positive integers")
+    if named:
+        p.add_argument("--case", type=axis(grid.CASES), help="comma-separated echo cases: " + ", ".join(grid.CASES))
+        p.add_argument("--rate", type=number, action="append", help="one total req/s target for --case efficiency only")
+    else:
+        p.add_argument("--workload", type=axis(STREAM_MODES), default=["echo"], help="echo, grpc, http1")
+        for key in ("payload", "connections", "in-flight"):
+            p.add_argument("--" + key, type=axis(), help="positive integer" if single else "comma-separated positive integers")
+        rate_help = "echo/http1: target req/s" if single else "echo/http1: one target req/s or a comma-separated rate sweep"
+        p.add_argument("--rate", type=axis(), help=rate_help)
     p.add_argument("--threads", type=number, default=1, help="workers per endpoint")
     p.add_argument("--xdp-cores", help="comma-separated CPU IDs in queue order on each XDP endpoint (default: unpinned)")
     p.add_argument("--warmup", type=lambda value: number(value, 0))
     p.add_argument("--duration", type=number)
-    rate_help = "echo/http1: target req/s" if single else "echo/http1: one target req/s or a comma-separated rate sweep"
-    p.add_argument("--rate", type=axis(), help=rate_help)
     preview = p.add_mutually_exclusive_group()
     preview.add_argument("--dry-run", action="store_true", help="preview offline without builds or host access")
     preview.add_argument("--preflight", action="store_true", help="probe hardware and preview eligible loads without running them")
@@ -72,12 +76,14 @@ def parser():
     run.set_defaults(profile="smoke", repeats=1, resume=None)
     run.add_argument("--rust-log", default="info", help="RUST_LOG filter for both endpoints")
     run.add_argument("--save-logs", action="store_true", help="retain logs even on success")
-    p = commands.add_parser("collect", help="compare matched loads; SSH by default")
-    load_options(p)
-    p.set_defaults(rust_log=os.getenv("RUST_LOG", "error"))
-    p.add_argument("--profile", choices=grid.PROFILES, default="standard")
-    p.add_argument("--repeats", type=number)
-    p.add_argument("--resume", type=Path, help="continue with matching options, hardware and revisions")
+    for command, description in (("collect", "compare named echo cases; use sweep for custom loads"),
+                                 ("sweep", "compare a custom load grid for echo, grpc or http1")):
+        p = commands.add_parser(command, help=description, description=description)
+        load_options(p, named=command == "collect")
+        p.set_defaults(rust_log=os.getenv("RUST_LOG", "error"))
+        p.add_argument("--profile", choices=grid.PROFILES, default="standard")
+        p.add_argument("--repeats", type=number)
+        p.add_argument("--resume", type=Path, help="continue with matching options, hardware and revisions")
     return root
 
 
@@ -112,7 +118,7 @@ def main(argv=None):
         if args.dry_run or args.preflight:
             if args.mana_rearm_fix:
                 print("MANA: private CQ rearm backport (2e9811b6) for RDMA endpoints")
-            fields = ("flavor", "workload", "payload", "connections", "in_flight", "threads", "target_rps",
+            fields = ("flavor", "workload", "case", "payload", "connections", "in_flight", "threads", "target_rps",
                       "completion_mode", "poll_mode", "dpdk_cores", "client_dpdk_cores", "xdp_mode",
                       "xdp_io", "xdp_cores", "xdp_vf", "client_xdp_vf")
             for point in points:

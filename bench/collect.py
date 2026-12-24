@@ -58,7 +58,7 @@ def run(points: list[BenchmarkPoint], cfg: Settings, directory: Path, measure):
             return
         load = point.load
         rate = f", target {load.target_rps} req/s" if load.target_rps is not None else ""
-        print(f"{name}: {point.flavor.name} {load.workload} {load.payload} B, "
+        print(f"{name}: {point.flavor.name} {report.workload_label(record)} {load.payload} B, "
               f"{load.connections} connections, depth {load.in_flight}{rate}", flush=True)
         with tempfile.TemporaryDirectory(dir=directory) as tmp:
             work = Path(tmp)

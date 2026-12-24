@@ -17,12 +17,13 @@ class Settings:
     profile: str
     runner: Literal["local", "ssh"]
     threads: int
-    payload: tuple[int, ...]
-    connections: tuple[int, ...]
-    in_flight: tuple[int, ...]
     warmup: int
     duration: int
     repeats: int
+    cases: tuple[str, ...] = ()
+    payload: tuple[int, ...] = ()
+    connections: tuple[int, ...] = ()
+    in_flight: tuple[int, ...] = ()
     rates: tuple[int, ...] = ()
     xdp_cores: tuple[int, ...] = ()
     rust_log: str = "info"
@@ -32,9 +33,11 @@ class Settings:
 
     def archive(self) -> dict:
         data = dict(profile=self.profile, runner=self.runner, threads=self.threads,
-                    payload=list(self.payload), connections=list(self.connections),
-                    in_flight=list(self.in_flight), warmup=self.warmup, duration=self.duration,
-                    repeats=self.repeats)
+                    warmup=self.warmup, duration=self.duration, repeats=self.repeats)
+        if self.cases:
+            data["cases"] = list(self.cases)
+        else:
+            data.update(payload=list(self.payload), connections=list(self.connections), in_flight=list(self.in_flight))
         if self.rates:
             data["rates"] = list(self.rates)
         if self.xdp_cores:
@@ -60,6 +63,7 @@ class Load:
     warmup: int
     duration: int
     target_rps: int | None
+    case: str | None = None
 
     @property
     def client_timeout(self) -> int:
@@ -120,6 +124,8 @@ class BenchmarkPoint:
                     mode=self.mode, **asdict(self.load))
         if self.load.target_rps is None:
             del data["target_rps"]
+        if self.load.case is None:
+            del data["case"]
         if self.ring_queue_depth:
             data.update(ring_max_msg=self.ring_max_msg, ring_queue_depth=self.ring_queue_depth)
         if f.completion:

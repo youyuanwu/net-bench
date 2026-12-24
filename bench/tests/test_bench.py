@@ -23,7 +23,7 @@ from backends import adapter
 
 
 def plan(*args):
-    return grid.plan(cli.parser().parse_args(["collect", *args]))
+    return grid.plan(cli.parser().parse_args(["sweep", *args]))
 
 
 class FlavorTests(unittest.TestCase):
@@ -39,7 +39,40 @@ class FlavorTests(unittest.TestCase):
             warmup=0, duration=3, target_rps=100, completion_mode="shared-fd", api_version="v3",
             ring_max_msg=4096, ring_queue_depth=43))
 
-    def test_profiles_compare_only_primary_flavors_at_matching_loads(self):
+    def test_collect_matches_named_echo_cases_across_flavors(self):
+        settings, points = grid.plan(cli.parser().parse_args(["collect"]))
+        expected = {"latency": (64, 1, 1), "pipeline": (64, 1, 32), "concurrency": (64, 16, 4),
+                    "scaling": (64, 64, 4), "bandwidth": (65536, 4, 4)}
+        self.assertEqual(settings.archive()["cases"], list(expected))
+        self.assertEqual(len(points) * settings.repeats, 45)
+        self.assertEqual([(p.load.case, p.flavor.name, p.load.payload, p.load.connections, p.load.in_flight)
+                          for p in points],
+                         [(name, flavor, *load) for name, load in expected.items()
+                          for flavor in ("tcp", "rdma-read", "fabric-read")])
+        self.assertTrue(all(p.load.workload == "echo" and p.load.target_rps is None for p in points))
+
+    def test_collect_selection_overrides_smoke_case_but_not_timing(self):
+        settings, points = grid.plan(cli.parser().parse_args(
+            ["collect", "--profile", "smoke", "--case", "bandwidth,latency,bandwidth",
+             "--flavor", ",".join(grid.FLAVORS)]))
+        self.assertEqual([(p.archive()["case"], p.flavor.name) for p in points],
+                         [(name, flavor) for name in ("bandwidth", "latency") for flavor in grid.FLAVORS])
+        self.assertEqual((settings.warmup, settings.duration, settings.repeats), (1, 3, 1))
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            cli.main(["collect", "--profile", "smoke", "--flavor", "tcp", "--dry-run"])
+        self.assertIn("case=latency payload=64 connections=1 in_flight=1", output.getvalue())
+        self.assertEqual(output.getvalue().count("case="), 1)
+
+    def test_case_and_grid_options_cannot_mix(self):
+        with patch.object(collect, "prepare") as prepare, contextlib.redirect_stderr(io.StringIO()):
+            for command, option, value in (("collect", "--payload", "64"), ("collect", "--rate", "1000,2000"),
+                                           ("collect", "--workload", "grpc"), ("collect", "--case", "unknown"),
+                                           ("sweep", "--case", "latency"), ("run", "--case", "latency")):
+                with self.subTest(command=command, option=option), self.assertRaises(SystemExit):
+                    cli.main([command, "--preflight", option, value])
+            prepare.assert_not_called()
+
+    def test_sweep_profiles_compare_only_primary_flavors_at_matching_loads(self):
         for profile, count in (("smoke", 3), ("standard", 36)):
             settings, points = plan("--profile", profile, "--threads", "4")
             self.assertEqual(len(points), count)
@@ -49,12 +82,12 @@ class FlavorTests(unittest.TestCase):
                 load = (p.load.payload, p.load.connections, p.load.in_flight)
                 loads.setdefault(load, []).append(p.flavor.name)
             for flavors in loads.values():
-                self.assertEqual(flavors, ["tcp", "rdma-read", "fabric"])
+                self.assertEqual(flavors, ["tcp", "rdma-read", "fabric-read"])
             if profile == "standard":
                 self.assertEqual(settings.repeats * len(points), 108)
 
     def test_experiments_are_opt_in_and_deduplicated(self):
-        _, points = plan("--profile", "smoke", "--flavor", "fabric,rdma-credit,fabric",
+        _, points = plan("--profile", "smoke", "--flavor", "fabric-read,rdma-credit,fabric-read",
                          "--connections", "4,4")
         shared, credit = points
         self.assertEqual(shared.flavor.threading, "shared")
@@ -64,8 +97,7 @@ class FlavorTests(unittest.TestCase):
         for backend, modes in (("rdma", {"": "shared-fd", "-fd": "fd", "-busy": "busy-poll"}),
                                ("fabric", {"": "fd", "-busy": "busy-poll"})):
             credit = (4096, 7) if backend == "rdma" else (65536, 8)
-            read = "-read" if backend == "rdma" else ""
-            for suffix, transport, ring in ((read, "read-ring", (4096, 43)), ("-send", "send-recv", None),
+            for suffix, transport, ring in (("-read", "read-ring", (4096, 43)), ("-send", "send-recv", None),
                                              ("-credit", "credit-ring", credit)):
                 for mode, completion in modes.items():
                     name = backend + suffix + mode
@@ -83,7 +115,7 @@ class FlavorTests(unittest.TestCase):
     def test_retired_options_fail_before_host_access(self):
         options = [("--flavor", name) for name in ("rsocket", "rsocket-busy", "fabric-local", "dpdk-both",
                                                      "xdp-both", "dpdk-interrupt", "dpdk-adaptive",
-                                                     "rdma", "rdma-fd", "rdma-busy")]
+                                                     "rdma", "rdma-fd", "rdma-busy", "fabric", "fabric-busy")]
         options += [("--comparison", "fd-compare"), ("--sampling", "two-stage"),
                     ("--native-ring-sizing", "adaptive"), ("--profile", "full")]
         with contextlib.redirect_stderr(io.StringIO()), patch.object(collect, "execute") as execute:
@@ -114,7 +146,7 @@ class FlavorTests(unittest.TestCase):
 
     def test_reject_incompatible_combinations_before_host_access(self):
         with patch.object(collect, "execute") as execute:
-            for options in (["--workload", "grpc", "--flavor", "fabric"],
+            for options in (["--workload", "grpc", "--flavor", "fabric-read"],
                             ["--workload", "http1", "--flavor", "dpdk"],
                             ["--flavor", "dpdk", "--threads", "3"],
                             ["--flavor", "dpdk", "--local"],
@@ -127,7 +159,7 @@ class FlavorTests(unittest.TestCase):
                             ["--workload", "http1", "--flavor", "rdma-read-busy"],
                             ["--workload", "http1", "--in-flight", "4"]):
                 with self.assertRaises(ValueError):
-                    cli.main(["collect", *options])
+                    cli.main(["sweep", *options])
             with contextlib.redirect_stdout(io.StringIO()):
                 cli.main(["collect", "--dry-run"])
             execute.assert_not_called()
@@ -141,13 +173,13 @@ class FlavorTests(unittest.TestCase):
 
     def test_mana_fix_requires_explicit_remote_rdma_collection(self):
             with patch.object(collect, "execute") as execute:
-                for options in (["--local", "--flavor", "fabric"], ["--flavor", "tcp"]):
+                for options in (["--local", "--flavor", "fabric-read"], ["--flavor", "tcp"]):
                     with self.assertRaisesRegex(ValueError, "SSH RDMA flavor"):
                         cli.main(["collect", "--mana-rearm-fix", *options])
                 execute.assert_not_called()
-                cli.main(["collect", "--flavor", "fabric"])
+                cli.main(["collect", "--flavor", "fabric-read"])
                 self.assertFalse(execute.call_args.args[1].mana_rearm_fix)
-                cli.main(["collect", "--flavor", "fabric", "--mana-rearm-fix"])
+                cli.main(["collect", "--flavor", "fabric-read", "--mana-rearm-fix"])
                 self.assertTrue(execute.call_args.args[1].mana_rearm_fix)
 
 
@@ -175,17 +207,39 @@ class SingleRunTests(unittest.TestCase):
         with patch.object(collect, "prepare") as prepare:
             for key, values in (("flavor", "tcp,rdma-read"), ("workload", "echo,http1"),
                                 ("connections", "1,4"), ("rate", "100,200")):
-                with self.assertRaisesRegex(ValueError, "use collect"):
+                with self.assertRaisesRegex(ValueError, "use sweep"):
                     cli.main(["run", "--preflight", "--" + key, values])
             prepare.assert_not_called()
 
 
 class OfferedRateTests(unittest.TestCase):
+    def test_efficiency_matches_fixed_depth_sweep_across_flavors(self):
+        flavors = ",".join(grid.FLAVORS)
+        settings, points = grid.plan(cli.parser().parse_args(
+            ["collect", "--case", "efficiency", "--flavor", flavors, "--rate", "100000"]))
+        _, sweep = plan("--flavor", flavors, "--payload", "64", "--connections", "16",
+                        "--in-flight", "4", "--rate", "100000")
+        self.assertEqual(settings.archive()["rates"], [100000])
+        self.assertEqual(settings.repeats, 3)
+        self.assertEqual([p.archive() for p in points], [dict(p.archive(), case="efficiency") for p in sweep])
+
+    def test_efficiency_requires_one_feasible_rate_and_no_unpaced_cases(self):
+        with patch.object(collect, "prepare") as prepare:
+            for options, message in ((["--case", "efficiency"], "exactly one"),
+                                     (["--case", "efficiency", "--rate", "10", "--rate", "20"], "exactly one"),
+                                     (["--case", "latency,efficiency", "--rate", "1000"], "separately"),
+                                     (["--rate", "1000"], "requires --case efficiency"),
+                                     (["--case", "efficiency", "--rate", "1"], "schedules no requests"),
+                                     (["--case", "efficiency", "--rate", str(2**53 + 1)], "exact integer")):
+                with self.subTest(options=options), self.assertRaisesRegex(ValueError, message):
+                    cli.main(["collect", "--preflight", *options])
+            prepare.assert_not_called()
+
     def test_schedule_must_have_an_issue_time_in_the_half_open_measurement_window(self):
         with patch.object(collect, "prepare") as prepare:
             for rates in ("1", "16,4"):
                 with self.assertRaisesRegex(ValueError, "schedules no requests"):
-                    cli.main(["collect", "--preflight", "--profile", "smoke", "--flavor", "rdma-read",
+                    cli.main(["sweep", "--preflight", "--profile", "smoke", "--flavor", "rdma-read",
                               "--connections", "1,16", "--rate", rates])
             prepare.assert_not_called()
         for warmup, rate in (("0", "1"), ("1", "5"), ("4", "4")):
@@ -203,7 +257,7 @@ class OfferedRateTests(unittest.TestCase):
             self.assertNotIn("--target-rps", adapter(p).endpoint(p, "server", "127.0.0.1:0").arguments)
             client = adapter(p).endpoint(p, "client", "127.0.0.1:50051")
             self.assertEqual(client.arguments[-2:], ("--target-rps", str(p.load.target_rps)))
-        _, (fabric,) = plan("--profile", "smoke", "--flavor", "fabric", "--rate", "50", "--in-flight", "4")
+        _, (fabric,) = plan("--profile", "smoke", "--flavor", "fabric-read", "--rate", "50", "--in-flight", "4")
         self.assertEqual(fabric.load.in_flight, 4)
         self.assertIn("target=50", report.exclusion(dict(point=fabric.archive(), role="client",
                                                         kind="capacity", reason="test")))
@@ -211,7 +265,7 @@ class OfferedRateTests(unittest.TestCase):
     def test_invalid_combinations_fail_before_discovery(self):
         with patch.object(collect, "prepare") as prepare:
             with self.assertRaisesRegex(ValueError, "--rate"):
-                cli.main(["collect", "--rate", "100", "--preflight", "--workload", "echo,grpc"])
+                cli.main(["sweep", "--rate", "100", "--preflight", "--workload", "echo,grpc"])
             prepare.assert_not_called()
 
     def test_target_and_open_loop_metrics_are_required_before_archiving(self):
@@ -328,7 +382,7 @@ class LegacyFdReportTests(unittest.TestCase):
 
 class PreflightTests(unittest.TestCase):
     def test_multi_queue_xdp_checks_each_native_role_and_keeps_controls(self):
-        args = cli.parser().parse_args(["collect", "--profile", "smoke", "--flavor", "tcp,xdp",
+        args = cli.parser().parse_args(["sweep", "--profile", "smoke", "--flavor", "tcp,xdp",
                                         "--threads", "4", "--xdp-cores", "3,2,1,0", "--connections", "480,481"])
         settings, points = grid.plan(args)
         rss = {"ifname": "ens1d1", "rss-hash-key": list(range(40)), "rss-hash-function": "toeplitz",
@@ -369,7 +423,7 @@ class PreflightTests(unittest.TestCase):
                 self.assertEqual([p.flavor.name for p in allowed], ["tcp", "tcp"])
 
     def test_xdp_roles_and_socket_budget_preserve_tcp_controls(self):
-        args = cli.parser().parse_args(["collect", "--profile", "smoke", "--flavor", "tcp,xdp",
+        args = cli.parser().parse_args(["sweep", "--profile", "smoke", "--flavor", "tcp,xdp",
                                         "--connections", "120,121"])
         settings, points = grid.plan(args)
         server = dict(vf="ens1d1", pci="7870:00:00.0", ip="10.0.2.4", mac="00:0d:3a:01:02:03",
@@ -505,7 +559,7 @@ class PreflightTests(unittest.TestCase):
                     mr_mode=["FI_MR_VIRT_ADDR", "FI_MR_LOCAL"])
         for host in self.hosts.values():
             host["limits"]["devices"]["nic"]["fabric"] = info
-        _, points = plan("--profile", "smoke", "--flavor", "fabric-busy", "--connections", "1,170,171,192")
+        _, points = plan("--profile", "smoke", "--flavor", "fabric-read-busy", "--connections", "1,170,171,192")
         points = [replace(p, server="nic", client="nic") for p in points]
         allowed, excluded = preflight.partition(points, self.hosts, False)
         self.assertEqual(allowed, points[:2])
@@ -556,7 +610,7 @@ class PreflightTests(unittest.TestCase):
         self.assertEqual(preflight.partition(points, self.hosts, False), (points, []))
 
     def test_fabric_device_precedence_and_provider_check_are_role_specific(self):
-        _, points = plan("--profile", "smoke", "--flavor", "rdma-read,fabric")
+        _, points = plan("--profile", "smoke", "--flavor", "rdma-read,fabric-read")
         for host in self.hosts.values():
             host.update(libfabric_device="inventory", rdma={
                 "inventory": {"driver": "mana"}, "explicit": {"driver": "mlx5"}})
@@ -588,7 +642,7 @@ class PreflightTests(unittest.TestCase):
         mr_mode: [ FI_MR_VIRT_ADDR ]
 """)
         self.assertIn("FI_MR_LOCAL", info["mr_mode"])
-        _, points = plan("--profile", "smoke", "--flavor", "fabric,fabric-credit")
+        _, points = plan("--profile", "smoke", "--flavor", "fabric-read,fabric-credit")
         server = self.hosts["vm1"]["limits"]["devices"]["nic"]
         server["fabric"] = info
         self.hosts["vm2"]["limits"]["devices"]["other"] = dict(server, fabric=dict(info, rx=44))
@@ -607,12 +661,13 @@ class PreflightTests(unittest.TestCase):
                 patch.object(collect.ssh_runner, "launcher") as launch:
             with self.assertRaisesRegex(ValueError, "all requested points excluded"):
                 cli.main(["collect", "--output", tmp, "--profile", "smoke",
-                          "--flavor", "rdma-read", "--connections", "64"])
+                          "--flavor", "rdma-read", "--case", "scaling"])
             launch.assert_not_called()
             directory, = Path(tmp).iterdir()
             archive = json.loads((directory / "plan.json").read_text())
             self.assertEqual(archive["points"], [])
             self.assertEqual(archive["exclusions"][0]["point"]["connections"], 64)
+            self.assertIn("echo / scaling", (directory / "report.md").read_text())
             self.assertIn("need 2880, limit 2048", (directory / "report.md").read_text())
             self.assertEqual(len((directory / "summary.csv").read_text().splitlines()), 1)
 
@@ -665,6 +720,23 @@ class BaselineTests(unittest.TestCase):
         self.assertFalse((baseline / "comparison.md").exists())
         for root in (current, baseline):
             self.assertEqual((root / "summary.csv").read_text(), "not a data source")
+
+    def test_named_case_reports_and_matches_equivalent_sweep(self):
+        baseline = self.archive("sweep", {1: [100]})
+        current = self.archive("named", {1: [125]})
+        settings, (point,) = grid.plan(cli.parser().parse_args(
+            ["collect", "--local", "--profile", "smoke", "--flavor", "tcp"]))
+        collect.save(current / "plan.json", dict(settings=settings.archive(), points=[point.archive()], revisions={}))
+        sample = current / "results" / "00000-1.json"
+        collect.save(sample, {**json.loads(sample.read_text()), **point.archive()})
+        with contextlib.redirect_stdout(io.StringIO()):
+            report.generate(current)
+        with (current / "summary.csv").open() as stream:
+            self.assertEqual(next(csv.DictReader(stream))["case"], "latency")
+        self.assertIn("## echo / latency / 64 B", (current / "report.md").read_text())
+        row, = self.compare(current, baseline)
+        self.assertEqual(row["case"], "latency")
+        self.assertEqual(float(row["throughput_rps_change_pct"]), 25)
 
     def test_incompatible_environment_load_or_invalid_baseline_rejected(self):
         baseline = self.archive("before", {1: [100]})
@@ -816,7 +888,7 @@ class ArchiveTests(unittest.TestCase):
                 report.generate(root)
 
     def test_regeneration_groups_matched_loads_and_rejects_mislabeled_results(self):
-        settings, points = plan("--profile", "smoke", "--flavor", "fabric,fabric-busy",
+        settings, points = plan("--profile", "smoke", "--flavor", "fabric-read,fabric-read-busy",
                                 "--payload", "64,8192", "--repeats", "3")
         settings = replace(settings, split_networks=True)
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
@@ -838,7 +910,7 @@ class ArchiveTests(unittest.TestCase):
             self.assertIn("different addresses", markdown)
             self.assertNotIn("separate data NIC", markdown)
             self.assertEqual(markdown.count("## echo"), 2)
-            self.assertEqual(markdown.count("| fabric-busy |"), 2)
+            self.assertEqual(markdown.count("| fabric-read-busy |"), 2)
             cli.main(["report", tmp])
             self.assertEqual((directory / "report.md").read_text(), markdown)
             collect.save(path, {**json.loads(path.read_text()), "threading": "local"})
@@ -846,7 +918,7 @@ class ArchiveTests(unittest.TestCase):
                 report.generate(directory)
 
     def test_failed_or_wrong_binary_never_becomes_a_sample(self):
-        settings, (point,) = plan("--profile", "smoke", "--flavor", "fabric")
+        settings, (point,) = plan("--profile", "smoke", "--flavor", "fabric-read")
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "results").mkdir()
