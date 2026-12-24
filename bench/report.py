@@ -325,7 +325,10 @@ def generate(directory):
         lines.extend(["", "DPDK flavors use a DPDK TCP server. `dpdk-both` also uses DPDK on the client; "
                       "other DPDK flavors use the kernel TCP client. Each DPDK worker owns one hardware queue."])
     if any(p["backend"] == "xdp" for p in points):
-        lines.extend(["", "XDP uses native attachment, AF_XDP copy mode and one busy-polling queue. "
+        cores = settings.get("xdp_cores")
+        placement = f"CPU IDs in queue order: `{cores}`." if cores else "Linux schedules the workers."
+        lines.extend(["", f"XDP uses native attachment, AF_XDP copy mode and {settings['threads']} busy-polling "
+                      f"queue(s) per XDP endpoint. {placement} "
                       "`xdp` uses the kernel TCP client; `xdp-both` uses AF_XDP on both hosts."])
     if settings.get("split_networks"):
         lines.extend(["", "The server inventory specifies different addresses for RDMA, libfabric "

@@ -113,7 +113,8 @@ Only one and two queues have been verified on hardware.
 See [DPDK driver limitations](docs/dpdk.md).
 
 For [remote AF_XDP TCP echo](#xdp-tcp-echo), use `xdp` for a kernel TCP
-client or `xdp-both` for XDP on both hosts. Both require `--threads 1`.
+client or `xdp-both` for XDP on both hosts. Each XDP worker needs one
+active MANA VF channel and one available physical core.
 
 Libfabric verbs supports echo only:
 
@@ -367,7 +368,8 @@ key stays on `vm1`. Use hosts compatible with the controller's binaries.
 Deployment does not provision VMs or configure RDMA. For libfabric, the
 per-role device flags override inventory `libfabric_device`. Otherwise the
 planner matches the server address and client route to active RDMA links.
-SSH does not change host CPU affinity. DPDK endpoints pin their own workers.
+DPDK endpoints pin their own workers. XDP affinity is optional; neither
+runner changes NIC interrupt affinity.
 
 ### Azure deployment profiles
 
@@ -490,22 +492,58 @@ just bench collect --profile smoke --flavor tcp,xdp,xdp-both --preflight
 just bench run --flavor xdp
 just bench collect --profile smoke --flavor tcp,xdp,xdp-both \
     --connections 16 --in-flight 4 --threads 1
+just bench collect --profile smoke --flavor xdp,xdp-both \
+    --connections 16,64,120 --in-flight 4 --threads 2 --xdp-cores 0,1 --preflight
+# On a prepared combined pair with DPDK, RDMA and the MANA backport deployed:
+just bench collect --profile smoke --flavor dpdk-both,xdp-both,rdma-busy,rdma-credit-busy,rdma,rdma-credit \
+    --threads 2 --xdp-cores 0,1 --connections 16,64,120 --payload 64 --in-flight 4 \
+    --warmup 1 --duration 4 --repeats 3 --mana-rearm-fix
 ```
+
+Each XDP worker owns one RX/TX queue. By default Linux schedules the workers.
+`--xdp-cores` pins them to distinct logical CPU IDs in queue order, using the
+same list on every XDP endpoint. For example, `--xdp-cores 1,0` runs queue 0
+on CPU 1 and queue 1 on CPU 0. This does not pin the kernel client of `xdp`
+or change other flavors. Check the local IRQ mapping in `/proc/interrupts`
+before choosing CPUs; a queue ID is not necessarily a CPU ID.
 
 The [XDP stack](xdp-net/README.md) uses native driver attachment (no generic
 fallback), AF_XDP **copy mode**, busy polling and 64 KiB TCP buffers.
-`xdp-both` shares the DPDK client's measurement and pacing code. The server
-reserves eight of the reactor's 128 sockets for listeners, so preflight
-excludes loads above 120 connections. Multi-queue XDP is not yet qualified.
+Each XDP endpoint uses 256 descriptors per ring and 512 frames per direction.
+The endpoint logs record the configured capacities and kernel RX drops, full
+rings, fill starvation and invalid descriptors at shutdown. These are packet
+counters for the entire run, not request errors during the measurement window.
+`xdp-both` shares the DPDK client's measurement and pacing code. It divides
+the total connections across workers, synchronizes measurement and combines
+raw histograms. Each server worker reserves eight of its 128 sockets for
+listeners. Preflight excludes more than 120 connections per queue in aggregate;
+uneven RSS placement can exhaust an individual listener sooner and fail the run.
+
+Preflight checks `--threads` against each XDP endpoint's active VF channels
+and physical cores. Multi-queue Linux MANA uses queue 0 for wire ARP, a
+40-byte Toeplitz key, no input transformations and a power-of-two RSS table
+covering all queues. Entry `i` must map to `i % queue_count`. Discovery
+records each VF's original settings. The supervisor checks them before
+handoff and passes the effective RSS readback to the workers, which recheck
+it after native attachment. `xdp-both` selects client ports using the reverse
+TCP tuple and that VF's effective key and table.
+Linux MANA does not report TCP hash fields. On the tested F2als_v7 pair
+(Linux 7.0.0-1024-azure), all 12,064 traced TCP packets matched independent
+four-tuple predictions and all observed ARP replies arrived on queue 0.
+Only one and two queues have been verified on hardware. Verify placement
+separately on larger configurations; readback cannot prove it.
+Keep steering stable and do not install overriding flow rules during runs.
 
 **The secondary NIC is unavailable to Linux during each XDP sample.** Use a
 dedicated, up, MTU 1500 NetVSC/MANA pair with a single permanent IPv4 `/24`
 on the synthetic interface, default round-robin VF RSS and no XDP program.
 The supervisor checks the management and data routes, MAC, PCI and VF identity
-under the same lock as DPDK. It limits the data VF to one combined channel
-because MANA can reset RSS on native attachment, then removes the data address
-from Linux. On exit it restores the address, channel count and RSS, checks the
-peer route and verifies XDP detached. A failed restoration invalidates the run.
+under the same lock as DPDK. If fewer workers than active channels are requested,
+it temporarily reduces the VF to the requested channel count because MANA can
+reset RSS on attachment. Matching counts leave the channels untouched. The
+supervisor removes the data address from
+Linux for the run, restores it and any changed channel settings, then verifies
+RSS, the peer route and XDP detachment. Failed restoration invalidates the run.
 
 ### DPDK TCP echo
 

@@ -131,6 +131,8 @@ def prepare(args, settings, points):
                     point[prefix + "cores"] = ",".join(map(str, device["cpus"][:point["threads"]]))
                 else:
                     point[prefix + "vf"] = device["vf"]
+                    if point["threads"] > 1:
+                        point[prefix + "rss"] = json.dumps(device["rss"], sort_keys=True, separators=(",", ":"))
         if "libfabric" in families:
             devices = ssh_runner.devices(vars(args), hosts)
             for point in points:

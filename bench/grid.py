@@ -22,8 +22,8 @@ RDMA_BACKENDS = {"rdma", "libfabric", "rsocket"}
 NIC_BACKENDS = {"dpdk", "xdp"}
 FLAVORS = {
     "tcp": Flavor("tcp", "tcp", None),
-    "xdp": Flavor("xdp", "tcp", "busy", "local"),
-    "xdp-both": Flavor("xdp", "tcp", "busy", "local"),
+    "xdp": Flavor("xdp", "tcp", "busy", "queue"),
+    "xdp-both": Flavor("xdp", "tcp", "busy", "queue"),
     "dpdk": Flavor("dpdk", "tcp", "busy", "lcore"),
     "dpdk-both": Flavor("dpdk", "tcp", "busy", "lcore"),
     "dpdk-interrupt": Flavor("dpdk", "tcp", "interrupt", "lcore"),
@@ -98,6 +98,14 @@ def plan(args):
     if args.local:
         settings["rust_log"] = args.rust_log
     requested = args.flavor
+    if args.xdp_cores is not None:
+        if not any(FLAVORS[name].backend == "xdp" for name in requested or ()):
+            raise ValueError("--xdp-cores requires an XDP flavor")
+        cores = [value.strip() for value in args.xdp_cores.split(",")]
+        if (len(cores) != args.threads or not all(value.isdecimal() for value in cores)
+                or len(set(map(int, cores))) != args.threads):
+            raise ValueError("--xdp-cores requires one distinct nonnegative CPU ID per thread")
+        settings["xdp_cores"] = ",".join(str(int(cpu)) for cpu in cores)
     if args.command == "run":
         for key in ("flavor", "workload", "payload", "connections", "in_flight", "rate"):
             if len(getattr(args, key) or []) > 1:
@@ -160,6 +168,8 @@ def plan(args):
                 point["poll_mode"] = flavor.completion
                 if flavor.backend == "xdp":
                     point.update(xdp_mode="native", xdp_io="copy")
+                    if "xdp_cores" in settings:
+                        point["xdp_cores"] = settings["xdp_cores"]
             elif flavor.completion:
                 point["completion_mode"] = flavor.completion
             if flavor.backend == "rdma":

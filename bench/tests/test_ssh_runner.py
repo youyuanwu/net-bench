@@ -204,6 +204,24 @@ class SSHRunnerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "routes disagree"):
             ssh_runner.endpoint_command(native, "client", address, None, "info")
 
+    def test_xdp_supervisor_passes_resized_rss_to_the_binary(self):
+        supervisor = self.root / "bin/ssh_endpoint.py"
+        supervisor.write_text(ssh_runner.SUPERVISOR)
+        supervisor.with_name("dpdk_probe.py").write_text("""
+from contextlib import contextmanager
+
+@contextmanager
+def xdp_handoff(*args):
+    yield {"rss-indirection-table": [0, 1, 0, 1]}
+""")
+        self.executable("client", 'printf "%s\\n" "$@" >client.args', "xdp")
+        with subprocess.Popen([sys.executable, "-I", supervisor, "client", "5", "0", "--xdp",
+                               "10.0.1.4", "10.0.2.5", "mac", "pci", "--queues", "2", "--mana-rss",
+                               '{"rss-indirection-table":[0,1,2,3]}'], stdin=subprocess.PIPE) as child:
+            self.assertEqual(child.wait(timeout=10), 0)
+        args = (self.root / "client.args").read_text().splitlines()
+        self.assertEqual(json.loads(args[args.index("--mana-rss") + 1]), {"rss-indirection-table": [0, 1, 0, 1]})
+
     def test_mana_handoff_is_server_only_and_separate_from_rdma_backport(self):
         _, (point,) = grid.plan(cli.parser().parse_args(["run", "--flavor", "dpdk"]))
         point.update(dpdk_pmd="mana", dpdk_management_ip="10.0.1.4", dpdk_peer="10.0.2.5",

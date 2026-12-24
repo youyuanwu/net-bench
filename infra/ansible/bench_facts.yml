@@ -48,8 +48,9 @@
             role = os.environ["BENCH_ROLE"]
             if os.environ["BENCH_DATA_PATH"]:
                 path = json.loads(os.environ["BENCH_DATA_PATH"])
+                rss = path.pop("rss", None)
                 if "xdp" in families:
-                    facts["xdp"] = path.copy()
+                    facts["xdp"] = dict(path, cpus=sorted(cpus), rss=rss)
                 if os.environ["BENCH_DPDK"] == "1":
                     facts["dpdk"] = path
                 if "dpdk" in families:

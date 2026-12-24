@@ -61,7 +61,7 @@ def probe(mode, management_ip, data_ip, data_mac, peer):
     if mode in ("device", "xdp"):
         facts.update(dpdk_device(Path("/sys/class/net") / name))
         if mode == "xdp" and facts["pmd"] == "mana":
-            xdp_state(facts)
+            _, facts["rss"] = xdp_state(facts)
     elif mode != "route":
         raise ValueError(f"unexpected DPDK probe mode: {mode}")
     return facts
@@ -162,6 +162,26 @@ def xdp_rss(vf):
     return rss
 
 
+def round_robin_rss(table, queues):
+    return (isinstance(table, list) and 0 < queues <= len(table)
+            and all(type(q) is int and q == i % queues for i, q in enumerate(table)))
+
+
+def qualified_xdp_rss(vf, rss, queues):
+    # The Toeplitz selector masks by table length, not by worker count.
+    if not isinstance(rss, dict):
+        return False
+    key = rss.get("rss-hash-key")
+    table = rss.get("rss-indirection-table")
+    transforms = rss.get("rss-input-transformation")
+    return (rss.get("ifname") == vf and rss.get("rss-hash-function") == "toeplitz"
+            and isinstance(key, list) and len(key) == 40
+            and all(type(byte) is int and 0 <= byte <= 255 for byte in key)
+            and round_robin_rss(table, queues) and len(table).bit_count() == 1 and len(table) <= 65536
+            and isinstance(transforms, dict) and {"symmetric-xor", "symmetric-or-xor"} <= transforms.keys()
+            and all(enabled is False for enabled in transforms.values()))
+
+
 def xdp_state(device):
     interface, vf = device["interface"], device["vf"]
     for name in (interface, vf):
@@ -177,8 +197,7 @@ def xdp_state(device):
             or ips[0].get("label") != interface or ips[0].get("noprefixroute")):
         raise ValueError(f"{interface}: expected one permanent data IPv4 /24")
     rss = xdp_rss(vf)
-    table = rss["rss-indirection-table"]
-    if not table or any(q != i % device["queues"] for i, q in enumerate(table)):
+    if not round_robin_rss(rss.get("rss-indirection-table"), device["queues"]):
         raise ValueError(f"{vf}: cannot safely restore non-round-robin RSS")
     return ips[0], rss
 
@@ -194,30 +213,49 @@ def xdp_handoff(management_ip, peer, mac, pci, args):
         if options["--interface"] != vf:
             raise ValueError("XDP VF changed after discovery")
         address, rss = xdp_state(device)
+        queues = int(options.get("--queues", "1"))
+        if not 1 <= queues <= device["queues"]:
+            raise ValueError(f"{vf}: requested {queues} XDP queues, available {device['queues']}")
+        if queues > 1:
+            if not qualified_xdp_rss(vf, rss, device["queues"]):
+                raise ValueError(f"{vf}: expected round-robin MANA Toeplitz RSS")
+            if "--mana-rss" not in options or json.loads(options["--mana-rss"]) != rss:
+                raise ValueError(f"{vf}: XDP RSS changed after discovery")
+        elif "--mana-rss" in options:
+            raise ValueError("Single-queue XDP does not use --mana-rss")
+        reduce_channels = queues < device["queues"]
+        effective = rss
         cidr = f"{data_ip}/24"
         restore_ip = ["ip", "addr", "replace", cidr, "dev", interface]
         for key in ("broadcast", "metric"):
             if key in address:
                 restore_ip.extend([key, str(address[key])])
-        # MANA resets its RSS table on native XDP attachment. Limit the
-        # dedicated VF's channels instead of programming a temporary table.
+        # MANA resets RSS on attachment, so every active channel must have a worker.
         try:
-            if device["queues"] > 1:
+            if reduce_channels:
                 # Linux rejects shrinking below a configured RSS table's highest queue.
-                subprocess.run(["ethtool", "-X", vf, "equal", "1"], check=True, timeout=5)
-                subprocess.run(["ethtool", "-L", vf, "combined", "1"], check=True, timeout=10)
-                if set(xdp_rss(vf)["rss-indirection-table"]) != {0}:
-                    raise RuntimeError(f"{vf}: failed to limit RSS to queue zero")
+                subprocess.run(["ethtool", "-X", vf, "equal", str(queues)], check=True, timeout=5)
+                subprocess.run(["ethtool", "-L", vf, "combined", str(queues)], check=True, timeout=10)
+                resized = dpdk_device(Path("/sys/class/net") / interface)
+                if resized["vf"] != vf or resized["queues"] != queues:
+                    raise RuntimeError(f"{vf}: failed to reduce to {queues} channels")
+                effective = xdp_rss(vf)
+                if queues == 1:
+                    valid = round_robin_rss(effective.get("rss-indirection-table"), queues)
+                else:
+                    valid = qualified_xdp_rss(vf, effective, queues)
+                if not valid:
+                    raise RuntimeError(f"{vf}: invalid RSS after reducing to {queues} channels")
             try:
                 subprocess.run(["ip", "addr", "del", cidr, "dev", interface], check=True, timeout=5)
                 if json.loads(subprocess.check_output(["ip", "-j", "-4", "addr", "show", "to",
                                                        f"{data_ip}/32"], timeout=5)):
                     raise RuntimeError(f"{data_ip} is still owned by Linux")
-                yield
+                yield effective if queues > 1 else None
             finally:
                 subprocess.run(restore_ip, check=True, timeout=5)
         finally:
-            if device["queues"] > 1:
+            if reduce_channels:
                 try:
                     subprocess.run(["ethtool", "-L", vf, "combined", str(device["queues"])], check=True, timeout=10)
                 finally:
