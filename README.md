@@ -246,16 +246,16 @@ it is not converted to a preflight exclusion.
 
 ## Debug one load
 
-`just bench run` uses Ansible for a single remote measurement. It defaults
+`just bench run` uses the same direct SSH runner as `collect`. It defaults
 to `rdma` echo and smoke timing (1 s warmup, 3 s measured). Choose one
 value per load option, including `--rate` if pacing. Use `collect` for
-sweeps and repeats; its remote runner remains direct SSH.
+sweeps and repeats. Use `--local` for a single-machine run.
 
 ```sh
 just bench run --flavor rdma --workload grpc --connections 4 \
     --rust-log 'info,rdma_io=debug' --save-logs
 just bench run --flavor fabric-busy --preflight
-just bench run --runner ssh --flavor tcp --workload http1 --rate 1000
+just bench run --flavor tcp --workload http1 --rate 1000
 just bench run --local --flavor tcp --dry-run
 ```
 
@@ -265,20 +265,20 @@ reports apply. `--rust-log` sets `RUST_LOG` on both endpoints (default
 logs on success. Failed runs preserve available diagnostics regardless of
 that flag. Verbose tracing can distort measurements.
 
-Ansible waits for the listening log message without consuming a connection.
-It requests graceful shutdown for native servers and waits for libfabric
-to finish its connection cohort. The playbook enables SSH pipelining to
-fit libfabric's five-second accept timeout. A slow controller link can
-still miss that window; `--runner ssh` runs the same load directly.
-If the controller disconnects, Ansible jobs are bounded by remote timeouts;
-direct SSH supervisors cancel on stdin EOF.
+The SSH runner waits for the listening log message without consuming a
+connection. It requests graceful shutdown for native servers and waits for
+libfabric to finish its connection cohort. A slow controller link can still
+miss libfabric's five-second accept timeout. Remote supervisors cancel on
+stdin EOF and enforce deadlines if the controller disconnects.
 
 ## Two-host SSH
 
-Without `--local`, collection uses prepared Linux hosts `vm1` (server) and
+Without `--local`, `run` and `collect` use prepared Linux hosts `vm1` (server) and
 `vm2` (client). Provide an Ansible inventory, noninteractive OpenSSH,
 Python 3.10+ and Linux `pidfd_open` on the hosts. The controller needs
-`ansible-core`. Set `ansible_host` for SSH, `data_ip` for TCP, DPDK and XDP,
+`ansible-core` for inventory and hardware discovery, not sample execution.
+Remove `--runner ansible` from older commands. Set `ansible_host` for SSH,
+`data_ip` for TCP, DPDK and XDP,
 and `rdma_ip` for RDMA and libfabric. With just one private address
 all flavors use it; with neither the runner uses `ansible_host`. Allow
 port 50051 between the hosts. Reports distinguish different server addresses,
@@ -299,8 +299,8 @@ key stays on `vm1`. Use hosts compatible with the controller's binaries.
 Deployment does not provision VMs or configure RDMA. For libfabric, the
 per-role device flags override inventory `libfabric_device`. Otherwise the
 planner matches the server address and client route to active RDMA links.
-DPDK endpoints pin their own workers. XDP affinity is optional; neither
-runner changes NIC interrupt affinity.
+DPDK endpoints pin their own workers. XDP affinity is optional; the runner
+does not change NIC interrupt affinity.
 
 ### Azure deployment profiles
 
@@ -609,7 +609,7 @@ The [backend registry](bench/backends/__init__.py) maps each backend to an
 adapter. The [TCP and common endpoint code](bench/backends/base.py),
 [verbs adapters](bench/backends/verbs.py) and [NIC adapters](bench/backends/nic.py)
 own workload support, device selection, capacity checks and endpoint arguments.
-Local, SSH and Ansible execution use the same endpoint specifications.
+Local and SSH execution use the same endpoint specifications.
 The remote supervisor still selects installed binaries and owns NIC recovery.
 
 ### Compare a collection with a baseline

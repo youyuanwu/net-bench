@@ -43,6 +43,7 @@ class SSHRunnerTests(unittest.TestCase):
         """)
         self.executable("client", """
             echo "$@" >client.args
+            echo "$RUST_LOG" >&2
             echo '{"mode":"stream-echo","transport":"read-ring","completion_mode":"shared-fd","api_version":"v3",
                    "connections":1,"in_flight":1,"threads":1,"duration_secs":3,"payload_bytes":64,
                    "total_requests":30,"throughput_rps":10,"errors":0,"latency_us":{"p50":1,"p99":2},
@@ -50,12 +51,12 @@ class SSHRunnerTests(unittest.TestCase):
             exit "$client_rc"
         """)
 
-    def launcher(self, sha256=None):
+    def launcher(self, sha256=None, rust_log="info"):
         # Run the real endpoint supervisors locally, without Ansible, network or RDMA.
         with patch.object(ssh_runner, "ssh_command", return_value=["sh", "-c"]), \
                 patch.object(subprocess, "run") as query:
             query.return_value.stdout = self.inventory
-            return ssh_runner.launcher("inventory", sha256)
+            return ssh_runner.launcher("inventory", sha256, rust_log)
 
     def executable(self, role, script, prefix="rdma"):
         binary = self.root / "bin" / f"{prefix}-bench-{role}"
@@ -195,16 +196,10 @@ def handoff(*args):
                          ["--dpdk", "--mana-handoff", "10.0.1.5", "10.0.2.4"])
         self.assertNotIn("--mana-rearm-fix", server + client)
 
-        launch = ssh_runner.ansible_launcher("inventory", "10.0.2.4", None, "info")
-        with patch.object(subprocess, "run") as playbook, patch.object(ssh_runner, "check_shutdown"):
-            playbook.return_value.returncode = 0
-            launch(point, self.root)
-        extra = json.loads(playbook.call_args.args[0][-1])
-        # Handoff precedes the supervisor timer; drain, udev, link and route
-        # recovery can all run after it expires on a controller disconnect.
+        # The server must outlive client startup, measurement and NIC restoration.
         cleanup = 15 + 7 + 2 * 5 + 12 + 3
-        self.assertGreater(extra["bench_server_timeout"], extra["bench_ready_timeout"] + int(server[1]) + cleanup)
-        self.assertGreater(playbook.call_args.kwargs["timeout"], extra["bench_server_timeout"])
+        self.assertGreater(ssh_runner.client_budget(point), ssh_runner.NIC_STARTUP + int(client[1]) + cleanup)
+        self.assertGreater(int(server[1]), ssh_runner.client_budget(point))
 
     def test_mana_signals_during_restoration_do_not_interrupt_cleanup_or_report_success(self):
         supervisor = self.root / "bin/ssh_endpoint.py"
@@ -231,49 +226,37 @@ def handoff(*args):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("supervisor interrupted", result.stderr)
 
-    def test_ansible_debug_run_requires_shutdown_and_always_preserves_failure_logs(self):
-        self.cfg, (self.point,) = grid.plan(cli.parser().parse_args(["run", "--flavor", "rdma"]))
-        self.measure = ssh_runner.ansible_launcher("inventory", "192.0.2.1", None, "debug")
-        with patch.object(subprocess, "run") as playbook:
-            def result(cmd, **kwargs):
-                extra = json.loads(cmd[-1])
-                out = Path(extra["bench_out"])
-                (out / "server.log").write_text(marker)
-                (out / "client.log").write_text("debug")
-                collect.save(out / "bench-client.json", dict(
-                    self.point.archive(), payload_bytes=64, duration_secs=3, total_requests=30, throughput_rps=10,
-                    errors=0, latency_us=dict(p50=1, p99=2), cpu_us_per_op=10, peak_rss_kb=1024))
-                return subprocess.CompletedProcess(cmd, 0)
-
-            playbook.side_effect = result
-            marker = ""
-            with self.assertRaisesRegex(RuntimeError, "missing graceful server shutdown"):
-                self.run_point()
-            self.assertFalse(list((self.root / "results").iterdir()))
-            self.assertEqual(next(self.root.glob("failures/*/client.log")).read_text(), "debug")
-            marker = "shutdown signal received; draining connections"
+    def test_debug_run_requires_shutdown_and_always_preserves_failure_logs(self):
+        self.cfg, (self.point,) = grid.plan(cli.parser().parse_args(["run", "--rust-log", "debug"]))
+        self.measure = self.launcher(rust_log=self.cfg.rust_log)
+        self.executable("server", """
+            trap 'echo "$marker"; exit 0' TERM
+            echo 'v3 server listening on 192.0.2.1:50051 (stream-echo/read-ring, SharedFd)'
+            while true; do sleep 0.02; done
+        """)
+        with patch.dict(os.environ, marker=""), self.assertRaisesRegex(RuntimeError, "missing graceful server shutdown"):
             self.run_point()
-            self.assertFalse((self.root / "logs").exists())
-            self.assertTrue((self.root / "results/00000-1.json").is_file())
+        self.assertFalse(list((self.root / "results").iterdir()))
+        self.assertEqual(next(self.root.glob("failures/*/client.log")).read_text().strip(), "debug")
+        with patch.dict(os.environ, marker="shutdown signal received; draining connections"):
+            self.run_point()
+        self.assertFalse((self.root / "logs").exists())
+        self.assertTrue((self.root / "results/00000-1.json").is_file())
 
-    def test_ansible_forwards_provider_devices_and_client_only_rate(self):
+    def test_debug_run_forwards_provider_devices_and_client_only_rate(self):
         _, (point,) = grid.plan(cli.parser().parse_args(["run", "--flavor", "fabric", "--rate", "100"]))
         point = replace(point, server="server0", client="client1")
-        launch = ssh_runner.ansible_launcher("inventory", "192.0.2.2", "hash", "info,bench=debug",
-                                             rdma_ip="192.0.2.1")
-        with patch.object(subprocess, "run") as run:
-            run.return_value.returncode = 2
-            with self.assertRaisesRegex(RuntimeError, "Ansible benchmark failed"):
-                launch(point, self.root)
-        extra = json.loads(run.call_args.args[0][-1])
+        address = ssh_runner.endpoint_address(point, "192.0.2.2", "192.0.2.1")
         for role, device in (("server", "server0"), ("client", "client1")):
-            args = extra[f"bench_{role}"]
+            args = ssh_runner.endpoint_args(point, role, address, "hash", "info,bench=debug")
             self.assertIn("192.0.2.1:50051", args)
             self.assertEqual(args[args.index("--device") + 1], device)
             self.assertEqual(args[args.index("--rust-log") + 1], "info,bench=debug")
             self.assertEqual(args[args.index("--mana-rearm-fix") + 1], "hash")
-        self.assertNotIn("--target-rps", extra["bench_server"])
-        self.assertEqual(extra["bench_client"][-2:], ["--target-rps", "100"])
+            if role == "server":
+                self.assertNotIn("--target-rps", args)
+            else:
+                self.assertEqual(args[-2:], ["--target-rps", "100"])
 
     def libfabric_endpoints(self):
         self.cfg, (self.point,) = grid.plan(cli.parser().parse_args(

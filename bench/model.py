@@ -15,7 +15,7 @@ def cpu_list(cpus: Iterable[int]) -> str:
 @dataclass(frozen=True)
 class Settings:
     profile: str
-    runner: str
+    runner: Literal["local", "ssh"]
     threads: int
     payload: tuple[int, ...]
     connections: tuple[int, ...]

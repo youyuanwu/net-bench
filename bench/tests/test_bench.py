@@ -31,7 +31,7 @@ class FlavorTests(unittest.TestCase):
         settings, (point,) = grid.plan(cli.parser().parse_args(
             ["run", "--flavor", "rdma", "--warmup", "0", "--rate", "100"]))
         self.assertEqual(settings.archive(), dict(
-            profile="single", runner="ansible", threads=1, payload=[64], connections=[1],
+            profile="single", runner="ssh", threads=1, payload=[64], connections=[1],
             in_flight=[64], warmup=0, duration=3, repeats=1, rates=[100], rust_log="info", save_logs=False))
         self.assertEqual(point.archive(), dict(
             flavor="rdma", workload="echo", backend="rdma", transport="read-ring", threading="shared",
@@ -150,9 +150,9 @@ class FlavorTests(unittest.TestCase):
 
 
 class SingleRunTests(unittest.TestCase):
-    def test_single_load_uses_smoke_defaults_and_preserves_runner_selection(self):
+    def test_single_load_uses_smoke_defaults_and_same_runner_as_collect(self):
         with patch.object(collect, "execute") as execute:
-            for options, runner in (([], "ansible"), (["--runner", "ssh"], "ssh"), (["--local"], "local")):
+            for options, runner in (([], "ssh"), (["--runner", "ssh"], "ssh"), (["--local"], "local")):
                 cli.main(["run", *options, "--rate", "1000", "--rust-log", "debug", "--save-logs"])
                 _, settings, (point,) = execute.call_args.args
                 self.assertEqual(settings.runner, runner)
@@ -162,6 +162,12 @@ class SingleRunTests(unittest.TestCase):
                 self.assertEqual([point], plan("--profile", "smoke", "--flavor", "rdma", "--rate", "1000")[1])
             cli.main(["collect"])
             self.assertEqual(execute.call_args.args[1].runner, "ssh")
+
+    def test_retired_ansible_runner_is_not_silently_redirected(self):
+        with patch.object(collect, "execute") as execute, contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                cli.main(["run", "--runner", "ansible"])
+            execute.assert_not_called()
 
     def test_single_load_rejects_sweeps_before_preflight(self):
         with patch.object(collect, "prepare") as prepare:

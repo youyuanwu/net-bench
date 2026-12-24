@@ -1,4 +1,4 @@
-"""Host discovery and bounded endpoint execution via SSH or Ansible."""
+"""Ansible host discovery and bounded benchmark execution over direct SSH."""
 
 import json
 import os
@@ -85,26 +85,6 @@ def ready_message(address, point):
 def check_shutdown(log, drains):
     if not drains and "shutdown signal received; draining connections" not in log.read_text():
         raise RuntimeError("missing graceful server shutdown")
-
-
-def ansible_launcher(inventory, ip, mana_sha256, rust_log, rdma_ip=None):
-    def measure(point, directory):
-        address = endpoint_address(point, ip, rdma_ip)
-        backend = adapter(point)
-        nic = backend.privileged
-        watchdog = client_budget(point) + SERVER_GRACE + (NIC_STARTUP + NIC_RECOVERY if nic else 20)
-        extra = dict(bench_out=str(directory.resolve()), bench_server_timeout=watchdog, bench_fabric=backend.drains,
-                     bench_ready_timeout=NIC_STARTUP if nic else 20,
-                     bench_ready=ready_message(address, point),
-                     bench_server=endpoint_command(point, "server", address, mana_sha256, rust_log),
-                     bench_client=endpoint_command(point, "client", address, mana_sha256, rust_log))
-        result = subprocess.run(["ansible-playbook", "-i", inventory, PLAYBOOKS / "bench_run.yml",
-                                 "-e", json.dumps(extra)], timeout=watchdog + 70)
-        if result.returncode:
-            raise RuntimeError(f"Ansible benchmark failed (exit {result.returncode})")
-        check_shutdown(directory / "server.log", backend.drains)
-
-    return measure
 
 
 def launcher(inventory, mana_sha256=None, rust_log="info"):

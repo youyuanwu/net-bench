@@ -46,7 +46,7 @@ def settings_for(args) -> Settings:
     if args.rate and args.in_flight is None:
         depths = (64,) if "echo" in args.workload else (1,)
     settings = Settings(
-        profile="single" if single else args.profile, runner="local" if args.local else args.runner,
+        profile="single" if single else args.profile, runner="local" if args.local else "ssh",
         threads=args.threads, payload=tuple(args.payload or defaults["payload"]),
         connections=tuple(args.connections or defaults["connections"]), in_flight=tuple(depths),
         warmup=defaults["warmup"] if args.warmup is None else args.warmup,

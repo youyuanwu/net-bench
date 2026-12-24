@@ -68,8 +68,8 @@ driver stays bound throughout.
 3. On exit the supervisor restores `hv_netvsc`, brings both links up and
    checks the data route before the next sample. It defers termination
    signals during cleanup. The server deadline includes the DPDK client's
-   startup and recovery when applicable. The Ansible watchdog additionally
-   reserves a minute each for server startup and recovery.
+   startup and recovery. The SSH runner allows a minute each for server
+   startup and recovery.
 
 A forced kill, host failure or stalled driver can still prevent restoration.
 After a hard interruption, verify the data interface, `hv_netvsc` binding
