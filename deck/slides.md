@@ -253,14 +253,13 @@ Here handle and tasks are clones reserved for the factory. The supervisor retain
 
 ##### 04 / Measurement
 
-## Four paths through net-bench
+## Default paths through net-bench
 
 | Flavor | Data path | Workloads |
 |---|---|---|
 | `tcp` | Kernel sockets with Tokio | Echo, gRPC, HTTP/1.1 |
-| `rdma` | Native v3 read ring, dedicated FD | Echo, gRPC, HTTP/1.1 |
+| `rdma` | Native v3 read ring, SharedFd | Echo, gRPC, HTTP/1.1 |
 | `fabric` | Libfabric read ring, shared Tokio scheduling | Echo |
-| `rsocket` | librdmacm socket interface, blocking driver | Echo |
 
 > Shared Tokio scheduling and native SharedFd are different choices.
 
@@ -271,22 +270,22 @@ These are the default paths for echo. Both endpoints must agree. A net-bench wor
 
 ##### 04 / Measurement
 
-## Isolate the cost of scheduling
+## Compare completion modes
 
-Use one worker per endpoint to compare a thread-local stream with a stream that can move between Tokio workers.
+Use one worker per endpoint to compare shared and dedicated completion queues.
 
 ```sh
 just bench collect --local --device rxe0 --threads 1 \
-  --flavor rdma,fabric-local,fabric --payload 64 \
+  --flavor rdma,rdma-fd,fabric --payload 64 \
   --connections 4 --in-flight 4
 ```
 
-- **fabric-local** keeps each stream and its driver on one `LocalSet` owner.
+- **rdma** shares a completion queue pair across connections.
 - **fabric** can schedule both on the worker pool. It requires a thread-safe provider.
-- **rdma** is the native FD read-ring control at the same load.
+- **rdma-fd** is the native dedicated FD read-ring control at the same load.
 
 Note:
-The --local flag places both processes on one machine, pinned to separate physical cores. It does not select the LocalSet scheduler. This measures the entire scheduling and ownership model, not just lock overhead.
+The --local flag places both processes on one machine, pinned to separate physical cores. Libfabric uses the shared Tokio scheduler, not native SharedFd.
 
 ---
 
@@ -322,10 +321,10 @@ just deploy
 just bench collect --profile smoke --preflight
 ```
 
-> Check the exclusion list. On affected MANA providers, libfabric FD needs an explicit rearm backport. That fix does not resolve rsocket compatibility.
+> Check the exclusion list. On affected MANA providers, libfabric FD needs an explicit rearm backport.
 
 Note:
-Set AZURE_RESOURCE_GROUP first. Preparation and deployment change the guests. Use --dry-run for a fully offline plan. On Ubuntu 26.04 with ibverbs-providers 61.0-2ubuntu3, rsocket is excluded even with --mana-rearm-fix. Never mix private and stock provider results.
+Set AZURE_RESOURCE_GROUP first. Preparation and deployment change the guests. Use --dry-run for a fully offline plan. Never mix private and stock provider results.
 
 ---
 
@@ -357,7 +356,7 @@ This is a timing illustration, not measured speedup. At saturation, total outsta
 > A fast TCP run at a different load is not a matched control.
 
 Note:
-The two-stage search confirms shortlisted loads. Its TCP ratios use the same load where available. Use exhaustive repeats if every point must have a median.
+The collector repeats every eligible load. Compare medians at matching loads.
 
 ---
 
@@ -366,7 +365,7 @@ The two-stage search confirms shortlisted loads. Its TCP ratios use the same loa
 ## Run a matched-rate experiment
 
 ```sh
-just bench collect --workload echo --flavor tcp,rdma,rdma-shared-fd \
+just bench collect --workload echo --flavor tcp,rdma-fd,rdma \
   --threads 1 --payload 64 --connections 4 --in-flight 4 \
   --rate 1000 --repeats 3
 ```
@@ -391,6 +390,8 @@ Use --dry-run to preview. A missed target is not a zero-cost result. For several
 ## Compare a collection
 
 Azure MANA · stock provider · median of 3 runs · 23 Dec 2026
+
+Historical labels: `rdma` used dedicated FD and `rdma-shared-fd` used SharedFd.
 
 ```csv
 workload,payload,connections,in_flight,threads,flavor,throughput_rps,cpu_us_per_op,p99_us

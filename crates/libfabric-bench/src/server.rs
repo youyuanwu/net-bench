@@ -1,5 +1,5 @@
 use clap::Parser;
-use libfabric_io_bench::{Options, Result, SETUP, Stream, drain, run, stream_echo_conn};
+use libfabric_io_bench::{Options, Result, SETUP, drain, run, stream_echo_conn};
 use std::net::SocketAddr;
 use tokio::task::JoinSet;
 
@@ -30,10 +30,8 @@ fn main() -> Result {
             } else {
                 listener.accept(SETUP)?
             };
-            match opts.start(ep, &mut tasks)? {
-                Stream::Local(io) => tasks.spawn_local(stream_echo_conn(io)),
-                Stream::Shared(io) => tasks.spawn(stream_echo_conn(io)),
-            };
+            let stream = opts.start(ep, &mut tasks)?;
+            tasks.spawn(stream_echo_conn(stream));
         }
         drain(&mut tasks).await
     })

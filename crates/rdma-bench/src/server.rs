@@ -16,19 +16,14 @@ struct Args {
     #[arg(long, default_value = "rh2")]
     mode: String,
 
-    /// V3: shared-fd (default), fd. Rsocket: blocking (default). Stream echo also supports busy-poll.
+    /// V3: shared-fd (default), fd. Stream echo also supports busy-poll.
     #[arg(long, value_enum)]
     completion_mode: Option<PollMode>,
 
-    /// RDMA transport: send-recv, read-ring, credit-ring, or rsocket (stream-echo only).
-    #[arg(long, default_value = "send-recv")]
+    #[arg(long, default_value = "send-recv", value_parser = ["tcp", "send-recv", "read-ring", "credit-ring"])]
     transport: String,
 
-    /// Per-connection send/recv pipeline depth. In the gRPC modes this sizes
-    /// the send-recv stream's QP buffers so up to this many sends can be
-    /// outstanding. In echo mode with a ring transport it drives the
-    /// auto-derived ring in-flight budget (see --ring-queue-depth). Either way
-    /// it must match the client's `--in-flight` so both peers size symmetrically.
+    /// Per-connection pipeline depth. Match the client's `--in-flight`.
     #[arg(long, default_value_t = 1)]
     in_flight: usize,
 
@@ -48,8 +43,8 @@ struct Args {
     #[arg(long, default_value_t = DEFAULT_RING_MAX_MESSAGE_SIZE)]
     ring_max_msg: usize,
 
-    /// Read-ring pipeline or credit-ring window (0 = automatic). Match both peers.
-    #[arg(long, visible_alias = "ring-max-inflight", default_value_t = 0)]
+    /// Read-ring pipeline (43) or credit-ring window (7).
+    #[arg(long, default_value_t = 0)]
     ring_queue_depth: usize,
 
     #[arg(long, default_value = "build/certs/cert.pem")]
@@ -67,7 +62,7 @@ impl Args {
             bind: self.bind,
             connections: self.connections,
             payload: self.payload,
-            completion_mode: PollMode::resolve(&self.transport, self.completion_mode),
+            completion_mode: self.completion_mode.unwrap_or_default(),
             cert: self.cert.clone(),
             key: self.key.clone(),
         }
@@ -125,8 +120,6 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             &args.mode,
             &args.transport,
             args.in_flight,
-            args.ring_max_msg,
-            args.ring_queue_depth,
             shutdown_signal(),
         )
         .await;

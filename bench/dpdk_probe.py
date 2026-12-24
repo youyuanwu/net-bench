@@ -58,12 +58,11 @@ def probe(mode, management_ip, data_ip, data_mac, peer):
     name = data_interface(interfaces, route, management_ip, data_ip, data_mac)
     facts = dict(interface=name, ip=data_ip, mac=data_mac, gateway=str(network[1]),
                  management_ip=management_ip, peer=peer)
-    if mode in ("device", "xdp"):
-        facts.update(dpdk_device(Path("/sys/class/net") / name))
-        if mode == "xdp" and facts["pmd"] == "mana":
-            _, facts["rss"] = xdp_state(facts)
-    elif mode != "route":
+    if mode not in ("device", "xdp"):
         raise ValueError(f"unexpected DPDK probe mode: {mode}")
+    facts.update(dpdk_device(Path("/sys/class/net") / name))
+    if mode == "xdp" and facts["pmd"] == "mana":
+        _, facts["rss"] = xdp_state(facts)
     return facts
 
 

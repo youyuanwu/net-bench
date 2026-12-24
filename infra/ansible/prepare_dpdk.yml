@@ -14,8 +14,7 @@
       ansible.builtin.debug:
         msg: "{{ dpdk_path.stdout | from_json }}"
 
-    - name: Prepare the server and optionally the DPDK client
-      when: inventory_hostname == 'vm1' or dpdk_client | default(false) | bool
+    - name: Prepare both DPDK endpoints
       become: true
       block:
         - name: Install Ubuntu DPDK and accelerated networking providers

@@ -63,8 +63,7 @@
       changed_when: false
 
     - name: Install the privileged NIC endpoint and supervisor outside the login directory
-      when: xdp_endpoint or (deploy_dpdk | default(false) | bool and
-            (inventory_hostname == 'vm1' or dpdk_client | default(false) | bool))
+      when: xdp_endpoint or deploy_dpdk | default(false) | bool
       become: true
       vars:
         libexec: /usr/local/libexec/net-bench

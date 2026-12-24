@@ -55,6 +55,6 @@ fn main() -> Result<()> {
     })?;
     log_stats(&stats);
     drop(send);
-    group.combine("xdp-both", receive)?.print(args.report)?;
+    group.combine("xdp", receive)?.print(args.report)?;
     Ok(())
 }

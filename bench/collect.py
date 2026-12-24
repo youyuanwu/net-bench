@@ -54,7 +54,8 @@ def run(points, cfg, directory, measure):
         name = f"{index:05d}-{repeat}"
         dest = directory / "results" / f"{name}.json"
         if dest.exists():
-            return report.read_sample(dest, point)
+            report.read_sample(dest, point)
+            return
         rate = f", target {point['target_rps']} req/s" if "target_rps" in point else ""
         print(f"{name}: {point['flavor']} {point['workload']} {point['payload']} B, "
               f"{point['connections']} connections, depth {point['in_flight']}{rate}", flush=True)
@@ -79,29 +80,10 @@ def run(points, cfg, directory, measure):
                 logs.mkdir(parents=True, exist_ok=True)
                 for log in work.glob("*.log"):
                     log.replace(logs / log.name)
-            return data
 
-    if cfg.get("sampling") == "two-stage":
-        rates = [sample(i, 1)["throughput_rps"] for i in range(len(points))]
-        selected = grid.shortlist(points, rates)
-        path = directory / "shortlist.json"
-        if path.exists():
-            report.check_shortlist(path, selected)
-        else:
-            save(path, selected)
-        print(f"Confirming {len(selected)} of {len(points)} loads", flush=True)
-        for repeat in range(2, cfg["repeats"] + 1):
-            for index in selected:
-                sample(index, repeat)
-    elif cfg.get("comparison") == "fd-compare":
-        for index in range(0, len(points), 2):
-            for repeat in range(1, cfg["repeats"] + 1):
-                sample(index, repeat)
-                sample(index + 1, repeat)
-    else:
-        for index in range(len(points)):
-            for repeat in range(1, cfg["repeats"] + 1):
-                sample(index, repeat)
+    for index in range(len(points)):
+        for repeat in range(1, cfg["repeats"] + 1):
+            sample(index, repeat)
 
 
 def prepare(args, settings, points):
@@ -116,13 +98,12 @@ def prepare(args, settings, points):
             if shutil.which("fi_info"):
                 hosts["fi_info"] = subprocess.check_output(["fi_info", "--version"], text=True).strip()
     else:
-        client_families = sorted({grid.binary_family(p, "client") for p in points})
-        hosts = ssh_runner.discover(args.inventory, families, client_families, args.mana_rearm_fix, rdma)
+        hosts = ssh_runner.discover(args.inventory, families, args.mana_rearm_fix, rdma)
         for point in points:
+            family = grid.binary_family(point)
+            if family not in grid.NIC_BACKENDS:
+                continue
             for role, host in (("server", "vm1"), ("client", "vm2")):
-                family = grid.binary_family(point, role)
-                if family not in grid.NIC_BACKENDS:
-                    continue
                 device = hosts[host][family]
                 prefix = ("" if role == "server" else "client_") + family + "_"
                 for key in ("pci", "mac", "pmd", "peer", "management_ip", "gateway", "ip"):
@@ -138,7 +119,7 @@ def prepare(args, settings, points):
             for point in points:
                 if point["backend"] == "libfabric":
                     point.update(devices)
-    eligible, excluded = preflight.partition(points, hosts, args.local, settings.get("comparison") == "fd-compare")
+    eligible, excluded = preflight.partition(points, hosts, args.local)
     return hosts, eligible, excluded
 
 
@@ -155,7 +136,7 @@ def execute(args, settings, points):
         print(report.exclusion(item), flush=True)
     if args.local and points:
         hosts["sha256"] = build(sorted({grid.binary_family(p) for p in points}))
-    plan = dict(settings=settings, points=points, exclusions=excluded, revisions=revisions)
+    plan = dict(schema_version=2, settings=settings, points=points, exclusions=excluded, revisions=revisions)
     if args.resume:
         directory = args.resume.resolve()
         original = json.loads((directory / "environment.json").read_text())

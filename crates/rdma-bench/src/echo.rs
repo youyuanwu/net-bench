@@ -1,4 +1,4 @@
-//! Fixed-size byte echo over v3 streams, rsocket and a raw TCP baseline.
+//! Fixed-size byte echo over v3 streams and a raw TCP baseline.
 
 use std::collections::VecDeque;
 use std::future::Future;

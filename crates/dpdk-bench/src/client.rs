@@ -128,7 +128,7 @@ fn main() -> dpdk_net::Result<()> {
             send.send(sample).expect("client collector dropped");
         }
     });
-    group.combine("dpdk-both", receive)?.print(args.report)?;
+    group.combine("dpdk", receive)?.print(args.report)?;
     Ok(())
 }
 
@@ -224,7 +224,7 @@ fn ring_client_measures_pipelined_echo() -> dpdk_net::Result<()> {
                 send.send(sample).unwrap();
             }
         });
-    let row = group.combine("dpdk-both", receive)?;
+    let row = group.combine("dpdk", receive)?;
     assert!(row.measurement.total_requests > 0);
     assert_eq!(row.measurement.errors, 0);
     Ok(())

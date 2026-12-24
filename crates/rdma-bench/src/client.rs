@@ -16,12 +16,11 @@ struct Args {
     #[arg(long, default_value = "rh2")]
     mode: String,
 
-    /// V3: shared-fd (default), fd. Rsocket: blocking (default). Stream echo also supports busy-poll.
+    /// V3: shared-fd (default), fd. Stream echo also supports busy-poll.
     #[arg(long, value_enum)]
     completion_mode: Option<PollMode>,
 
-    /// RDMA transport: send-recv, read-ring, credit-ring, or rsocket (stream-echo only).
-    #[arg(long, default_value = "send-recv")]
+    #[arg(long, default_value = "send-recv", value_parser = ["tcp", "send-recv", "read-ring", "credit-ring"])]
     transport: String,
 
     /// Tokio worker threads (0 = runtime default). Match both peers for
@@ -40,8 +39,8 @@ struct Args {
     #[arg(long, default_value_t = DEFAULT_RING_MAX_MESSAGE_SIZE)]
     ring_max_msg: usize,
 
-    /// Read-ring pipeline or credit-ring window (0 = automatic). Match both peers.
-    #[arg(long, visible_alias = "ring-max-inflight", default_value_t = 0)]
+    /// Read-ring pipeline (43) or credit-ring window (7).
+    #[arg(long, default_value_t = 0)]
     ring_queue_depth: usize,
 
     /// Number of connection retries for the raw TCP echo baseline.
@@ -82,7 +81,7 @@ impl Args {
     /// runners (`grpc`, `h1`).
     fn client_opts(&self) -> ClientOpts {
         ClientOpts {
-            completion_mode: PollMode::resolve(&self.transport, self.completion_mode),
+            completion_mode: self.completion_mode.unwrap_or_default(),
             connect: self.connect,
             connections: self.connections,
             threads: self.threads,
@@ -148,14 +147,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let opts = args.client_opts();
     if matches!(args.mode.as_str(), "rh1" | "rh2" | "stream-echo") {
-        return streams::run_stream_client(
-            &opts,
-            &args.mode,
-            &args.transport,
-            args.ring_max_msg,
-            args.ring_queue_depth,
-        )
-        .await;
+        return streams::run_stream_client(&opts, &args.mode, &args.transport).await;
     }
 
     match args.mode.as_str() {

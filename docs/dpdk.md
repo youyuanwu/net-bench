@@ -2,12 +2,11 @@
 
 For [Azure host preparation](../README.md#azure-dpdk-host-preparation) and
 [deployment and collection](../README.md#dpdk-tcp-echo), see the README.
-`dpdk` uses a kernel TCP client and a DPDK server. `dpdk-both` uses a DPDK
-client and server. Both are remote TCP echo workloads.
+`dpdk` runs remote TCP echo with a DPDK client and server.
 
 ## DPDK client
 
-`dpdk-both` uses one busy-polling queue per endpoint by default. With
+`dpdk` uses one busy-polling queue per endpoint by default. With
 multiple workers, the client requires NetVSC/MANA reply steering.
 The [active-open RSS policy](../dpdk-net/docs/Design/TcpActiveOpen.md)
 selects a source port whose reverse TCP tuple maps to the worker that owns
@@ -28,7 +27,7 @@ TCP peer (17 connections, split 9/8), including SYN-ACKs and FINs. Against
 a DPDK peer, all 1,648 client ingress packets matched (16 connections, 8/8).
 Both used the private on-link data subnet and busy polling.
 
-For placement diagnostics, use `just bench run --flavor dpdk-both --threads 2
+For placement diagnostics, use `just bench run --flavor dpdk --threads 2
 --connections 16 --rate 800 --rust-log info,dpdk_net::device::dpdk_device=trace
 --save-logs`. Check `TCP wire ingress` entries in `client.log` against the
 reverse tuple, including SYN-ACKs and FINs. Per-packet tracing affects
@@ -36,7 +35,7 @@ throughput; do not use these runs for performance comparisons.
 
 ## Azure MANA
 
-Use `dpdk` or `dpdk-both` with a power-of-two `--threads` count.
+Use `dpdk` with a power-of-two `--threads` count.
 [Preflight](../bench/preflight.py) checks available cores, RX/TX queues and
 hugepages on each DPDK endpoint. It does not reduce the requested worker count.
 **Counts above two are unverified on hardware.** Check both TCP reply
@@ -52,8 +51,8 @@ placement and ARP ingress before relying on results from a larger configuration.
 
 ### NIC handoff and recovery
 
-**Use a dedicated VM pair.** Linux must release the secondary data port for
-each DPDK endpoint (`vm1` only for `dpdk`, both hosts for `dpdk-both`).
+**Use a dedicated VM pair.** Linux must release the secondary data port on
+both hosts.
 Other Linux applications cannot use that interface during the sample.
 Management and data ports can share a PCI function, so the shared MANA PCI
 driver stays bound throughout.
@@ -79,33 +78,27 @@ and peer route before resuming. See also
 
 ## mlx5
 
-Multi-queue receive-side scaling (RSS) is **not verified**. The server
-requests TCP hashing and checks for a nonempty redirection table (RETA),
-but the driver may reject subsequent RSS updates with only a warning.
-The benchmark does not read back the active hash fields or RETA. Several
-connections can therefore land on one queue. Check per-queue RX counters
-before interpreting a multi-worker result as evidence of scaling.
+Multi-queue receive-side scaling (RSS) is **not verified**. A pair of
+mlx5 endpoints must use one worker because multi-queue clients require
+verified NetVSC/MANA reply steering.
 
 ### Manual mlx5 debugging
 
-`just build-dpdk` builds only the server. Use the data VF's PCI address and
+`just build-dpdk` builds both endpoints. Use each data VF's PCI address and
 lowercase MAC reported by `just prepare-dpdk`, never the SSH interface.
-Set `DATA_IP` to the server's private secondary address on both hosts.
-Supply one allowed CPU ID per queue, separated by commas.
+Set `DATA_IP` to the local private secondary address on each host and
+`SERVER_IP` to the server's data address on the client.
 
 ```sh
 # vm1, with the privileges required for the data VF and hugepages
 ./dpdk-bench-server --bind "$DATA_IP:50051" --gateway 10.0.2.1 \
-    --pci "$DATA_PCI" --mac "$DATA_MAC" --cores 0 --poll-mode busy
+    --pci "$DATA_PCI" --mac "$DATA_MAC" --cores 0
 
 # vm2, after the server reports that all queues are listening
-./rdma-bench-client --connect "$DATA_IP:50051" --mode echo --transport tcp \
-    --threads 1 --connections 1 --payload 64 --in-flight 1 \
+./dpdk-bench-client --bind "$DATA_IP" --gateway 10.0.2.1 \
+    --pci "$DATA_PCI" --mac "$DATA_MAC" --cores 0 \
+    --connect "$SERVER_IP:50051" --connections 1 --payload 64 --in-flight 1 \
     --warmup 1 --duration 3 --report json
 ```
 
-Stop the server with SIGINT or SIGTERM after the client exits. Multiple queues
-require RSS. `--poll-mode interrupt` and `--poll-mode adaptive` require
-independent RX interrupts per queue. Adaptive mode defaults to 64 idle turns
-before arming interrupts; override with `--idle-poll-threshold` when running
-manually.
+Stop the server with SIGINT or SIGTERM after the client exits.

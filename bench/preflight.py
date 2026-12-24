@@ -1,7 +1,6 @@
 """Compare planned loads with the limits of the actual endpoint devices."""
 
 import dpdk_probe
-import grid
 
 FRAME = 65536
 
@@ -25,7 +24,7 @@ def native_requirements(point, client):
 def fabric_problem(point, info):
     if not info:
         return "no verbs FI_EP_MSG provider"
-    if point["threading"] == "shared" and info["threading"] != "FI_THREAD_SAFE":
+    if info["threading"] != "FI_THREAD_SAFE":
         return "shared scheduling requires FI_THREAD_SAFE"
     if info["max_msg_size"] < FRAME or "FI_ORDER_SAS" not in info["order"]:
         return "streams require ordered 64 KiB messages"
@@ -46,8 +45,6 @@ def fabric_problem(point, info):
 
 def endpoint_problem(point, host, client, local):
     if point["backend"] == "xdp":
-        if client and grid.binary_family(point, "client") != "xdp":
-            return None
         device = host["xdp"]
         if device["pmd"] != "mana":
             return "compatibility", "Native XDP currently requires a dedicated MANA VF"
@@ -66,16 +63,10 @@ def endpoint_problem(point, host, client, local):
             return "capacity", "XDP supports 120 connections per queue (128 sockets minus 8 listeners)"
         return None
     if point["backend"] == "dpdk":
-        if client and grid.binary_family(point, "client") != "dpdk":
-            return None
         device = host["dpdk"]
         if client and point["threads"] > 1 and device["pmd"] != "mana":
             return "compatibility", "Multi-queue DPDK clients require NetVSC/MANA reply steering"
         if device["pmd"] == "mana":
-            if point["poll_mode"] != "busy":
-                return "compatibility", "NetVSC 25.11 lacks per-queue RX interrupts. Use --flavor dpdk"
-            if point["threads"].bit_count() != 1:
-                return "compatibility", "NetVSC/MANA requires --threads to be a power of two"
             if point["threads"] > 1 and device["version"] != "25.11.3":
                 return "compatibility", "MANA multi-queue RSS requires DPDK 25.11.3. Use --threads 1"
         for resource, need, limit in (("queues", point["threads"], device["queues"]),
@@ -95,8 +86,6 @@ def endpoint_problem(point, host, client, local):
 
     mana = host.get("rdma", {}).get(device, {}).get("driver") == "mana"
     if mana and host.get("ibverbs_providers") == "61.0-2ubuntu3":
-        if backend == "rsocket":
-            return "compatibility", "MANA rsocket inline and control writes (youyuanwu/rust-rdma-io#116)"
         if (backend == "libfabric" and point["completion_mode"] == "fd"
                 and host.get("mana", {}).get("file") != "libmana-2e9811b6-rdmav59.so"):
             return "compatibility", "MANA idle CQ rearm (youyuanwu/rust-libfabric-io#3); see --mana-rearm-fix"
@@ -155,28 +144,18 @@ def endpoint_problem(point, host, client, local):
     return None
 
 
-def partition(points, hosts, local, paired=False):
-    def exclusion(point):
+def partition(points, hosts, local):
+    allowed, excluded = [], []
+    for point in points:
         if point["backend"] == "tcp":
-            return None
+            allowed.append(point)
+            continue
         for name, role in (("vm1", "server"), ("vm2", "client")):
             problem = endpoint_problem(point, hosts if local else hosts[name], role == "client", local)
             if problem:
                 kind, reason = problem
-                return dict(point=point, role=role, kind=kind, reason=reason)
-        return None
-
-    allowed, excluded = [], []
-    groups = grid.fd_pairs(points) if paired else ((p,) for p in points)
-    for group in groups:
-        problems = [exclusion(point) for point in group]
-        if not any(problems):
-            allowed.extend(group)
-            continue
-        for point, problem in zip(group, problems):
-            if problem is None:
-                other = next(item for item in problems if item)
-                problem = dict(point=point, role=other["role"], kind="pair",
-                               reason=f"matching {other['point']['flavor']} excluded: {other['reason']}")
-            excluded.append(problem)
+                excluded.append(dict(point=point, role=role, kind=kind, reason=reason))
+                break
+        else:
+            allowed.append(point)
     return allowed, excluded

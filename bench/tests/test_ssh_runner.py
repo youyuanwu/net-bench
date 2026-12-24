@@ -32,16 +32,16 @@ class SSHRunnerTests(unittest.TestCase):
         self.inventory = json.dumps({"_meta": {"hostvars": hosts}})
         self.measure = self.launcher()
         self.cfg, (self.point,) = grid.plan(cli.parser().parse_args(
-            ["collect", "--profile", "smoke", "--flavor", "rsocket"]))
+            ["collect", "--profile", "smoke", "--flavor", "rdma"]))
         self.executable("server", """
             echo "$@" >server.args
             trap 'echo "shutdown signal received; draining connections"; exit "$server_rc"' TERM
-            echo 'rsocket server listening on 192.0.2.1:50051 (stream-echo/rsocket, Blocking)'
+            echo 'v3 server listening on 192.0.2.1:50051 (stream-echo/read-ring, SharedFd)'
             while true; do sleep 0.02; done
         """)
         self.executable("client", """
             echo "$@" >client.args
-            echo '{"mode":"stream-echo","transport":"rsocket","completion_mode":"blocking",
+            echo '{"mode":"stream-echo","transport":"read-ring","completion_mode":"shared-fd","api_version":"v3",
                    "connections":1,"in_flight":1,"threads":1,"duration_secs":3,"payload_bytes":64,
                    "total_requests":30,"throughput_rps":10,"errors":0,"latency_us":{"p50":1,"p99":2},
                    "cpu_us_per_op":10,"peak_rss_kb":1024}'
@@ -69,7 +69,7 @@ class SSHRunnerTests(unittest.TestCase):
         for role, flag in (("server", "--bind"), ("client", "--connect")):
             args = (self.root / f"{role}.args").read_text()
             self.assertIn(f"{flag} 192.0.2.1:50051", args)
-            self.assertIn("--completion-mode blocking", args)
+            self.assertIn("--completion-mode shared-fd", args)
             self.assertNotIn("--api-version", args)
         self.assertIn("--duration 3", args)
         self.assertIn("--warmup 1", args)
@@ -83,9 +83,9 @@ class SSHRunnerTests(unittest.TestCase):
         self.run_point()
         self.assertIn("--connect 192.0.2.1:50051", (self.root / "client.args").read_text())
         _, points = grid.plan(cli.parser().parse_args(
-            ["collect", "--profile", "smoke", "--flavor", "tcp,dpdk,rdma,fabric,rsocket"]))
+            ["collect", "--profile", "smoke", "--flavor", "tcp,dpdk,rdma,fabric"]))
         self.assertEqual([ssh_runner.endpoint_address(p, "192.0.2.2", "192.0.2.1") for p in points],
-                         ["192.0.2.2:50051"] * 2 + ["192.0.2.1:50051"] * 3)
+                         ["192.0.2.2:50051"] * 2 + ["192.0.2.1:50051"] * 2)
 
     def test_valid_json_cannot_mask_either_endpoint_failing(self):
         for server, client in ((1, 0), (0, 2)):
@@ -94,51 +94,9 @@ class SSHRunnerTests(unittest.TestCase):
         self.assertFalse(list((self.root / "results").iterdir()))
         self.assertEqual(len(list(self.root.glob("failures/*/server.log"))), 2)
 
-    def test_dpdk_server_with_kernel_client_archives_and_checks_role_specific_binaries(self):
+    def test_dpdk_runs_the_installed_client_and_requires_its_hash(self):
         self.cfg, (self.point,) = grid.plan(cli.parser().parse_args(
-            ["collect", "--profile", "smoke", "--flavor", "dpdk-adaptive"]))
-        self.point.update(dpdk_ip="192.0.2.1", dpdk_gateway="192.0.2.254", dpdk_pmd="mlx5",
-                          dpdk_pci="c001:00:02.0", dpdk_mac="00:0d:3a:01:02:03", dpdk_cores="3")
-        supervisor = self.root / "bin/ssh_endpoint.py"
-        supervisor.write_text(ssh_runner.SUPERVISOR)
-        self.executable("server", """
-            echo "$@" >server.args
-            trap 'echo "shutdown signal received; draining connections"; exit 0' TERM
-            echo 'DPDK server listening on 192.0.2.1:50051 (mode=echo, transport=tcp)'
-            while true; do sleep 0.02; done
-        """, "dpdk")
-        self.executable("client", """
-            echo "$@" >client.args
-            echo '{"mode":"echo","transport":"tcp","connections":1,"in_flight":1,"threads":1,
-                   "duration_secs":3,"payload_bytes":64,"total_requests":30,"errors":0,
-                   "throughput_rps":10,"latency_us":{"p50":1,"p99":2},
-                   "cpu_us_per_op":10,"peak_rss_kb":1024}'
-        """)
-        self.measure = self.launcher("not-for-dpdk")
-        with patch.object(ssh_runner, "NIC_SUPERVISOR", [sys.executable, "-I", str(supervisor)]):
-            self.run_point()
-        server = (self.root / "server.args").read_text()
-        client = (self.root / "client.args").read_text()
-        self.assertIn("--cores 3 --poll-mode adaptive", server)
-        self.assertIn("--pci c001:00:02.0", server)
-        self.assertNotIn("--connections", server)
-        self.assertIn("--connect 192.0.2.1:50051 --mode echo --transport tcp", client)
-        self.assertNotIn("--poll-mode", client)
-        self.assertNotIn("--completion-mode", client)
-        collect.save(self.root / "plan.json", dict(settings=self.cfg, points=[self.point]))
-        env = {"vm1": {"sha256": {"dpdk-bench-server": "server"}},
-               "vm2": {"sha256": {"rdma-bench-client": "client"}}}
-        collect.save(self.root / "environment.json", env)
-        _, _, rows = report.comparison_input(self.root)
-        self.assertEqual(next(iter(rows.values()))["flavor"], "dpdk-adaptive")
-        env["vm1"]["sha256"] = {"rdma-bench-server": "wrong"}
-        collect.save(self.root / "environment.json", env)
-        with self.assertRaisesRegex(ValueError, "missing hash for dpdk-bench-server"):
-            report.comparison_input(self.root)
-
-    def test_dpdk_both_runs_the_installed_client_and_requires_its_hash(self):
-        self.cfg, (self.point,) = grid.plan(cli.parser().parse_args(
-            ["collect", "--profile", "smoke", "--flavor", "dpdk-both"]))
+            ["collect", "--profile", "smoke", "--flavor", "dpdk"]))
         self.point.update(dpdk_ip="192.0.2.1", dpdk_gateway="192.0.2.254", dpdk_pmd="mlx5",
                           dpdk_pci="c001:00:02.0", dpdk_mac="00:0d:3a:01:02:03", dpdk_cores="3",
                           dpdk_peer="192.0.2.2", client_dpdk_peer="192.0.2.1", client_dpdk_ip="192.0.2.2",
@@ -154,7 +112,7 @@ class SSHRunnerTests(unittest.TestCase):
         """, "dpdk")
         self.executable("client", """
             echo "$@" >client.args
-            echo '{"flavor":"dpdk-both","mode":"echo","transport":"tcp","connections":1,
+            echo '{"flavor":"dpdk","mode":"echo","transport":"tcp","connections":1,
                    "in_flight":1,"threads":1,"duration_secs":3,"payload_bytes":64,
                    "total_requests":30,"errors":0,"throughput_rps":10,"latency_us":{"p50":1,"p99":2},
                    "cpu_us_per_op":10,"peak_rss_kb":1024}'
@@ -168,7 +126,7 @@ class SSHRunnerTests(unittest.TestCase):
         self.assertEqual(flags["--cores"], "4")
         self.assertEqual(flags["--pci"], "c002:00:02.0")
         self.assertNotIn("--poll-mode", flags)
-        collect.save(self.root / "plan.json", dict(settings=self.cfg, points=[self.point]))
+        collect.save(self.root / "plan.json", dict(schema_version=2, settings=self.cfg, points=[self.point]))
         env = {"vm1": {"sha256": {"dpdk-bench-server": "server"}},
                "vm2": {"sha256": {"rdma-bench-client": "wrong"}}}
         collect.save(self.root / "environment.json", env)
@@ -182,18 +140,15 @@ class SSHRunnerTests(unittest.TestCase):
             self.measure(point, self.root)
         self.assertFalse((self.root / "server.args").exists())
 
-    def test_xdp_supervises_only_native_roles_and_rejects_route_drift(self):
-        _, (kernel, native) = grid.plan(cli.parser().parse_args(
-            ["collect", "--profile", "smoke", "--flavor", "xdp,xdp-both", "--rate", "500"]))
+    def test_xdp_supervises_both_roles_and_rejects_route_drift(self):
+        _, (native,) = grid.plan(cli.parser().parse_args(
+            ["collect", "--profile", "smoke", "--flavor", "xdp", "--rate", "500"]))
         address = "10.0.2.4:50051"
-        for point, peer in ((kernel, "kernel"), (native, "xdp")):
-            point.update(xdp_management_ip="10.0.1.4", xdp_ip="10.0.2.4", xdp_peer="10.0.2.5",
-                         xdp_mac="00:0d:3a:01:02:03", xdp_pci="7870:00:00.0", xdp_vf="ens1d1")
-            server = ssh_runner.endpoint_command(point, "server", address, None, "info")
-            self.assertIn("--xdp", server)
-            self.assertEqual(server[-6:], ["--interface", "ens1d1", "--bind", address, "--client", peer])
-        client = ssh_runner.endpoint_command(kernel, "client", address, None, "info")
-        self.assertEqual(client[:2], ["python3", "-c"])
+        native.update(xdp_management_ip="10.0.1.4", xdp_ip="10.0.2.4", xdp_peer="10.0.2.5",
+                      xdp_mac="00:0d:3a:01:02:03", xdp_pci="7870:00:00.0", xdp_vf="ens1d1")
+        server = ssh_runner.endpoint_command(native, "server", address, None, "info")
+        self.assertIn("--xdp", server)
+        self.assertEqual(server[-4:], ["--interface", "ens1d1", "--bind", address])
         native.update(client_xdp_management_ip="10.0.1.5", client_xdp_ip="10.0.2.5", client_xdp_peer="10.0.2.4",
                       client_xdp_mac="00:0d:3a:01:02:04", client_xdp_pci="7870:00:00.0", client_xdp_vf="ens2d1")
         client = ssh_runner.endpoint_command(native, "client", address, None, "info")
@@ -222,16 +177,20 @@ def xdp_handoff(*args):
         args = (self.root / "client.args").read_text().splitlines()
         self.assertEqual(json.loads(args[args.index("--mana-rss") + 1]), {"rss-indirection-table": [0, 1, 0, 1]})
 
-    def test_mana_handoff_is_server_only_and_separate_from_rdma_backport(self):
+    def test_mana_handoff_is_symmetric_and_separate_from_rdma_backport(self):
         _, (point,) = grid.plan(cli.parser().parse_args(["run", "--flavor", "dpdk"]))
         point.update(dpdk_pmd="mana", dpdk_management_ip="10.0.1.4", dpdk_peer="10.0.2.5",
                      dpdk_ip="10.0.2.4", dpdk_gateway="10.0.2.1", dpdk_mac="00:0d:3a:01:02:03",
-                     dpdk_pci="7870:00:00.0", dpdk_cores="0")
+                     dpdk_pci="7870:00:00.0", dpdk_cores="0",
+                     client_dpdk_pmd="mana", client_dpdk_management_ip="10.0.1.5", client_dpdk_peer="10.0.2.4",
+                     client_dpdk_ip="10.0.2.5", client_dpdk_gateway="10.0.2.1", client_dpdk_mac="00:0d:3a:01:02:04",
+                     client_dpdk_pci="7870:00:00.0", client_dpdk_cores="1")
         server, client = [ssh_runner.endpoint_args(point, role, "10.0.2.4:50051", "hash", "info")
                           for role in ("server", "client")]
         self.assertEqual(server[server.index("--dpdk"):server.index("--bind")],
                          ["--dpdk", "--mana-handoff", "10.0.1.4", "10.0.2.5"])
-        self.assertNotIn("--mana-handoff", client)
+        self.assertEqual(client[client.index("--dpdk"):client.index("--bind")],
+                         ["--dpdk", "--mana-handoff", "10.0.1.5", "10.0.2.4"])
         self.assertNotIn("--mana-rearm-fix", server + client)
 
         launch = ssh_runner.ansible_launcher("inventory", "10.0.2.4", None, "info")
@@ -271,7 +230,7 @@ def mana_handoff(*args):
         self.assertIn("supervisor interrupted", result.stderr)
 
     def test_ansible_debug_run_requires_shutdown_and_always_preserves_failure_logs(self):
-        self.cfg, (self.point,) = grid.plan(cli.parser().parse_args(["run", "--flavor", "rsocket"]))
+        self.cfg, (self.point,) = grid.plan(cli.parser().parse_args(["run", "--flavor", "rdma"]))
         self.measure = ssh_runner.ansible_launcher("inventory", "192.0.2.1", None, "debug")
         with patch.object(subprocess, "run") as playbook:
             def result(cmd, **kwargs):
@@ -346,7 +305,7 @@ def mana_handoff(*args):
             args = (self.root / f"{role}.args").read_text()
             self.assertIn(f"--device {device}", args)
             self.assertIn("--ring-queue-depth 43", args)
-            self.assertIn("--threading shared", args)
+            self.assertNotIn("--threading", args)
             self.assertNotIn("--cert", args)
             self.assertNotIn("--key", args)
             self.assertNotIn("--libfabric", args)

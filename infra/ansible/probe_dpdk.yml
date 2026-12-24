@@ -14,8 +14,7 @@
       - python3
       - -c
       - "{{ lookup('ansible.builtin.file', playbook_dir + '/../../bench/dpdk_probe.py') }}"
-      - "{{ 'xdp' if xdp_endpoint | default(false) | bool else
-            'device' if inventory_hostname == 'vm1' or dpdk_client | default(false) | bool else 'route' }}"
+      - "{{ 'xdp' if xdp_endpoint | default(false) | bool else 'device' }}"
       - "{{ management_ip }}"
       - "{{ data_ip }}"
       - "{{ data_mac }}"

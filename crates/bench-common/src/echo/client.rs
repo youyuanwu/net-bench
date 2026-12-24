@@ -178,7 +178,7 @@ fn merges_queue_histograms_with_one_process_sample() -> Result<(), Box<dyn std::
         send.send(Sample { hist, resources })?;
     }
     drop(send);
-    let row = serde_json::to_value(group.combine("dpdk-both", receive)?)?;
+    let row = serde_json::to_value(group.combine("dpdk", receive)?)?;
     assert_eq!(row["throughput_rps"], 5.0);
     assert_eq!(row["latency_us"]["p50"], 100.0);
     assert_eq!(row["latency_us"]["p99"], 800.0);

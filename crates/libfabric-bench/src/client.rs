@@ -1,5 +1,5 @@
 use clap::Parser;
-use libfabric_io_bench::{DRAIN, Options, Result, SETUP, Stream, drain, measure, run};
+use libfabric_io_bench::{DRAIN, Options, Result, SETUP, drain, measure, run};
 use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -59,10 +59,7 @@ fn main() -> Result {
         // even when the requested warmup is zero.
         timeout(SETUP, async {
             for stream in &mut streams {
-                match stream {
-                    Stream::Local(io) => preflight(io).await?,
-                    Stream::Shared(io) => preflight(io).await?,
-                }
+                preflight(stream).await?;
             }
             Result::Ok(())
         })

@@ -26,14 +26,7 @@ pub async fn measure(
     for stream in streams {
         let payload = payload.clone();
         let depth = opts.in_flight;
-        match stream {
-            Stream::Local(io) => {
-                tasks.spawn_local(stream_client_conn(io, payload, depth, start, end, rate))
-            }
-            Stream::Shared(io) => {
-                tasks.spawn(stream_client_conn(io, payload, depth, start, end, rate))
-            }
-        };
+        tasks.spawn(stream_client_conn(stream, payload, depth, start, end, rate));
     }
     let merged = merge_connections(tasks).await?;
     let measurement = Measurement::from_histogram(

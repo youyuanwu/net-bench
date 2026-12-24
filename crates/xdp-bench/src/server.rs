@@ -1,6 +1,6 @@
 use anyhow::{Result, ensure};
 use bench_common::echo::stream_echo_conn;
-use clap::{Parser, ValueEnum};
+use clap::Parser;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{io, net::SocketAddrV4};
 use tokio::{
@@ -11,12 +11,6 @@ use tokio_util::{compat::FuturesAsyncReadCompatExt, sync::CancellationToken};
 use xdp_net::{WorkerContext, tcp::TcpListener};
 use xdp_net_bench::{DeviceArgs, drain, log_stats, options};
 
-#[derive(Clone, Copy, ValueEnum)]
-enum Client {
-    Kernel,
-    Xdp,
-}
-
 #[derive(Parser)]
 #[command(about = "Native AF_XDP TCP echo server on a dedicated data interface")]
 struct Args {
@@ -24,8 +18,6 @@ struct Args {
     device: DeviceArgs,
     #[arg(long)]
     bind: SocketAddrV4,
-    #[arg(long, value_enum)]
-    client: Client,
 }
 
 fn main() -> Result<()> {
@@ -67,7 +59,7 @@ async fn serve(
             _ = stop.cancelled() => break,
             Some(done) = tasks.join_next(), if !tasks.is_empty() => done??,
             stream = listener.accept() => {
-                tasks.spawn_local(echo(stream?.compat(), args.client));
+                tasks.spawn_local(echo(stream?.compat()));
                 connections += 1;
             }
         }
@@ -84,37 +76,18 @@ async fn serve(
     Ok(())
 }
 
-async fn echo(mut stream: impl AsyncRead + AsyncWrite + Unpin, client: Client) -> io::Result<()> {
-    let result = match stream_echo_conn(&mut stream).await {
-        Ok(()) => stream.shutdown().await,
-        Err(e) => Err(e),
-    };
-    // The kernel client stops reading at cutoff, so even the final
-    // ACK-waiting flush can see a reset. The XDP client drains.
-    result.or_else(|e| match (client, e.kind()) {
-        (
-            Client::Kernel,
-            io::ErrorKind::NotConnected
-            | io::ErrorKind::ConnectionReset
-            | io::ErrorKind::BrokenPipe,
-        ) => {
-            eprintln!("XDP echo kernel peer disconnected: {e}");
-            Ok(())
-        }
-        _ => Err(e),
-    })
+async fn echo(mut stream: impl AsyncRead + AsyncWrite + Unpin) -> io::Result<()> {
+    stream_echo_conn(&mut stream).await?;
+    stream.shutdown().await
 }
 
 #[tokio::test]
-async fn only_kernel_peers_can_leave_replies_outstanding_at_cutoff() {
-    for client in [Client::Kernel, Client::Xdp] {
-        let (mut peer, server) = tokio::io::duplex(64);
-        peer.write_all(&[0; 64]).await.unwrap();
-        drop(peer);
-        let result = echo(server, client).await;
-        match client {
-            Client::Kernel => result.unwrap(),
-            Client::Xdp => assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe),
-        }
-    }
+async fn outstanding_replies_at_disconnect_fail_the_sample() {
+    let (mut peer, server) = tokio::io::duplex(64);
+    peer.write_all(&[0; 64]).await.unwrap();
+    drop(peer);
+    assert_eq!(
+        echo(server).await.unwrap_err().kind(),
+        io::ErrorKind::BrokenPipe
+    );
 }

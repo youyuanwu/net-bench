@@ -21,10 +21,9 @@ NIC_STARTUP = 60
 NIC_RECOVERY = 60
 
 
-def discover(inventory, families, client_families, mana_rearm_fix=False, rdma=True):
+def discover(inventory, families, mana_rearm_fix=False, rdma=True):
     with tempfile.TemporaryDirectory() as tmp:
         extra = {"bench_facts_dir": tmp, "bench_families": families, "bench_mana_fix": mana_rearm_fix,
-                 "bench_client_families": client_families, "dpdk_client": "dpdk" in client_families,
                  "bench_rdma": rdma}
         subprocess.run(["ansible-playbook", "-i", inventory, PLAYBOOKS / "bench_facts.yml",
                         "-e", json.dumps(extra)], check=True, timeout=120)
@@ -80,7 +79,7 @@ def endpoint_address(point, ip, rdma_ip):
 
 def client_budget(point):
     # The server stays up until the client's NIC has returned to Linux.
-    handoff = NIC_STARTUP + NIC_RECOVERY if grid.binary_family(point, "client") in grid.NIC_BACKENDS else 0
+    handoff = NIC_STARTUP + NIC_RECOVERY if point["backend"] in grid.NIC_BACKENDS else 0
     return grid.client_timeout(point) + handoff
 
 
@@ -88,7 +87,7 @@ def endpoint_args(point, role, address, mana_sha256, rust_log):
     serving = role == "server"
     limit = client_budget(point) + SERVER_GRACE if serving else grid.client_timeout(point)
     args = [role, str(limit), str(MIN_AVAILABLE_MB), "--rust-log", rust_log]
-    family = grid.binary_family(point, role)
+    family = grid.binary_family(point)
     if family in grid.NIC_BACKENDS:
         server = f"{family}_"
         prefix = server if serving else f"client_{family}_"
@@ -113,9 +112,7 @@ def endpoint_args(point, role, address, mana_sha256, rust_log):
             for key in ("pci", "mac", "gateway", "cores"):
                 args.extend(["--" + key, point[prefix + key]])
         if serving:
-            if family == "xdp":
-                return [*args, "--client", "xdp" if point["flavor"] == "xdp-both" else "kernel"]
-            return [*args, "--poll-mode", point["poll_mode"]]
+            return args
         return [*args, "--connect", address, "--connections", str(point["connections"]),
                 "--in-flight", str(point["in_flight"]), "--payload", str(point["payload"]),
                 *grid.client_args(point)]
@@ -133,7 +130,7 @@ def endpoint_args(point, role, address, mana_sha256, rust_log):
 
 def endpoint_command(point, role, address, mana_sha256, rust_log):
     args = endpoint_args(point, role, address, mana_sha256, rust_log)
-    if grid.binary_family(point, role) in grid.NIC_BACKENDS:
+    if point["backend"] in grid.NIC_BACKENDS:
         # Only the installed supervisor and endpoint run privileged, never inline
         # Python or a binary from the benchmark login's writable directory.
         return [*NIC_SUPERVISOR, *args]
@@ -216,7 +213,7 @@ def launcher(inventory, mana_sha256=None, rust_log="info"):
                         if client_run.poll() is None:
                             client_run.stdin.close()
                             try:
-                                client_run.wait(timeout=NIC_RECOVERY if grid.binary_family(point, "client") in grid.NIC_BACKENDS else 15)
+                                client_run.wait(timeout=NIC_RECOVERY if nic else 15)
                             except subprocess.TimeoutExpired:
                                 client_run.kill()
                                 client_run.wait()

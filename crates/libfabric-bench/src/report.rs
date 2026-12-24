@@ -1,4 +1,4 @@
-use crate::{Execution, Options};
+use crate::Options;
 use bench_common::Measurement;
 use serde::Serialize;
 
@@ -18,7 +18,7 @@ pub struct BenchResult {
     transport: String,
     connections: usize,
     threads: usize,
-    threading: Execution,
+    threading: &'static str,
     in_flight: usize,
     #[serde(flatten)]
     measurement: Measurement,
@@ -33,7 +33,7 @@ impl BenchResult {
             transport: opts.transport.clone(),
             connections: opts.connections,
             threads: opts.threads,
-            threading: opts.threading,
+            threading: "shared",
             in_flight: opts.in_flight,
             measurement,
         }
@@ -53,7 +53,7 @@ impl BenchResult {
         println!("Transport:    {}", self.transport);
         println!("Connections:  {}", self.connections);
         println!("Threads:      {}", self.threads);
-        println!("Threading:    {:?}", self.threading);
+        println!("Threading:    {}", self.threading);
         println!("In-flight:    {}", self.in_flight);
         self.measurement.print_text();
     }

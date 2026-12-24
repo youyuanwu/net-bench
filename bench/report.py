@@ -25,7 +25,7 @@ def read_sample(path, point, *, archived=True):
                     target_rps=point.get("target_rps"))
     if archived:
         expected.update(point)
-    elif point["flavor"] in ("dpdk-both", "xdp-both"):
+    elif point["backend"] in grid.NIC_BACKENDS:
         expected["flavor"] = point["flavor"]
     elif point["backend"] == "libfabric":
         expected.update(backend="libfabric", threading=point["threading"])
@@ -57,10 +57,27 @@ def exclusion(item):
             f"({item['role']}, {item['kind']}): {item['reason']}")
 
 
-def check_shortlist(path, expected):
+def load_key(point):
+    return tuple(point[k] for k in LOAD if k != "flavor")
+
+
+def path_key(point):
+    return point["workload"], point["payload"], point["threads"], point["flavor"]
+
+
+def legacy_shortlist(path, points, discovery):
+    groups = defaultdict(list)
+    for i, point in enumerate(points):
+        groups[path_key(point)].append(i)
+    selected = set()
+    for group in groups.values():
+        selected.update(sorted(group, key=lambda i: discovery[i]["throughput_rps"], reverse=True)[:2])
+    loads = {load_key(points[i]) for i in selected}
+    selected.update(i for i, p in enumerate(points) if p["flavor"] == "tcp" and load_key(p) in loads)
     indices = json.loads(path.read_text())
-    if indices != expected or any(type(i) is not int for i in indices):
+    if indices != sorted(selected) or any(type(i) is not int for i in indices):
         raise ValueError(f"{path}: shortlist does not match discovery results")
+    return selected
 
 
 def peak_table(rows):
@@ -68,17 +85,17 @@ def peak_table(rows):
     for row in rows:
         if row["stage"] != "confirmed":
             continue
-        key = grid.path_key(row)
+        key = path_key(row)
         if key not in peaks or row["throughput_rps"] > peaks[key]["throughput_rps"]:
             peaks[key] = row
         if row["flavor"] == "tcp":
-            tcp[grid.load_key(row)] = row["throughput_rps"]
+            tcp[load_key(row)] = row["throughput_rps"]
 
     lines = ["", "## Confirmed peaks", "",
              "| Workload | Bytes | Flavor | Connections | In-flight | Req/s | CPU us/op | p99 us | vs matched TCP |",
              "|---|---:|---|---:|---:|---:|---:|---:|---:|"]
     for row in peaks.values():
-        baseline = tcp.get(grid.load_key(row))
+        baseline = tcp.get(load_key(row))
         ratio = (f"{row['throughput_rps'] / baseline:.2f}x"
                  if baseline and row["flavor"] != "tcp" else "n/a")
         lines.append(f"| {row['workload']} | {row['payload']} | {row['flavor']} | {row['connections']} | "
@@ -131,8 +148,17 @@ def percent_change(current, baseline):
 
 
 def fd_metrics(points, rows):
-    for index, _ in enumerate(grid.fd_pairs(points)):
-        fd, shared = rows[2 * index:2 * index + 2]
+    names = {"read-ring": "rdma", "send-recv": "rdma-send", "credit-ring": "rdma-credit"}
+    if len(points) % 2:
+        raise ValueError("fd-compare requires complete FD/SharedFd pairs")
+    for index in range(0, len(points), 2):
+        base, other = points[index:index + 2]
+        name = names.get(base["transport"])
+        if (not name or base["backend"] != "rdma" or base.get("completion_mode") != "fd"
+                or base["flavor"] != name
+                or other != dict(base, flavor=name + "-shared-fd", completion_mode="shared-fd")):
+            raise ValueError(f"fd-compare requires matching FD/SharedFd loads at index {index}")
+        fd, shared = rows[index:index + 2]
         for metric, field in FD_CHANGES.items():
             shared[field] = percent_change(shared[metric], fd[metric])
 
@@ -153,7 +179,7 @@ def rxe_metrics(row, samples):
 
 def native_changes(points, rows):
     def key(point):
-        return grid.load_key(point), point["transport"], point["completion_mode"]
+        return load_key(point), point["transport"], point["completion_mode"]
 
     native = {key(p): row["throughput_rps"] for p, row in zip(points, rows) if p["backend"] == "rdma"}
     for point, row in zip(points, rows):
@@ -163,6 +189,8 @@ def native_changes(points, rows):
 
 def summarize(directory, *, compare_rates=False):
     plan = json.loads((directory / "plan.json").read_text())
+    if plan.get("schema_version", 1) not in (1, 2):
+        raise ValueError(f"{directory}: unsupported benchmark plan version")
     settings = plan["settings"]
     points = plan["points"]
     staged = settings.get("sampling") == "two-stage"
@@ -180,9 +208,7 @@ def summarize(directory, *, compare_rates=False):
             raise ValueError("two-stage reports require at least two samples per confirmed load")
         discovery = [read_sample(directory / "results" / f"{i:05d}-1.json", point)
                      for i, point in enumerate(points)]
-        indices = grid.shortlist(points, [sample["throughput_rps"] for sample in discovery])
-        check_shortlist(directory / "shortlist.json", indices)
-        selected = set(indices)
+        selected = legacy_shortlist(directory / "shortlist.json", points, discovery)
     rows = []
     for index, point in enumerate(points):
         if point["threads"] != settings["threads"]:
@@ -215,6 +241,15 @@ def summarize(directory, *, compare_rates=False):
     return plan, rows
 
 
+def archived_family(plan, point, role):
+    if plan.get("schema_version", 1) == 1:
+        if point["backend"] == "rsocket":
+            return "rdma"
+        if role == "client" and point["backend"] in grid.NIC_BACKENDS and not point["flavor"].endswith("-both"):
+            return "rdma"
+    return grid.binary_family(point)
+
+
 def comparison_input(directory):
     plan, rows = summarize(directory, compare_rates=True)
     settings = plan["settings"]
@@ -226,7 +261,7 @@ def comparison_input(directory):
     if runner == "local" and not isinstance(settings.get("rust_log"), str):
         raise ValueError(f"{directory}: local archive has no recorded RUST_LOG filter for comparison")
     for name, role in (("vm1", "server"), ("vm2", "client")):
-        families = {grid.binary_family(point, role) for point in plan["points"]}
+        families = {archived_family(plan, point, role) for point in plan["points"]}
         host = env if runner == "local" else env.get(name)
         if not isinstance(host, dict) or not isinstance(host.get("sha256"), dict):
             raise ValueError(f"{directory}: missing {role} environment or hashes")
@@ -238,7 +273,7 @@ def comparison_input(directory):
     context = (runner, settings.get("mana_rearm_fix", False), settings.get("rust_log", "info"), env)
     indexed = {}
     for point, row in zip(plan["points"], rows, strict=True):
-        key = tuple(sorted(point.items()))
+        key = archived_family(plan, point, "client"), tuple(sorted(point.items()))
         if key in indexed:
             raise ValueError(f"{directory}: duplicate load in plan")
         indexed[key] = row
@@ -322,18 +357,24 @@ def generate(directory):
              f"median of {settings['repeats']} run(s). CPU and RSS are client-side.", "",
              "Revisions: " + ", ".join(f"{k} `{v}`" for k, v in plan["revisions"].items())]
     if any(p["backend"] == "dpdk" for p in points):
-        lines.extend(["", "DPDK flavors use a DPDK TCP server. `dpdk-both` also uses DPDK on the client; "
-                      "other DPDK flavors use the kernel TCP client. Each DPDK worker owns one hardware queue."])
+        pairing = ("DPDK runs on both hosts." if plan.get("schema_version") == 2 else
+                   "Only `dpdk-both` uses DPDK on both hosts; other DPDK flavors use the kernel TCP client.")
+        lines.extend(["", f"{pairing} Each DPDK worker owns one hardware queue."])
     if any(p["backend"] == "xdp" for p in points):
         cores = settings.get("xdp_cores")
         placement = f"CPU IDs in queue order: `{cores}`." if cores else "Linux schedules the workers."
+        pairing = ("AF_XDP runs on both hosts." if plan.get("schema_version") == 2 else
+                   "`xdp` uses the kernel TCP client; `xdp-both` uses AF_XDP on both hosts.")
         lines.extend(["", f"XDP uses native attachment, AF_XDP copy mode and {settings['threads']} busy-polling "
-                      f"queue(s) per XDP endpoint. {placement} "
-                      "`xdp` uses the kernel TCP client; `xdp-both` uses AF_XDP on both hosts."])
+                      f"queue(s) per XDP endpoint. {placement} {pairing}"])
+    if any(p["backend"] == "rdma" for p in points):
+        modes = dict.fromkeys(f"`{p['flavor']}`: {p['completion_mode']}" for p in points if p["backend"] == "rdma")
+        lines.extend(["", "Native RDMA completion: " + ", ".join(modes) + "."])
     if settings.get("split_networks"):
-        lines.extend(["", "The server inventory specifies different addresses for RDMA, libfabric "
-                      "and rsocket (`rdma_ip`) versus TCP, DPDK and XDP (`data_ip`)."])
-    if settings.get("mana_rearm_fix") and any(p["backend"] in grid.RDMA_BACKENDS for p in points):
+        lines.extend(["", "The server inventory specifies different addresses for RDMA transports "
+                      "(`rdma_ip`) versus TCP, DPDK and XDP (`data_ip`)."])
+    if settings.get("mana_rearm_fix") and any(p["backend"] in grid.RDMA_BACKENDS or p["backend"] == "rsocket"
+                                              for p in points):
         lines.extend(["", "RDMA endpoints used the private MANA CQ rearm backport "
                       "(`2e9811b6`), not the system provider."])
     if settings.get("native_ring_sizing") == "adaptive":
