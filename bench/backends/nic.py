@@ -59,7 +59,6 @@ class NicBackend(Backend):
 
 class Dpdk(NicBackend):
     family = "dpdk"
-    ready_prefix = "DPDK "
 
     def plan(self, flavor: Flavor, load: Load, settings: Settings) -> BenchmarkPoint:
         if load.threads.bit_count() != 1:
@@ -94,7 +93,6 @@ class Dpdk(NicBackend):
 
 class Xdp(NicBackend):
     family = "xdp"
-    ready_prefix = "XDP "
 
     def plan(self, flavor: Flavor, load: Load, settings: Settings) -> BenchmarkPoint:
         return replace(super().plan(flavor, load, settings), xdp_cores=settings.xdp_cores)

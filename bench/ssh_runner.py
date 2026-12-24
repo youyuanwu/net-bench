@@ -6,8 +6,8 @@ from pathlib import Path
 import shlex
 import subprocess
 import tempfile
-import time
 
+import lifecycle
 from backends import adapter
 from backends.base import server_address
 from model import BenchmarkPoint, Role
@@ -78,15 +78,6 @@ def endpoint_command(point, role, address, mana_sha256, rust_log):
     return ["python3", "-c", SUPERVISOR, *args]
 
 
-def ready_message(address, point):
-    return f"{adapter(point).ready_prefix}server listening on {address} "
-
-
-def check_shutdown(log, drains):
-    if not drains and "shutdown signal received; draining connections" not in log.read_text():
-        raise RuntimeError("missing graceful server shutdown")
-
-
 def launcher(inventory, mana_sha256=None, rust_log="info"):
     result = subprocess.run(["ansible-inventory", "-i", inventory, "--list"],
                             text=True, stdout=subprocess.PIPE, check=True, timeout=30)
@@ -111,17 +102,11 @@ def launcher(inventory, mana_sha256=None, rust_log="info"):
             return shlex.join(endpoint_command(point, role, address, mana_sha256, rust_log))
 
         log = directory / "server.log"
-        with log.open("w") as stderr, subprocess.Popen(
-                [*server, command("server")], stdin=subprocess.PIPE, stdout=stderr, stderr=stderr) as proc:
+        events = directory / "server.events.log"
+        with log.open("w") as stderr, events.open("w") as stdout, subprocess.Popen(
+                [*server, command("server")], stdin=subprocess.PIPE, stdout=stdout, stderr=stderr) as proc:
             try:
-                deadline = time.monotonic() + (NIC_STARTUP if nic else 20)
-                ready = ready_message(address, point)
-                while ready not in log.read_text():
-                    if proc.poll() is not None:
-                        raise RuntimeError(f"server exited before listening ({proc.returncode})")
-                    if time.monotonic() >= deadline:
-                        raise RuntimeError("server startup timed out")
-                    time.sleep(0.05)
+                lifecycle.wait_ready(proc, events, point.flavor.backend, address, NIC_STARTUP if nic else 20)
                 with (directory / "bench-client.json").open("w") as output, \
                         (directory / "client.log").open("w") as errors, \
                         subprocess.Popen([*client, command("client")], stdin=subprocess.PIPE,
@@ -153,6 +138,6 @@ def launcher(inventory, mana_sha256=None, rust_log="info"):
                         raise RuntimeError("SSH server shutdown timed out") from None
         if proc.returncode or client_run.returncode:
             raise RuntimeError(f"server exit {proc.returncode}, client exit {client_run.returncode}")
-        check_shutdown(log, backend.drains)
+        lifecycle.check_shutdown(events)
 
     return measure

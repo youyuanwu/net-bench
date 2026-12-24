@@ -27,7 +27,6 @@ class Backend:
     uses_rdma = False
     privileged = False
     drains = False
-    ready_prefix = ""
 
     def supports(self, flavor: Flavor, workload: str) -> bool:
         return workload == "echo"

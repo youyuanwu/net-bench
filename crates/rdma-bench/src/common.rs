@@ -1,21 +1,69 @@
-//! Shared plumbing for the protocol benchmark modes (`grpc`, `h1`).
-//!
-//! Holds the option bundles the client/server binaries build from their CLI
-//! args and hand to the per-protocol modules, plus the connection-retry helper.
+//! Shared endpoint options and connection setup for TCP and native RDMA.
 
+use crate::streams::{self, PollMode};
+use bench_common::{Measurement, Report};
+use rdma_io::v3::stream::DEFAULT_RING_MAX_MESSAGE_SIZE;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
-/// Client-side run parameters shared by all gRPC/HTTP benchmark modes.
-///
-/// The binary builds this once from its CLI `Args` (after selecting and
-/// constructing the RDMA transport) and passes it to the per-protocol client
-/// runners, mirroring how `echo` takes explicit parameters instead of the
-/// binary-local `Args` struct.
+pub type BenchResult = bench_common::BenchResult<PollMode>;
+
+#[derive(clap::Args)]
+pub struct EndpointArgs {
+    #[arg(long, default_value = "rh2", value_parser = ["rh2", "tcp", "rh1", "tcp1", "echo", "stream-echo"])]
+    pub mode: String,
+    /// V3: shared-fd (default), fd. Stream echo also supports busy-poll.
+    #[arg(long, value_enum)]
+    pub completion_mode: Option<PollMode>,
+    #[arg(long, default_value = "send-recv", value_parser = ["tcp", "send-recv", "read-ring", "credit-ring"])]
+    pub transport: String,
+    #[arg(long, default_value_t = 2)]
+    pub connections: usize,
+    /// Pipeline depth per connection. Match both peers for SEND/RECV.
+    #[arg(long, default_value_t = 1)]
+    pub in_flight: usize,
+    #[arg(long, default_value_t = 64)]
+    pub payload: usize,
+    #[arg(long, default_value_t = DEFAULT_RING_MAX_MESSAGE_SIZE)]
+    ring_max_msg: usize,
+    /// Read-ring pipeline (43) or credit-ring window (7).
+    #[arg(long, default_value_t = 0)]
+    ring_queue_depth: usize,
+    #[arg(long, default_value = "build/certs/cert.pem")]
+    pub cert: PathBuf,
+    #[arg(long, default_value = "build/certs/key.pem")]
+    pub key: PathBuf,
+}
+
+impl EndpointArgs {
+    pub fn runtime(
+        &self,
+        threads: usize,
+    ) -> Result<tokio::runtime::Runtime, Box<dyn std::error::Error>> {
+        streams::validate(
+            &self.mode,
+            &self.transport,
+            self.ring_max_msg,
+            self.ring_queue_depth,
+            self.completion_mode,
+        )?;
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(std::io::stderr)
+            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+            .init();
+        let mut builder = tokio::runtime::Builder::new_multi_thread();
+        if threads > 0 {
+            builder.worker_threads(threads);
+        }
+        Ok(builder.enable_all().build()?)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ClientOpts {
-    pub completion_mode: crate::streams::PollMode,
+    pub completion_mode: PollMode,
     pub connect: SocketAddr,
     pub connections: usize,
     pub threads: usize,
@@ -26,13 +74,31 @@ pub struct ClientOpts {
     pub duration: u64,
     /// Payload size in bytes; the runner builds the request body from this.
     pub payload: usize,
-    /// Open-loop target request rate (req/s) split across `connections`; `None`
-    /// runs the default closed-loop saturation load. Used by the `rh1`/`tcp1`
-    /// HTTP/1.1 clients (and threaded to `echo` via explicit args).
     pub target_rps: Option<u64>,
     pub cert: PathBuf,
     pub key: PathBuf,
-    pub report: String,
+    pub report: Report,
+}
+
+impl ClientOpts {
+    pub fn result(
+        &self,
+        mode: &str,
+        transport: &str,
+        depth: usize,
+        measurement: Measurement,
+    ) -> BenchResult {
+        let backend = if transport == "tcp" { "tcp" } else { "rdma" };
+        BenchResult::new(
+            backend,
+            mode,
+            transport,
+            self.connections,
+            self.threads,
+            depth,
+            measurement,
+        )
+    }
 }
 
 /// Server-side run parameters shared by all gRPC/HTTP benchmark modes.
@@ -41,7 +107,7 @@ pub struct ServerOpts {
     pub bind: SocketAddr,
     pub connections: usize,
     pub payload: usize,
-    pub completion_mode: crate::streams::PollMode,
+    pub completion_mode: PollMode,
     pub cert: PathBuf,
     pub key: PathBuf,
 }

@@ -214,7 +214,7 @@ class OfferedRateTests(unittest.TestCase):
 
     def test_target_and_open_loop_metrics_are_required_before_archiving(self):
         _, (point,) = plan("--profile", "smoke", "--flavor", "tcp", "--rate", "100")
-        data = dict(point.archive(), payload_bytes=64, duration_secs=3, errors=0, total_requests=300,
+        data = dict(point.archive(), result_version=1, payload_bytes=64, duration_secs=3, errors=0, total_requests=300,
                     throughput_rps=100, cpu_seconds=0.3, cpu_us_per_op=1000, peak_rss_kb=1024,
                     latency_us=dict(p50=1, p99=2, p999=3))
         with tempfile.TemporaryDirectory() as tmp:
@@ -291,7 +291,7 @@ class LegacyFdReportTests(unittest.TestCase):
             rate, cost = [(100, 4), (50, 2), (110, 8), (120, 1), (150, 3), (300, 5)][len(calls)]
             calls.append(point.flavor.completion)
             collect.save(work / "bench-client.json", dict(
-                point.archive(), payload_bytes=64, duration_secs=3, total_requests=rate * 3, throughput_rps=rate,
+                point.archive(), result_version=1, payload_bytes=64, duration_secs=3, total_requests=rate * 3, throughput_rps=rate,
                 errors=0, latency_us=dict(p50=1, p99=2), cpu_us_per_op=cost, peak_rss_kb=1024))
 
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
@@ -635,7 +635,7 @@ class BaselineTests(unittest.TestCase):
         def measure(point, work):
             rate = next(rates[point.load.connections])
             collect.save(work / "bench-client.json", dict(
-                point.archive(), payload_bytes=64, duration_secs=3, errors=0, total_requests=rate * 3,
+                point.archive(), result_version=1, payload_bytes=64, duration_secs=3, errors=0, total_requests=rate * 3,
                 throughput_rps=rate, latency_us=dict(p50=1, p99=rate, p999=rate),
                 cpu_seconds=0.003, cpu_us_per_op=1000 / rate, peak_rss_kb=1024))
 
@@ -762,6 +762,26 @@ class BaselineTests(unittest.TestCase):
 
 
 class ArchiveTests(unittest.TestCase):
+    def test_new_results_require_version_and_backend_but_old_archives_remain_readable(self):
+        _, (point,) = plan("--profile", "smoke", "--flavor", "tcp")
+        record = point.archive()
+        data = dict(record, payload_bytes=64, duration_secs=3, errors=0, total_requests=30,
+                    throughput_rps=10, cpu_us_per_op=1, peak_rss_kb=1024, latency_us=dict(p50=1, p99=2))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "sample.json"
+            collect.save(path, data)
+            self.assertEqual(report.read_sample(path, record), data)
+            with self.assertRaisesRegex(ValueError, "result_version"):
+                report.read_sample(path, record, archived=False)
+            for version in (True, 2):
+                collect.save(path, dict(data, result_version=version))
+                with self.assertRaisesRegex(ValueError, "result_version"):
+                    report.read_sample(path, record)
+            del data["backend"]
+            collect.save(path, dict(data, result_version=1))
+            with self.assertRaisesRegex(ValueError, "backend"):
+                report.read_sample(path, record, archived=False)
+
     def test_rxe_changes_match_native_mode_and_load_and_total_the_counters(self):
         settings, points = plan("--local", "--profile", "smoke", "--repeats", "3",
                                 "--flavor", "fabric-credit-busy,rdma-credit,rdma-credit-busy,"
@@ -830,7 +850,7 @@ class ArchiveTests(unittest.TestCase):
             (root / "results").mkdir()
 
             def measure(p, work):
-                collect.save(work / "bench-client.json", dict(p.archive(), threading="local", errors=0,
+                collect.save(work / "bench-client.json", dict(p.archive(), result_version=1, threading="local", errors=0,
                              payload_bytes=p.load.payload, duration_secs=p.load.duration))
 
             with self.assertRaisesRegex(RuntimeError, "threading"):

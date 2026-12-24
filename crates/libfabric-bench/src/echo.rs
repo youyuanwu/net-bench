@@ -37,7 +37,18 @@ pub async fn measure(
         target_rps,
         sampler.await??,
     );
-    Ok(BenchResult::new(opts, measurement))
+    let mut result = BenchResult::new(
+        "libfabric",
+        &opts.mode,
+        &opts.transport,
+        opts.connections,
+        opts.threads,
+        opts.in_flight,
+        measurement,
+    );
+    result.completion_mode = Some(opts.completion_mode);
+    result.threading = Some("shared");
+    Ok(result)
 }
 
 pub async fn stream_echo_conn(stream: impl AsyncRead + AsyncWrite + Unpin) -> Result {

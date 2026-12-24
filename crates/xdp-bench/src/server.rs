@@ -25,16 +25,14 @@ fn main() -> Result<()> {
     ensure!(args.bind.port() != 0, "--bind requires a nonzero port");
     let stop = CancellationToken::new();
     let signal = stop.clone();
-    ctrlc::set_handler(move || {
-        eprintln!("shutdown signal received; draining connections");
-        signal.cancel();
-    })?;
+    ctrlc::set_handler(move || signal.cancel())?;
     let remaining = AtomicUsize::new(args.device.queues as usize);
     let stats = args
         .device
         .app(*args.bind.ip())?
         .run_with_stats(|worker| serve(worker, &args, &remaining, stop.clone()))?;
     log_stats(&stats);
+    bench_common::lifecycle::shutdown()?;
     Ok(())
 }
 
@@ -49,10 +47,7 @@ async fn serve(
     let mut tasks = JoinSet::new();
     let mut connections = 0u64;
     if remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
-        eprintln!(
-            "XDP server listening on {} (mode=echo, transport=tcp)",
-            args.bind
-        );
+        bench_common::lifecycle::ready("xdp", args.bind)?;
     }
     loop {
         tokio::select! {

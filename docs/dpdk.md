@@ -94,7 +94,7 @@ Set `DATA_IP` to the local private secondary address on each host and
 ./dpdk-bench-server --bind "$DATA_IP:50051" --gateway 10.0.2.1 \
     --pci "$DATA_PCI" --mac "$DATA_MAC" --cores 0
 
-# vm2, after the server reports that all queues are listening
+# vm2, after the server emits the ready event for all queues
 ./dpdk-bench-client --bind "$DATA_IP" --gateway 10.0.2.1 \
     --pci "$DATA_PCI" --mac "$DATA_MAC" --cores 0 \
     --connect "$SERVER_IP:50051" --connections 1 --payload 64 --in-flight 1 \

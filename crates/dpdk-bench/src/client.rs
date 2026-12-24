@@ -1,4 +1,4 @@
-use bench_common::echo::client::{Group, Load, Report, Sample};
+use bench_common::echo::client::{Group, Load, Sample};
 use clap::Parser;
 use dpdk_net::api::Errno;
 use dpdk_net::api::rte::eth::{EthDev, RSS_KEY_40, rss_hf};
@@ -22,8 +22,6 @@ struct Args {
     bind: Ipv4Addr,
     #[command(flatten)]
     load: Load,
-    #[arg(long, value_enum, default_value = "text")]
-    report: Report,
 }
 
 async fn measure(handle: &ReactorHandle, group: &Group, queue: u16) -> dpdk_net::Result<Sample> {
@@ -92,13 +90,7 @@ fn mana_tcp_rss(vf: u16) -> RssProfile {
 fn main() -> dpdk_net::Result<()> {
     let args = Args::parse();
     let workers = args.device.cores.len();
-    let peer = *args.load.connect.ip();
-    if args.load.connect.port() == 0
-        || peer == args.bind
-        || peer.octets()[..3] != args.bind.octets()[..3]
-    {
-        return Err("--connect requires a distinct peer on the data /24 and a nonzero port".into());
-    }
+    args.load.validate_peer(args.bind)?;
     let port = args.device.init(args.bind)?;
     let vf = port.vf;
     let mut app = DpdkApp::new()
@@ -128,7 +120,9 @@ fn main() -> dpdk_net::Result<()> {
             send.send(sample).expect("client collector dropped");
         }
     });
-    group.combine("dpdk", receive)?.print(args.report)?;
+    group
+        .combine("dpdk", receive)?
+        .print(group.load.client.report)?;
     Ok(())
 }
 
@@ -192,7 +186,7 @@ fn ring_client_measures_pipelined_echo() -> dpdk_net::Result<()> {
         payload: 64.try_into()?,
         warmup: 0,
         duration: 1.try_into()?,
-        target_rps: None,
+        client: bench_common::ClientArgs::default(),
     };
     let group = Arc::new(Group::new(load, 1));
     let shared = group.clone();

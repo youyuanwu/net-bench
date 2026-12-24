@@ -37,14 +37,16 @@ class SSHRunnerTests(unittest.TestCase):
             ["collect", "--profile", "smoke", "--flavor", "rdma"]))
         self.executable("server", """
             echo "$@" >server.args
-            trap 'echo "shutdown signal received; draining connections"; exit "$server_rc"' TERM
-            echo 'v3 server listening on 192.0.2.1:50051 (stream-echo/read-ring, SharedFd)'
+            stop() { echo '{"event":"shutdown","status":"ok"}'; exit "$server_rc"; }
+            trap stop TERM
+            echo '{"event":"ready","backend":"rdma","address":"192.0.2.1:50051"}'
             while true; do sleep 0.02; done
         """)
         self.executable("client", """
             echo "$@" >client.args
             echo "$RUST_LOG" >&2
-            echo '{"mode":"stream-echo","transport":"read-ring","completion_mode":"shared-fd","api_version":"v3",
+            echo '{"result_version":1,"backend":"rdma","mode":"stream-echo","transport":"read-ring",
+                   "completion_mode":"shared-fd","api_version":"v3",
                    "connections":1,"in_flight":1,"threads":1,"duration_secs":3,"payload_bytes":64,
                    "total_requests":30,"throughput_rps":10,"errors":0,"latency_us":{"p50":1,"p99":2},
                    "cpu_us_per_op":10,"peak_rss_kb":1024}'
@@ -78,6 +80,20 @@ class SSHRunnerTests(unittest.TestCase):
         self.assertIn("--warmup 1", args)
         self.assertTrue((self.root / "results/00000-1.json").exists())
 
+    def test_readiness_requires_expected_backend_and_address_on_stdout(self):
+        self.executable("server", """
+            trap 'exit 0' TERM
+            echo 'v3 server listening on 192.0.2.1:50051 (stream-echo/read-ring, SharedFd)' >&2
+            echo "$event"
+            while true; do sleep 0.02; done
+        """)
+        for backend, address in (("tcp", "192.0.2.1:50051"), ("rdma", "192.0.2.1:50052"),
+                                 ("rdma", "192.0.2.2:50051")):
+            event = json.dumps(dict(event="ready", backend=backend, address=address))
+            with patch.dict(os.environ, event=event), self.assertRaisesRegex(RuntimeError, "expected .*server"):
+                self.run_point()
+            self.assertFalse((self.root / "client.args").exists())
+
     def test_split_networks_use_primary_for_rdma_and_secondary_for_tcp(self):
         hosts = json.loads(self.inventory)
         hosts["_meta"]["hostvars"]["vm1"].update(data_ip="192.0.2.2", rdma_ip="192.0.2.1")
@@ -108,13 +124,14 @@ class SSHRunnerTests(unittest.TestCase):
         supervisor = self.root / "bin/ssh_endpoint.py"
         supervisor.write_text(ssh_runner.SUPERVISOR)
         self.executable("server", """
-            trap 'echo "shutdown signal received; draining connections"; exit 0' TERM
-            echo 'DPDK server listening on 192.0.2.1:50051 (mode=echo, transport=tcp)'
+            stop() { echo '{"event":"shutdown","status":"ok"}'; exit 0; }
+            trap stop TERM
+            echo '{"event":"ready","backend":"dpdk","address":"192.0.2.1:50051"}'
             while true; do sleep 0.02; done
         """, "dpdk")
         self.executable("client", """
             echo "$@" >client.args
-            echo '{"flavor":"dpdk","mode":"echo","transport":"tcp","connections":1,
+            echo '{"result_version":1,"backend":"dpdk","flavor":"dpdk","mode":"echo","transport":"tcp","connections":1,
                    "in_flight":1,"threads":1,"duration_secs":3,"payload_bytes":64,
                    "total_requests":30,"errors":0,"throughput_rps":10,"latency_us":{"p50":1,"p99":2},
                    "cpu_us_per_op":10,"peak_rss_kb":1024}'
@@ -231,14 +248,14 @@ def handoff(*args):
         self.measure = self.launcher(rust_log=self.cfg.rust_log)
         self.executable("server", """
             trap 'echo "$marker"; exit 0' TERM
-            echo 'v3 server listening on 192.0.2.1:50051 (stream-echo/read-ring, SharedFd)'
+            echo '{"event":"ready","backend":"rdma","address":"192.0.2.1:50051"}'
             while true; do sleep 0.02; done
         """)
         with patch.dict(os.environ, marker=""), self.assertRaisesRegex(RuntimeError, "missing graceful server shutdown"):
             self.run_point()
         self.assertFalse(list((self.root / "results").iterdir()))
         self.assertEqual(next(self.root.glob("failures/*/client.log")).read_text().strip(), "debug")
-        with patch.dict(os.environ, marker="shutdown signal received; draining connections"):
+        with patch.dict(os.environ, marker='{"event":"shutdown","status":"ok"}'):
             self.run_point()
         self.assertFalse((self.root / "logs").exists())
         self.assertTrue((self.root / "results/00000-1.json").is_file())
@@ -265,15 +282,16 @@ def handoff(*args):
         self.executable("server", """
             echo "$@" >server.args
             trap 'exit 9' TERM
-            echo 'libfabric server listening on 192.0.2.1:50051 (stream-echo/read-ring)'
+            echo '{"event":"ready","backend":"libfabric","address":"192.0.2.1:50051"}'
             while [ ! -e client.args ]; do sleep 0.01; done
             sleep 0.1
+            echo '{"event":"shutdown","status":"ok"}'
             exit "$server_rc"
         """, "libfabric")
         self.executable("client", """
             echo "$@" >client.args
             echo "$FI_MR_CACHE_MONITOR" >monitor
-            echo '{"mode":"stream-echo","backend":"libfabric","transport":"read-ring",
+            echo '{"result_version":1,"mode":"stream-echo","backend":"libfabric","transport":"read-ring",
                    "completion_mode":"fd","connections":1,"in_flight":1,"threads":1,
                    "duration_secs":3,"payload_bytes":64,"total_requests":30,"threading":"shared",
                    "cpu_us_per_op":10,"peak_rss_kb":1024,
@@ -318,6 +336,12 @@ def handoff(*args):
                     self.assertEqual((self.root / f"{role}.driver").read_text().strip(), expected)
             _, (tcp,) = grid.plan(cli.parser().parse_args(
                 ["collect", "--profile", "smoke", "--flavor", "tcp"]))
+            self.executable("server", """
+                stop() { echo '{"event":"shutdown","status":"ok"}'; exit 0; }
+                trap stop TERM
+                echo '{"event":"ready","backend":"tcp","address":"192.0.2.1:50051"}'
+                while true; do sleep 0.02; done
+            """)
             selected(tcp, self.root)
             for role in ("server", "client"):
                 self.assertEqual((self.root / f"{role}.driver").read_text().strip(), "")
@@ -334,7 +358,7 @@ def handoff(*args):
     def test_failed_libfabric_client_cancels_waiting_server(self):
         self.libfabric_endpoints()
         self.executable("server", """
-            echo 'libfabric server listening on 192.0.2.1:50051 (stream-echo/read-ring)'
+            echo '{"event":"ready","backend":"libfabric","address":"192.0.2.1:50051"}'
             echo $$ >server.pid
             exec sleep 30
         """, "libfabric")

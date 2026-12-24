@@ -947,7 +947,6 @@ dependencies = [
  "clap",
  "libfabric-io",
  "serde",
- "serde_json",
  "tokio",
 ]
 
@@ -1395,7 +1394,6 @@ dependencies = [
  "rdma-io",
  "rdma-io-tonic",
  "serde",
- "serde_json",
  "tokio",
  "tokio-openssl",
  "tokio-util",

@@ -23,10 +23,7 @@ fn main() -> dpdk_net::Result<()> {
     }
     let stop = CancellationToken::new();
     let signal = stop.clone();
-    ctrlc::set_handler(move || {
-        eprintln!("shutdown signal received; draining connections");
-        signal.cancel();
-    })?;
+    ctrlc::set_handler(move || signal.cancel())?;
     let port = args.device.init(*args.bind.ip())?;
     let remaining = Arc::new(AtomicUsize::new(args.device.cores.len()));
     let vf = port.vf;
@@ -51,5 +48,6 @@ fn main() -> dpdk_net::Result<()> {
                 }
             }
         });
+    bench_common::lifecycle::shutdown()?;
     Ok(())
 }

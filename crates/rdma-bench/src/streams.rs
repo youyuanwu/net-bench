@@ -375,7 +375,7 @@ async fn client<S, Fut>(
     mode: &str,
     transport: &str,
     protocols: &Protocols,
-) -> BenchResult<crate::report::BenchResult>
+) -> BenchResult<crate::common::BenchResult>
 where
     Fut: Future<Output = rdma_io::Result<S>> + Send,
     S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
@@ -482,7 +482,7 @@ pub async fn run_stream_client(opts: &ClientOpts, mode: &str, transport: &str) -
     print_result(report, opts)
 }
 
-fn print_result(mut report: crate::report::BenchResult, opts: &ClientOpts) -> BenchResult {
+fn print_result(mut report: crate::common::BenchResult, opts: &ClientOpts) -> BenchResult {
     report.completion_mode = Some(opts.completion_mode);
     let measured = &report.measurement;
     if measured.errors != 0 || measured.total_requests == 0 {
@@ -492,7 +492,7 @@ fn print_result(mut report: crate::report::BenchResult, opts: &ClientOpts) -> Be
         )
         .into());
     }
-    report.print(&opts.report);
+    report.print(opts.report)?;
     Ok(())
 }
 
@@ -577,10 +577,7 @@ pub async fn run_stream_server(
         opts.connections,
         async |handle, protocols| {
             let listener = Arc::new(handle.listen(opts.bind).await?);
-            eprintln!(
-                "v3 server listening on {} ({mode}/{transport}, {completion:?})",
-                listener.local_addr()
-            );
+            bench_common::lifecycle::ready("rdma", listener.local_addr())?;
             let supervisor = protocols.clone();
             match transport {
                 "send-recv" => {

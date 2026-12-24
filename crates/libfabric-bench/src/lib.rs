@@ -1,11 +1,9 @@
 //! Libfabric verbs setup and caller-driven progress for stream echo.
 
 mod echo;
-mod report;
 
 pub use echo::{measure, stream_echo_conn};
 use libfabric_io::{ByteStream, Endpoint, Fabric, FabricInfo, Shared, StreamDriver};
-pub use report::{BenchResult, PollMode};
 use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::task::JoinSet;
@@ -15,6 +13,14 @@ pub const SETUP: Duration = Duration::from_secs(5);
 pub const DRAIN: Duration = Duration::from_secs(5);
 
 pub type Stream = ByteStream<Shared>;
+pub type BenchResult = bench_common::BenchResult<PollMode>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PollMode {
+    Fd,
+    BusyPoll,
+}
 
 #[derive(clap::Args)]
 pub struct Options {

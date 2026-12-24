@@ -110,7 +110,6 @@ def fabric_problem(transport: str, info: FabricInfo) -> str | None:
 
 class Libfabric(Verbs):
     family = "libfabric"
-    ready_prefix = "libfabric "
     drains = True
     credit_limits = (65536, 8)
 

@@ -9,12 +9,12 @@ use tokio::task::JoinSet;
 use tonic::transport::{Endpoint, Server};
 use tonic::{Request, Response, Status};
 
+use crate::common::BenchResult;
 use crate::common::{ClientOpts, ServerOpts, connect_with_retry};
 use crate::greeter::greeter_client::GreeterClient;
 use crate::greeter::greeter_server::{Greeter, GreeterServer};
 use crate::greeter::{HelloReply, HelloRequest};
 use crate::metrics::BenchMetrics;
-use crate::report::BenchResult;
 use crate::tls_common;
 use bench_common::{Measurement, spawn_resource_sampler};
 
@@ -95,7 +95,7 @@ pub async fn run_tcp_client(opts: &ClientOpts) -> Result<(), Box<dyn std::error:
 
     run_channel_clients(opts, clients, "tcp", "tcp")
         .await?
-        .print(&opts.report);
+        .print(opts.report)?;
     Ok(())
 }
 
@@ -222,14 +222,7 @@ async fn run_channel_clients(
         None,
         resources,
     );
-    Ok(BenchResult::new(
-        mode,
-        transport,
-        opts.connections,
-        opts.threads,
-        depth,
-        measurement,
-    ))
+    Ok(opts.result(mode, transport, depth, measurement))
 }
 
 // ---------------------------------------------------------------------------
@@ -338,9 +331,9 @@ pub async fn run_tcp_server(
     // Disable Nagle to match the echo/rh1 TCP paths (fair low-latency baseline).
     let tcp_incoming =
         tonic::transport::server::TcpIncoming::bind(opts.bind)?.with_nodelay(Some(true));
+    let address = tcp_incoming.local_addr()?;
     let tls_incoming = tonic_tls::openssl::TlsIncoming::new(tcp_incoming, acceptor);
-
-    eprintln!("Benchmark server listening on {} (mode=tcp)", opts.bind);
+    bench_common::lifecycle::ready("tcp", address)?;
 
     Server::builder()
         .add_service(GreeterServer::new(BenchGreeter))

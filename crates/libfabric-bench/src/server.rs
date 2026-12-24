@@ -17,11 +17,7 @@ fn main() -> Result {
     opts.validate()?;
     run(&opts, async {
         let mut listener = opts.fabric(args.bind, true)?.listen()?;
-        eprintln!(
-            "libfabric server listening on {} (stream-echo/{})",
-            listener.local_addr()?,
-            opts.transport
-        );
+        bench_common::lifecycle::ready("libfabric", listener.local_addr()?)?;
         let mut tasks = JoinSet::new();
         // Finish all blocking accepts before measurement.
         for _ in 0..opts.connections {
@@ -34,5 +30,7 @@ fn main() -> Result {
             tasks.spawn(stream_echo_conn(stream));
         }
         drain(&mut tasks).await
-    })
+    })?;
+    bench_common::lifecycle::shutdown()?;
+    Ok(())
 }

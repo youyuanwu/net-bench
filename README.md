@@ -66,7 +66,14 @@ cargo test --locked --release -j 2 --workspace
 - [xdp-bench](crates/xdp-bench) builds `xdp-bench-{client,server}` for
   AF_XDP TCP echo.
 - [bench-common](crates/bench-common) shares the stream echo loop, request
-  schedule, histogram, client CPU/RSS sampler and measurement fields.
+  schedule, histogram, client CPU/RSS sampler, pacing and report arguments,
+  [result format](crates/bench-common/src/report.rs) and
+  [server lifecycle events](crates/bench-common/src/lifecycle.rs).
+
+**Redeploy both endpoints before collecting new samples.** The runners now
+require structured server events and versioned client results. Run `just deploy`
+for TCP, RDMA and libfabric, `just deploy-dpdk` for DPDK, or `just deploy-xdp`
+for XDP. Existing archives remain readable without redeployment.
 
 The endpoint sources were imported from the MIT-licensed
 [RDMA](https://github.com/youyuanwu/rust-rdma-io/tree/a90e8dfdb736e3ffe2620202bc7a1f02f21c03bf/tests/rdma-io-bench)
@@ -265,8 +272,9 @@ reports apply. `--rust-log` sets `RUST_LOG` on both endpoints (default
 logs on success. Failed runs preserve available diagnostics regardless of
 that flag. Verbose tracing can distort measurements.
 
-The SSH runner waits for the listening log message without consuming a
-connection. It requests graceful shutdown for native servers and waits for
+Both runners wait for a `ready` event without consuming a connection.
+Local servers bind port zero and report the assigned port directly. The
+runner requests graceful shutdown for native servers and waits for
 libfabric to finish its connection cohort. A slow controller link can still
 miss libfabric's five-second accept timeout. Remote supervisors cancel on
 stdin EOF and enforce deadlines if the controller disconnects.
@@ -588,6 +596,23 @@ Each timestamped directory under `build/bench` (or `--output`) contains:
 - `summary.csv` and `report.md`: one median per eligible flavor and load.
   The Markdown report lists excluded points separately.
   CPU and RSS are client-side. Local RXE counters in JSON are link-wide.
+
+With `--report json`, every client writes one flat JSON object to stdout.
+`result_version: 1` identifies the client result format, independently of the
+plan schema. Results include `backend`, `mode`, `transport`, `connections`,
+`threads`, `in_flight`, measurement fields and applicable transport metadata.
+
+Server stdout is a JSON Lines stream saved as `server.events.log`. For example:
+
+```jsonl
+{"event":"ready","backend":"tcp","address":"127.0.0.1:50051"}
+{"event":"shutdown","status":"ok"}
+```
+
+The [runner](bench/lifecycle.py) checks the backend and bound address before
+starting the client. A successful sample requires the shutdown event, clean
+process exits and successful NIC restoration where applicable. Human-readable
+diagnostics remain on stderr in `server.log` and `client.log`.
 
 To resume, repeat the same collection command with `--resume <directory>`.
 The collector checks the plan, revisions, environment and hashes and

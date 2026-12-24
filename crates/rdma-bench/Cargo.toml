@@ -29,7 +29,6 @@ prost.workspace = true
 rdma-io.workspace = true
 rdma-io-tonic.workspace = true
 serde.workspace = true
-serde_json.workspace = true
 tokio = { workspace = true, features = ["full"] }
 tokio-openssl.workspace = true
 tokio-util.workspace = true

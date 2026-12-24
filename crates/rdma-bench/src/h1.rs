@@ -23,9 +23,9 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::task::JoinSet;
 use tokio_openssl::SslStream;
 
+use crate::common::BenchResult;
 use crate::common::{ClientOpts, ServerOpts, connect_with_retry};
 use crate::metrics::BenchMetrics;
-use crate::report::BenchResult;
 use crate::tls_common;
 use bench_common::load::{RateSchedule, per_conn_rate};
 use bench_common::{Measurement, spawn_resource_sampler};
@@ -108,7 +108,7 @@ pub async fn run_tcp1_client(opts: &ClientOpts) -> Result<(), Box<dyn std::error
 
     run_h1_clients(opts, senders, "tcp1", "tcp")
         .await?
-        .print(&opts.report);
+        .print(opts.report)?;
     Ok(())
 }
 
@@ -273,14 +273,7 @@ async fn run_h1_clients(
         opts.target_rps,
         resources,
     );
-    Ok(BenchResult::new(
-        mode,
-        transport,
-        opts.connections,
-        opts.threads,
-        1,
-        measurement,
-    ))
+    Ok(opts.result(mode, transport, 1, measurement))
 }
 
 // ---------------------------------------------------------------------------
@@ -313,7 +306,7 @@ pub async fn run_tcp1_server(
 
     let listener = tokio::net::TcpListener::bind(opts.bind).await?;
 
-    eprintln!("Benchmark server listening on {} (mode=tcp1)", opts.bind);
+    bench_common::lifecycle::ready("tcp", listener.local_addr()?)?;
 
     tokio::pin!(shutdown);
     loop {

@@ -198,7 +198,7 @@ pub async fn serve(
 ) -> dpdk_net::Result<()> {
     let mut listener = TcpListener::bind_with_backlog(&ctx.reactor, bind.port(), 65536, 65536, 8)?;
     if remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
-        eprintln!("DPDK server listening on {bind} (mode=echo, transport=tcp)");
+        bench_common::lifecycle::ready("dpdk", bind)?;
     }
     let mut tasks = JoinSet::new();
     let queue_id = ctx.queue_id;

@@ -19,16 +19,22 @@ def read_sample(path, point, *, archived=True):
     data = json.loads(path.read_text())
     if not isinstance(data, dict):
         raise ValueError(f"{path}: expected a benchmark result")
+    if not archived or "result_version" in data:
+        version = data.get("result_version")
+        if type(version) is not int or version != 1:
+            raise ValueError(f"{path}: expected result_version=1, got {version!r}")
     expected = {k: point[k] for k in ("mode", "transport", "connections", "threads", "in_flight")}
     expected.update(payload_bytes=point["payload"], duration_secs=point["duration"], errors=0,
                     completion_mode=point.get("completion_mode"), api_version=point.get("api_version"),
                     target_rps=point.get("target_rps"))
     if archived:
         expected.update(point)
-    elif point["backend"] in NIC_BACKENDS:
-        expected["flavor"] = point["flavor"]
-    elif point["backend"] == "libfabric":
-        expected.update(backend="libfabric", threading=point["threading"])
+    else:
+        expected["backend"] = point["backend"]
+        if point["backend"] in NIC_BACKENDS:
+            expected["flavor"] = point["flavor"]
+        elif point["backend"] == "libfabric":
+            expected["threading"] = point["threading"]
     for key in ("backend", "threading", "provider", "flavor", "workload"):
         if key in data:
             expected[key] = point.get(key)
