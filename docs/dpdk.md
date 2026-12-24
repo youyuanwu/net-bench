@@ -8,13 +8,25 @@ client and server. Both are remote TCP echo workloads.
 ## DPDK client
 
 `dpdk-both` uses one busy-polling queue per endpoint by default. With
-`--threads 2`, the client requires the two-queue NetVSC/MANA profile.
+multiple workers, the client requires NetVSC/MANA reply steering.
 The [active-open RSS policy](../dpdk-net/docs/Design/TcpActiveOpen.md)
 selects a source port whose reverse TCP tuple maps to the worker that owns
-the socket. It checks the NetVSC and VF hash settings, MACs and queue counts
-and requires an alternating 128-entry NetVSC redirection table. Changed or
-unreadable configuration stops new connections rather than falling back.
-Multi-queue mlx5 clients are not qualified.
+the socket. The [benchmark client](../crates/dpdk-bench/src/client.rs) supplies
+`RssProfile::new(c"net_netvsc").with_validator(...)`. At startup and before
+each connect it requires matching NetVSC and MANA VF MACs and RX queue counts,
+the standard 40-byte Microsoft key, and only the nonfragmented IPv4 TCP hash
+flag on both ports. NetVSC must report a 128-entry round-robin table:
+entry `i` maps to queue `i % N` for `N` configured workers.
+Changed or unreadable configuration stops new connections rather than
+falling back. Multi-queue mlx5 clients are not qualified.
+
+MANA has no RETA query. Its ordered receive work queues must match NetVSC
+steering; readback cannot prove this or protect against live VF changes.
+On Azure F2als_v7 with DPDK 25.11.3 and Linux 7.0.0-1024-azure, an independent
+Toeplitz calculation matched all 1,751 client ingress packets from a Linux
+TCP peer (17 connections, split 9/8), including SYN-ACKs and FINs. Against
+a DPDK peer, all 1,648 client ingress packets matched (16 connections, 8/8).
+Both used the private on-link data subnet and busy polling.
 
 For placement diagnostics, use `just bench run --flavor dpdk-both --threads 2
 --connections 16 --rate 800 --rust-log info,dpdk_net::device::dpdk_device=trace
@@ -24,13 +36,15 @@ throughput; do not use these runs for performance comparisons.
 
 ## Azure MANA
 
-Use **`--threads 1`** or **`--threads 2`** with `dpdk` or `dpdk-both`. [Preflight](../bench/preflight.py)
-excludes unsupported configurations rather than substituting a different
-polling mode or worker count.
+Use `dpdk` or `dpdk-both` with a power-of-two `--threads` count.
+[Preflight](../bench/preflight.py) checks available cores, RX/TX queues and
+hugepages on each DPDK endpoint. It does not reduce the requested worker count.
+**Counts above two are unverified on hardware.** Check both TCP reply
+placement and ARP ingress before relying on results from a larger configuration.
 
-- **Two queues:** Use DPDK 25.11.3 on the build controller and both DPDK
+- **Multiple queues:** Use DPDK 25.11.3 on the build controller and DPDK
   hosts. Each endpoint selects the last RX queue to distribute ARP replies.
-  On the tested F2als_v7 pair, replies arrived on queue 1 and both queues
+  With two queues on the tested F2als_v7 pair, replies arrived on queue 1 and both queues
   received TCP traffic. This is not a general NIC steering guarantee. See
   [youyuanwu/rust-dpdk-net#68](https://github.com/youyuanwu/rust-dpdk-net/issues/68).
 - **Interrupt and adaptive polling:** NetVSC 25.11 lacks the independent

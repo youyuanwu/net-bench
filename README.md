@@ -102,10 +102,11 @@ Both rsocket modes are echo-only and subject to the same MANA exclusions.
 
 For remote TCP echo with a DPDK server, select `dpdk` (busy polling),
 `dpdk-interrupt` or `dpdk-adaptive`. All three use the same kernel client as
-`tcp`. Use `dpdk-both` for busy-polling DPDK on both endpoints. Its client
-supports one queue, or two with NetVSC/MANA on DPDK 25.11.3. All DPDK flavors require
+`tcp`. Use `dpdk-both` for busy-polling DPDK on both endpoints. Multi-queue
+clients require NetVSC/MANA on DPDK 25.11.3. All DPDK flavors require
 [dedicated data NICs](#azure-dpdk-host-preparation) and are opt-in.
-**On Azure MANA use `dpdk` or `dpdk-both` with `--threads 1` or `--threads 2`.**
+On Azure MANA use `dpdk` or `dpdk-both` with a power-of-two `--threads` count.
+Only one and two queues have been verified on hardware.
 See [DPDK driver limitations](docs/dpdk.md).
 
 Libfabric verbs supports echo only:
@@ -518,7 +519,7 @@ CPU and RSS metrics remain client-side. `dpdk-both` uses the shared stream
 echo client with TCP_NODELAY, including its timing, request pacing and
 histograms. It can batch writes differently from the kernel TCP load generator;
 compare completed requests, not just NIC packet counts.
-With two client workers, `--connections` and `--rate` remain totals, not
+With multiple client workers, `--connections` and `--rate` remain totals, not
 per-worker settings. Workers share a measurement window, merge their latency
 histograms and sample process CPU and RSS once. `client.log` records the
 number of established connections on each client queue.

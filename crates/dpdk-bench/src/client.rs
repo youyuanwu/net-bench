@@ -2,12 +2,15 @@ use bench_common::echo::{merge_connections, stream_client_conn};
 use bench_common::load::per_conn_rate;
 use bench_common::{Measurement, histogram, spawn_resource_sampler};
 use clap::{Parser, ValueEnum};
-use dpdk_net::runtime::ReactorHandle;
+use dpdk_net::api::Errno;
+use dpdk_net::api::rte::eth::{EthDev, RSS_KEY_40, rss_hf};
+use dpdk_net::runtime::{ReactorHandle, RssProfile, RssSnapshot};
 use dpdk_net::socket::TcpStream;
 use dpdk_net_bench::{DeviceArgs, check_vf};
 use dpdk_net_util::{ArpQueue, DpdkApp};
 use hdrhistogram::Histogram;
 use serde::Serialize;
+use std::ffi::CStr;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::{Arc, OnceLock, mpsc};
@@ -171,12 +174,49 @@ fn combine(group: &Group, samples: mpsc::Receiver<Sample>) -> dpdk_net::Result<R
     })
 }
 
+fn validate_netvsc_rss(rss: &RssSnapshot) -> dpdk_net::api::Result<()> {
+    // MANA uses ordered RX work queues, not an arbitrary copy of the NetVSC RETA.
+    let queues = usize::from(rss.queues);
+    if !queues.is_power_of_two()
+        || queues > rss.reta.len()
+        || rss.flags != rss_hf::NONFRAG_IPV4_TCP
+        || rss.key != RSS_KEY_40
+        || rss.reta.len() != 128
+        || rss
+            .reta
+            .iter()
+            .enumerate()
+            .any(|(i, &queue)| usize::from(queue) != i % queues)
+    {
+        return Err(Errno::EOPNOTSUPP);
+    }
+    Ok(())
+}
+
+fn mana_tcp_rss(vf: u16) -> RssProfile {
+    RssProfile::new(c"net_netvsc").with_validator(move |rss| {
+        validate_netvsc_rss(rss)?;
+        let vf = EthDev::new(vf);
+        let info = vf.info()?;
+        // SAFETY: DPDK owns the nul-terminated PMD name for the probed port.
+        if info.driver_name.is_null()
+            || unsafe { CStr::from_ptr(info.driver_name) } != c"net_mana"
+            || info.nb_rx_queues != rss.queues
+            || vf.mac_addr()?.addr_bytes != EthDev::new(rss.port).mac_addr()?.addr_bytes
+        {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        let (flags, key) = vf.rss_hash_conf()?;
+        if flags != rss.flags || key != rss.key {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        Ok(())
+    })
+}
+
 fn main() -> dpdk_net::Result<()> {
     let args = Args::parse();
     let workers = args.device.cores.len();
-    if !(1..=2).contains(&workers) {
-        return Err("DPDK client requires one queue or two NetVSC/MANA queues".into());
-    }
     let peer = *args.load.connect.ip();
     if args.load.connect.port() == 0
         || peer == args.bind
@@ -191,10 +231,11 @@ fn main() -> dpdk_net::Result<()> {
         .ip(args.bind)
         .gateway(args.device.gateway)
         .enable_time();
-    if workers == 2 {
+    if workers > 1 {
+        let vf = vf.ok_or("Multi-queue DPDK clients require NetVSC/MANA")?;
         app = app
             .arp_queue(ArpQueue::Last)
-            .netvsc_mana_tcp_rss(vf.ok_or("Two client queues require NetVSC/MANA")?);
+            .tcp_active_open_rss(mana_tcp_rss(vf));
     }
     let group = Arc::new(Group::new(args.load, workers));
     let shared = group.clone();
@@ -218,6 +259,39 @@ fn main() -> dpdk_net::Result<()> {
         Report::Json => println!("{}", serde_json::to_string(&row)?),
     }
     Ok(())
+}
+
+#[test]
+fn netvsc_requires_round_robin_tcp_rss_across_all_queues() {
+    let rss = RssSnapshot {
+        port: 0,
+        queues: 2,
+        flags: rss_hf::NONFRAG_IPV4_TCP,
+        key: RSS_KEY_40.to_vec(),
+        reta: [0, 1].repeat(64),
+    };
+    for queues in [2, 4, 8] {
+        let mut config = rss.clone();
+        config.queues = queues;
+        config.reta = (0..queues).cycle().take(128).collect();
+        assert!(validate_netvsc_rss(&config).is_ok());
+        config.reta.swap(126, 127);
+        assert!(validate_netvsc_rss(&config).is_err());
+    }
+    let mut wrong = rss.clone();
+    wrong.queues = 3;
+    wrong.reta = (0..3).cycle().take(128).collect();
+    assert!(validate_netvsc_rss(&wrong).is_err());
+    let mut wrong = rss.clone();
+    wrong.reta.truncate(64);
+    assert!(validate_netvsc_rss(&wrong).is_err());
+    let mut wrong = rss.clone();
+    wrong.key[1] ^= 1;
+    assert!(validate_netvsc_rss(&wrong).is_err());
+    let mut wrong = rss.clone();
+    wrong.flags |= rss_hf::NONFRAG_IPV4_UDP;
+    assert!(validate_netvsc_rss(&wrong).is_err());
+    assert!(validate_netvsc_rss(&RssSnapshot { queues: 4, ..rss }).is_err());
 }
 
 #[test]

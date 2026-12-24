@@ -37,6 +37,9 @@ pub struct DeviceArgs {
 
 impl DeviceArgs {
     fn device(&self, ip: Ipv4Addr) -> dpdk_net::Result<String> {
+        if self.vmbus.is_some() && !self.cores.len().is_power_of_two() {
+            return Err("NetVSC/MANA requires a power-of-two queue count".into());
+        }
         if ip.is_unspecified() {
             return Err("--bind requires a specific IPv4 address".into());
         }

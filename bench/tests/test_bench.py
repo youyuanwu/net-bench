@@ -425,7 +425,7 @@ class PreflightTests(unittest.TestCase):
         self.assertIn("hugepages", excluded["reason"])
         self.assertEqual(excluded["point"]["client_dpdk_cores"], "3")
 
-    def test_mana_only_allows_qualified_busy_queues_and_keeps_tcp_controls(self):
+    def test_mana_only_allows_busy_queues_and_keeps_tcp_controls(self):
         device = dict(interface="eth1", pmd="mana", version="25.11.3", cpus=[0, 1], queues=2,
                       required_pages=1024, free_pages=1024)
         client = device.copy()
@@ -447,6 +447,26 @@ class PreflightTests(unittest.TestCase):
             eligible, skipped = preflight.partition(points, hosts, False)
             self.assertEqual(eligible, points[:1])
             self.assertEqual([s["role"] for s in skipped], ["server", "server"])
+
+    def test_mana_queue_counts_follow_endpoint_capacity(self):
+        server = dict(interface="eth1", pmd="mana", version="25.11.3", cpus=list(range(8)), queues=8,
+                      required_pages=1024, free_pages=1024)
+        client = server.copy()
+        hosts = {"vm1": {"dpdk": server}, "vm2": {"dpdk": client}}
+        for threads in ("4", "8"):
+            _, points = plan("--profile", "smoke", "--flavor", "dpdk,dpdk-both", "--threads", threads)
+            self.assertEqual(preflight.partition(points, hosts, False), (points, []))
+            with patch.dict(client, queues=2):
+                eligible, (skip,) = preflight.partition(points, hosts, False)
+                self.assertEqual(eligible, points[:1])
+                self.assertEqual(skip["role"], "client")
+                self.assertIn(f"queues: need {threads}, limit 2", skip["reason"])
+        _, points = plan("--profile", "smoke", "--flavor", "dpdk", "--threads", "3")
+        eligible, (skip,) = preflight.partition(points, hosts, False)
+        self.assertFalse(eligible)
+        self.assertIn("power of two", skip["reason"])
+        with patch.dict(server, pmd="mlx5"):
+            self.assertEqual(preflight.partition(points, hosts, False), (points, []))
 
     def setUp(self):
         self.hosts = {}
