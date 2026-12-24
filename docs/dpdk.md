@@ -11,9 +11,10 @@ Use **`--flavor dpdk --threads 1`**. [Preflight](../bench/preflight.py)
 excludes unsupported configurations rather than substituting a different
 polling mode or worker count.
 
-- **Multiple queues:** MANA can deliver ARP replies to a nonzero queue.
-  The pinned DPDK library distributes replies only from queue zero, so other
-  workers may fail to resolve a peer. See
+- **Multiple queues:** The server selects the last RX queue to distribute
+  ARP replies on NetVSC/MANA. This does not change NIC steering. We observed
+  ARP on queue 1 with two queues, but have not verified that replies consistently
+  reach the last queue. Multi-queue runs remain disabled pending validation. See
   [youyuanwu/rust-dpdk-net#68](https://github.com/youyuanwu/rust-dpdk-net/issues/68).
 - **Interrupt and adaptive polling:** NetVSC 25.11 lacks the independent
   per-queue RX interrupts required by both modes.

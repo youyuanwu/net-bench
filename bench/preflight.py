@@ -50,8 +50,8 @@ def endpoint_problem(point, host, client, local):
         device = host["dpdk"]
         if device["pmd"] == "mana":
             if point["threads"] > 1:
-                return "compatibility", ("MANA can deliver ARP to nonzero queues; dpdk-net only "
-                                         "distributes ARP replies from queue 0. Use --threads 1")
+                return "compatibility", ("MANA ARP reply placement on the last RX queue is not "
+                                         "yet verified. Use --threads 1")
             if point["poll_mode"] != "busy":
                 return "compatibility", "NetVSC 25.11 lacks per-queue RX interrupts. Use --flavor dpdk"
         for resource, need, limit in (("queues", point["threads"], device["queues"]),

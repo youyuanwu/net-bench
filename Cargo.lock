@@ -436,6 +436,7 @@ dependencies = [
  "dpdk-net-util",
  "tokio",
  "tokio-util",
+ "tracing",
  "tracing-subscriber",
 ]
 

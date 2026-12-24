@@ -500,6 +500,13 @@ flavor. Adaptive polling arms interrupts after 64 idle turns. The archive
 records the server poll mode, CPUs, VF and DPDK revision alongside the kernel
 client's `tcp` measurement. CPU and RSS metrics remain client-side.
 
+At shutdown, `server.log` records `DPDK worker drained` with the queue ID,
+lcore ID and accepted TCP connection count for each worker, including idle
+workers. These counts show connection distribution, not per-queue packet rates.
+For individual accepts and closes, use `just bench run --flavor dpdk
+--rust-log info,dpdk_bench_server=debug --save-logs`. Connection IDs are
+local to each queue.
+
 ### Azure MANA smoke checks
 
 The pinned [libfabric-io](libfabric-io/README.md) supports preposted RC

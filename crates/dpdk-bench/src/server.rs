@@ -4,7 +4,7 @@ use dpdk_net::api::rte::eal::EalBuilder;
 use dpdk_net::api::rte::eth::{EthDev, format_mac_addr, iter_ports};
 use dpdk_net::api::rte::lcore::Lcore;
 use dpdk_net::socket::TcpListener;
-use dpdk_net_util::{DpdkApp, PollMode, WorkerContext};
+use dpdk_net_util::{ArpQueue, DpdkApp, PollMode, WorkerContext};
 use std::ffi::CStr;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::num::NonZeroU32;
@@ -161,23 +161,31 @@ async fn serve(
         eprintln!("DPDK server listening on {bind} (mode=echo, transport=tcp)");
     }
     let mut tasks = JoinSet::new();
+    let queue_id = ctx.queue_id;
+    let lcore = ctx.lcore.id();
+    let mut connections = 0u64;
     loop {
         tokio::select! {
             _ = stop.cancelled() => break,
             Some(done) = tasks.join_next(), if !tasks.is_empty() => done??,
             accepted = listener.accept() => {
                 let mut stream = accepted?.compat();
+                let conn_id = connections;
+                connections += 1;
+                tracing::debug!(queue_id, lcore, conn_id, "DPDK echo connection accepted");
                 tasks.spawn_local(async move {
-                    match stream_echo_conn(&mut stream).await {
+                    let result = match stream_echo_conn(&mut stream).await {
                         Ok(()) => stream.shutdown().await,
                         // The kernel client can close with outstanding replies at the cutoff.
                         Err(error) if matches!(error.kind(), io::ErrorKind::NotConnected
                             | io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe) => {
-                            eprintln!("DPDK echo peer disconnected: {error}");
+                            eprintln!("DPDK echo peer disconnected: queue_id={queue_id} conn_id={conn_id}: {error}");
                             Ok(())
                         }
                         Err(error) => Err(error),
-                    }
+                    };
+                    tracing::debug!(queue_id, lcore, conn_id, ?result, "DPDK echo connection closed");
+                    result
                 });
             }
         }
@@ -186,6 +194,7 @@ async fn serve(
     while let Some(done) = tasks.join_next().await {
         done??;
     }
+    eprintln!("DPDK worker drained: queue_id={queue_id} lcore={lcore} connections={connections}");
     Ok(())
 }
 
@@ -298,6 +307,11 @@ fn main() -> dpdk_net::Result<()> {
     let remaining = Arc::new(AtomicUsize::new(queues));
     DpdkApp::new()
         .eth_dev(port)
+        .arp_queue(if vf.is_some() {
+            ArpQueue::Last
+        } else {
+            ArpQueue::First
+        })
         .ip(*args.bind.ip())
         .gateway(args.gateway)
         .poll_mode(polling)
