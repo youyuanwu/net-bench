@@ -104,8 +104,8 @@ per connection. Select a subset with `--case`, in the order you want to run them
 
 | Profile | Default `collect` cases | Warmup + measured | Repeats | Remote points / samples |
 |---|---|---|---:|---:|
-| `smoke` | `latency`, `latency-busy` | 1 + 3 s | 1 | 8 / 8 |
-| `standard` (default) | Six unpaced cases | 2 + 5 s | 3 | 32 / 96 |
+| `smoke` | `latency`, `latency-busy` | 1 + 3 s | 1 | 9 / 9 |
+| `standard` (default) | Six unpaced cases | 2 + 5 s | 3 | 33 / 99 |
 
 `--case` replaces the profile's case list without changing timing or repeats.
 Both profiles split the same single-request load by polling mode:
@@ -113,7 +113,7 @@ Both profiles split the same single-request load by polling mode:
 | Case | Default remote flavors |
 |---|---|
 | `latency` | `tcp`, `rdma-read`, `fabric-read`, `rsocket` |
-| `latency-busy` | `rdma-read-busy`, `fabric-read-busy`, `dpdk`, `xdp` |
+| `latency-busy` | `rdma-read-busy`, `fabric-read-busy`, `rsocket-busy`, `dpdk`, `xdp` |
 
 When both cases are selected, each explicit `--flavor` runs only in the
 matching latency case. Empty groups are omitted. Selecting just one latency
@@ -139,11 +139,13 @@ The other named cases and remote echo `sweep` use these six default flavors:
 
 **DPDK and XDP require dedicated data NICs on both hosts.** For a single-NIC
 RDMA pair, use `--flavor tcp,rdma-read,fabric-read,rsocket`. Local defaults
-omit DPDK and XDP, leaving `rdma-read-busy` and `fabric-read-busy` for
-`latency-busy` (6 local points for smoke, 22 points / 66 samples for standard).
+omit DPDK and XDP, leaving `rdma-read-busy`, `fabric-read-busy` and `rsocket-busy`
+for `latency-busy` (7 local points for smoke, 23 points / 69 samples for standard).
 
-`rsocket` uses the experimental [rdma-io-rsocket](rdma-io/rdma-io-rsocket)
-adapter, not the native v3 streams. Use a recent librdmacm for multiple
+Both rsocket flavors use the experimental [rdma-io-rsocket](rdma-io/rdma-io-rsocket)
+adapter, not the native v3 streams. `rsocket` waits on a blocking poll thread;
+`rsocket-busy` polls with zero timeout on the shared Tokio runtime while
+I/O is pending. Use a recent librdmacm for multiple
 connections. On affected MANA hosts, `just deploy` automatically installs
 the [paired compatibility libraries](#azure-mana-smoke-checks) needed for
 rsocket. The CQ rearm backport alone does not resolve [inline and control
@@ -176,7 +178,7 @@ The two remote-only TCP echo flavors have additional requirements:
 
 **Migration:** `dpdk` and `xdp` replace `dpdk-both` and `xdp-both` and now
 take over **both** data NICs during each sample. Redeploy both endpoints.
-The old kernel-client variants, `rsocket-busy` and libfabric LocalSet are retired.
+The old kernel-client variants and libfabric LocalSet are retired.
 Native read-ring flavors now start with `rdma-read` instead of `rdma`.
 Libfabric `fabric` and `fabric-busy` are now `fabric-read` and `fabric-read-busy`.
 Use `rdma-read` for SharedFd, `rdma-read-fd` for dedicated FD and

@@ -45,10 +45,10 @@ class FlavorTests(unittest.TestCase):
                     "pipeline": (64, 1, 32), "concurrency": (64, 16, 4),
                     "scaling": (64, 64, 4), "bandwidth": (65536, 4, 4)}
         regular = ("tcp", "rdma-read", "fabric-read", "rsocket")
-        busy = ("rdma-read-busy", "fabric-read-busy", "dpdk", "xdp")
+        busy = ("rdma-read-busy", "fabric-read-busy", "rsocket-busy", "dpdk", "xdp")
         latency = {"latency": regular, "latency-busy": busy}
         self.assertEqual(settings.archive()["cases"], list(expected))
-        self.assertEqual(len(points) * settings.repeats, 96)
+        self.assertEqual(len(points) * settings.repeats, 99)
         self.assertEqual([(p.load.case, p.flavor.name, p.load.payload, p.load.connections, p.load.in_flight)
                           for p in points],
                          [(name, flavor, *load) for name, load in expected.items()
@@ -62,7 +62,8 @@ class FlavorTests(unittest.TestCase):
     def test_local_defaults_omit_remote_only_flavors(self):
         regular = ["tcp", "rdma-read", "fabric-read", "rsocket"]
         _, points = grid.plan(cli.parser().parse_args(["collect", "--local", "--profile", "smoke"]))
-        self.assertEqual([p.flavor.name for p in points], regular + ["rdma-read-busy", "fabric-read-busy"])
+        self.assertEqual([p.flavor.name for p in points],
+                         regular + ["rdma-read-busy", "fabric-read-busy", "rsocket-busy"])
         _, points = plan("--local", "--profile", "smoke")
         self.assertEqual([p.flavor.name for p in points], regular)
 
@@ -83,7 +84,8 @@ class FlavorTests(unittest.TestCase):
     def test_latency_mismatches_fail_before_host_access(self):
         with patch.object(collect, "prepare") as prepare:
             for case, flavors in (("latency", "tcp,xdp"), ("latency", "rdma-read-busy"),
-                                  ("latency-busy", "rdma-send-fd"), ("latency-busy", "rsocket")):
+                                  ("latency", "rsocket-busy"), ("latency-busy", "rdma-send-fd"),
+                                  ("latency-busy", "rsocket")):
                 with self.subTest(case=case, flavors=flavors), self.assertRaisesRegex(ValueError, "requires --case"):
                     cli.main(["collect", "--case", case, "--flavor", flavors, "--preflight"])
             with self.assertRaisesRegex(ValueError, "requires an XDP flavor"):
@@ -152,7 +154,7 @@ class FlavorTests(unittest.TestCase):
                                          tuple(map(str, ring)) if ring else (None, None))
 
     def test_retired_options_fail_before_host_access(self):
-        options = [("--flavor", name) for name in ("rsocket-busy", "fabric-local", "dpdk-both",
+        options = [("--flavor", name) for name in ("fabric-local", "dpdk-both",
                                                      "xdp-both", "dpdk-interrupt", "dpdk-adaptive",
                                                      "rdma", "rdma-fd", "rdma-busy", "fabric", "fabric-busy")]
         options += [("--comparison", "fd-compare"), ("--sampling", "two-stage"),
@@ -163,21 +165,23 @@ class FlavorTests(unittest.TestCase):
                     cli.main(["collect", *flags])
             execute.assert_not_called()
 
-    def test_rsocket_uses_blocking_echo_without_v3_ring_settings(self):
-        _, (point,) = plan("--profile", "smoke", "--flavor", "rsocket")
-        self.assertNotIn("api_version", point.archive())
-        self.assertEqual(point.archive()["threading"], "blocking")
-        for role in ("client", "server"):
-            spec = adapter(point).endpoint(point, role, "192.0.2.1:50051")
-            self.assertEqual(spec.binary, f"rdma-bench-{role}")
-            args = dict(zip(spec.arguments[::2], spec.arguments[1::2], strict=True))
-            self.assertEqual(args["--mode"], "stream-echo")
-            self.assertEqual(args["--transport"], "rsocket")
-            self.assertEqual(args["--completion-mode"], "blocking")
-            self.assertNotIn("--ring-queue-depth", args)
-        for workload in ("grpc", "http1"):
-            with self.assertRaisesRegex(ValueError, "does not support"):
-                plan("--workload", workload, "--flavor", "rsocket")
+    def test_rsocket_echo_modes_without_v3_ring_settings(self):
+        for name, completion, threading in (("rsocket", "blocking", "blocking"),
+                                            ("rsocket-busy", "busy-poll", "shared")):
+            _, (point,) = plan("--profile", "smoke", "--flavor", name)
+            self.assertNotIn("api_version", point.archive())
+            self.assertEqual(point.archive()["threading"], threading)
+            for role in ("client", "server"):
+                spec = adapter(point).endpoint(point, role, "192.0.2.1:50051")
+                self.assertEqual(spec.binary, f"rdma-bench-{role}")
+                args = dict(zip(spec.arguments[::2], spec.arguments[1::2], strict=True))
+                self.assertEqual(args["--mode"], "stream-echo")
+                self.assertEqual(args["--transport"], "rsocket")
+                self.assertEqual(args["--completion-mode"], completion)
+                self.assertNotIn("--ring-queue-depth", args)
+            for workload in ("grpc", "http1"):
+                with self.assertRaisesRegex(ValueError, "does not support"):
+                    plan("--workload", workload, "--flavor", name)
 
     def test_busy_streams_use_native_echo_only(self):
         names = "rdma-send-busy,rdma-credit-busy,rdma-read-busy"

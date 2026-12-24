@@ -9,12 +9,13 @@ from model import BenchmarkPoint, Flavor, Load, Settings
 
 LATENCY_FLAVORS = {
     "latency": ("tcp", "rdma-read", "fabric-read", "rsocket"),
-    "latency-busy": ("rdma-read-busy", "fabric-read-busy", "dpdk", "xdp"),
+    "latency-busy": ("rdma-read-busy", "fabric-read-busy", "rsocket-busy", "dpdk", "xdp"),
 }
 PRIMARY = (*LATENCY_FLAVORS["latency"], "dpdk", "xdp")
 FLAVORS = {f.name: f for f in (
     Flavor("tcp", "tcp", "tcp", None),
     Flavor("rsocket", "rsocket", "rsocket", "blocking", "blocking"),
+    Flavor("rsocket-busy", "rsocket", "rsocket", "busy-poll"),
     Flavor("xdp", "xdp", "tcp", "busy", "queue"),
     Flavor("dpdk", "dpdk", "tcp", "busy", "lcore"),
     Flavor("rdma-read", "rdma", "read-ring", "shared-fd"),
