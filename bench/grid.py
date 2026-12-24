@@ -6,14 +6,14 @@ from backends import BACKENDS
 from backends.nic import parse_xdp_cores
 from model import BenchmarkPoint, Flavor, Load, Settings
 
-PRIMARY = ("tcp", "rdma", "fabric")
+PRIMARY = ("tcp", "rdma-read", "fabric")
 FLAVORS = {f.name: f for f in (
     Flavor("tcp", "tcp", "tcp", None),
     Flavor("xdp", "xdp", "tcp", "busy", "queue"),
     Flavor("dpdk", "dpdk", "tcp", "busy", "lcore"),
-    Flavor("rdma", "rdma", "read-ring", "shared-fd"),
-    Flavor("rdma-fd", "rdma", "read-ring", "fd"),
-    Flavor("rdma-busy", "rdma", "read-ring", "busy-poll"),
+    Flavor("rdma-read", "rdma", "read-ring", "shared-fd"),
+    Flavor("rdma-read-fd", "rdma", "read-ring", "fd"),
+    Flavor("rdma-read-busy", "rdma", "read-ring", "busy-poll"),
     Flavor("rdma-send", "rdma", "send-recv", "shared-fd"),
     Flavor("rdma-send-fd", "rdma", "send-recv", "fd"),
     Flavor("rdma-send-busy", "rdma", "send-recv", "busy-poll"),

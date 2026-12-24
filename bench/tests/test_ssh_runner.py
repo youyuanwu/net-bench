@@ -34,7 +34,7 @@ class SSHRunnerTests(unittest.TestCase):
         self.inventory = json.dumps({"_meta": {"hostvars": hosts}})
         self.measure = self.launcher()
         self.cfg, (self.point,) = grid.plan(cli.parser().parse_args(
-            ["collect", "--profile", "smoke", "--flavor", "rdma"]))
+            ["collect", "--profile", "smoke", "--flavor", "rdma-read"]))
         self.executable("server", """
             echo "$@" >server.args
             stop() { echo '{"event":"shutdown","status":"ok"}'; exit "$server_rc"; }
@@ -102,7 +102,7 @@ class SSHRunnerTests(unittest.TestCase):
         self.run_point()
         self.assertIn("--connect 192.0.2.1:50051", (self.root / "client.args").read_text())
         _, points = grid.plan(cli.parser().parse_args(
-            ["collect", "--profile", "smoke", "--flavor", "tcp,dpdk,rdma,fabric"]))
+            ["collect", "--profile", "smoke", "--flavor", "tcp,dpdk,rdma-read,fabric"]))
         self.assertEqual([ssh_runner.endpoint_address(p, "192.0.2.2", "192.0.2.1") for p in points],
                          ["192.0.2.2:50051"] * 2 + ["192.0.2.1:50051"] * 2)
 

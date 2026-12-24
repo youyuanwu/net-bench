@@ -29,12 +29,12 @@ def plan(*args):
 class FlavorTests(unittest.TestCase):
     def test_single_run_preserves_flat_archive_and_zero_warmup(self):
         settings, (point,) = grid.plan(cli.parser().parse_args(
-            ["run", "--flavor", "rdma", "--warmup", "0", "--rate", "100"]))
+            ["run", "--warmup", "0", "--rate", "100"]))
         self.assertEqual(settings.archive(), dict(
             profile="single", runner="ssh", threads=1, payload=[64], connections=[1],
             in_flight=[64], warmup=0, duration=3, repeats=1, rates=[100], rust_log="info", save_logs=False))
         self.assertEqual(point.archive(), dict(
-            flavor="rdma", workload="echo", backend="rdma", transport="read-ring", threading="shared",
+            flavor="rdma-read", workload="echo", backend="rdma", transport="read-ring", threading="shared",
             mode="stream-echo", threads=1, payload=64, connections=1, in_flight=64,
             warmup=0, duration=3, target_rps=100, completion_mode="shared-fd", api_version="v3",
             ring_max_msg=4096, ring_queue_depth=43))
@@ -49,7 +49,7 @@ class FlavorTests(unittest.TestCase):
                 load = (p.load.payload, p.load.connections, p.load.in_flight)
                 loads.setdefault(load, []).append(p.flavor.name)
             for flavors in loads.values():
-                self.assertEqual(flavors, ["tcp", "rdma", "fabric"])
+                self.assertEqual(flavors, ["tcp", "rdma-read", "fabric"])
             if profile == "standard":
                 self.assertEqual(settings.repeats * len(points), 108)
 
@@ -64,7 +64,8 @@ class FlavorTests(unittest.TestCase):
         for backend, modes in (("rdma", {"": "shared-fd", "-fd": "fd", "-busy": "busy-poll"}),
                                ("fabric", {"": "fd", "-busy": "busy-poll"})):
             credit = (4096, 7) if backend == "rdma" else (65536, 8)
-            for suffix, transport, ring in (("", "read-ring", (4096, 43)), ("-send", "send-recv", None),
+            read = "-read" if backend == "rdma" else ""
+            for suffix, transport, ring in ((read, "read-ring", (4096, 43)), ("-send", "send-recv", None),
                                              ("-credit", "credit-ring", credit)):
                 for mode, completion in modes.items():
                     name = backend + suffix + mode
@@ -81,7 +82,8 @@ class FlavorTests(unittest.TestCase):
 
     def test_retired_options_fail_before_host_access(self):
         options = [("--flavor", name) for name in ("rsocket", "rsocket-busy", "fabric-local", "dpdk-both",
-                                                     "xdp-both", "dpdk-interrupt", "dpdk-adaptive")]
+                                                     "xdp-both", "dpdk-interrupt", "dpdk-adaptive",
+                                                     "rdma", "rdma-fd", "rdma-busy")]
         options += [("--comparison", "fd-compare"), ("--sampling", "two-stage"),
                     ("--native-ring-sizing", "adaptive"), ("--profile", "full")]
         with contextlib.redirect_stderr(io.StringIO()), patch.object(collect, "execute") as execute:
@@ -91,7 +93,7 @@ class FlavorTests(unittest.TestCase):
             execute.assert_not_called()
 
     def test_busy_streams_use_native_echo_only(self):
-        names = "rdma-send-busy,rdma-credit-busy,rdma-busy"
+        names = "rdma-send-busy,rdma-credit-busy,rdma-read-busy"
         _, points = plan("--profile", "smoke", "--flavor", names)
         for point, transport in zip(points, ("send-recv", "credit-ring", "read-ring"), strict=True):
             spec = adapter(point).endpoint(point, "server", "127.0.0.1:0")
@@ -122,7 +124,7 @@ class FlavorTests(unittest.TestCase):
                             ["--flavor", "tcp", "--xdp-cores", "0"],
                             ["--flavor", "xdp", "--workload", "http1"],
                             ["--mana-rearm-fix", "--flavor", "tcp,dpdk"],
-                            ["--workload", "http1", "--flavor", "rdma-busy"],
+                            ["--workload", "http1", "--flavor", "rdma-read-busy"],
                             ["--workload", "http1", "--in-flight", "4"]):
                 with self.assertRaises(ValueError):
                     cli.main(["collect", *options])
@@ -159,7 +161,7 @@ class SingleRunTests(unittest.TestCase):
                 self.assertEqual(settings.rust_log, "debug")
                 self.assertTrue(settings.save_logs)
                 self.assertEqual(settings.repeats, 1)
-                self.assertEqual([point], plan("--profile", "smoke", "--flavor", "rdma", "--rate", "1000")[1])
+                self.assertEqual([point], plan("--profile", "smoke", "--flavor", "rdma-read", "--rate", "1000")[1])
             cli.main(["collect"])
             self.assertEqual(execute.call_args.args[1].runner, "ssh")
 
@@ -171,7 +173,7 @@ class SingleRunTests(unittest.TestCase):
 
     def test_single_load_rejects_sweeps_before_preflight(self):
         with patch.object(collect, "prepare") as prepare:
-            for key, values in (("flavor", "tcp,rdma"), ("workload", "echo,http1"),
+            for key, values in (("flavor", "tcp,rdma-read"), ("workload", "echo,http1"),
                                 ("connections", "1,4"), ("rate", "100,200")):
                 with self.assertRaisesRegex(ValueError, "use collect"):
                     cli.main(["run", "--preflight", "--" + key, values])
@@ -183,7 +185,7 @@ class OfferedRateTests(unittest.TestCase):
         with patch.object(collect, "prepare") as prepare:
             for rates in ("1", "16,4"):
                 with self.assertRaisesRegex(ValueError, "schedules no requests"):
-                    cli.main(["collect", "--preflight", "--profile", "smoke", "--flavor", "rdma",
+                    cli.main(["collect", "--preflight", "--profile", "smoke", "--flavor", "rdma-read",
                               "--connections", "1,16", "--rate", rates])
             prepare.assert_not_called()
         for warmup, rate in (("0", "1"), ("1", "5"), ("4", "4")):
@@ -192,7 +194,7 @@ class OfferedRateTests(unittest.TestCase):
             self.assertEqual(len(points), 2)
 
     def test_rates_are_aggregate_and_client_only(self):
-        _, points = plan("--profile", "smoke", "--workload", "echo,http1", "--flavor", "tcp,rdma",
+        _, points = plan("--profile", "smoke", "--workload", "echo,http1", "--flavor", "tcp,rdma-read",
                          "--connections", "4", "--rate", "500,1000,500")
         self.assertEqual(len(points), 8)
         self.assertEqual([(p.load.workload, p.load.in_flight, p.load.target_rps) for p in points[::2]],
@@ -313,7 +315,7 @@ class LegacyFdReportTests(unittest.TestCase):
                 report.generate(root)
 
     def test_mismatched_queue_settings_and_zero_cost_baseline(self):
-        _, points = plan("--profile", "smoke", "--flavor", "rdma-fd,rdma")
+        _, points = plan("--profile", "smoke", "--flavor", "rdma-read-fd,rdma-read")
         points = [p.archive() for p in points]
         points[0]["flavor"], points[1]["flavor"] = "rdma", "rdma-shared-fd"
         rows = [dict(throughput_rps=100, cpu_us_per_op=0), dict(throughput_rps=90, cpu_us_per_op=2)]
@@ -486,12 +488,12 @@ class PreflightTests(unittest.TestCase):
         self.assertEqual(query.call_args.args[0][-1], "roce0")
 
     def test_shared_cq_boundaries_do_not_reject_dedicated_fd(self):
-        _, points = plan("--profile", "smoke", "--flavor", "rdma-fd,rdma,rdma-busy",
+        _, points = plan("--profile", "smoke", "--flavor", "rdma-read-fd,rdma-read,rdma-read-busy",
                          "--connections", "22,23,45,46")
         allowed, excluded = preflight.partition(points, self.hosts, False)
         self.assertEqual([(e.point.flavor.name, e.point.load.connections) for e in excluded],
-                         [("rdma-busy", 23), ("rdma-busy", 45),
-                          ("rdma", 46), ("rdma-busy", 46)])
+                         [("rdma-read-busy", 23), ("rdma-read-busy", 45),
+                          ("rdma-read", 46), ("rdma-read-busy", 46)])
         self.assertEqual(len(allowed), 8)
         self.assertIn("need 2070, limit 2048", excluded[2].reason)
 
@@ -531,7 +533,7 @@ class PreflightTests(unittest.TestCase):
         self.assertIn("memlock", preflight.partition(points, self.hosts, False)[1][0].reason)
 
     def test_local_device_is_shared_by_both_processes(self):
-        _, points = plan("--profile", "smoke", "--flavor", "rdma-fd", "--connections", "128,129")
+        _, points = plan("--profile", "smoke", "--flavor", "rdma-read-fd", "--connections", "128,129")
         allowed, (skip,) = preflight.partition(points, self.hosts["vm1"], True)
         self.assertEqual(allowed, points[:1])
         self.assertIn("max_qp: need 258", skip.reason)
@@ -554,7 +556,7 @@ class PreflightTests(unittest.TestCase):
         self.assertEqual(preflight.partition(points, self.hosts, False), (points, []))
 
     def test_fabric_device_precedence_and_provider_check_are_role_specific(self):
-        _, points = plan("--profile", "smoke", "--flavor", "rdma,fabric")
+        _, points = plan("--profile", "smoke", "--flavor", "rdma-read,fabric")
         for host in self.hosts.values():
             host.update(libfabric_device="inventory", rdma={
                 "inventory": {"driver": "mana"}, "explicit": {"driver": "mlx5"}})
@@ -605,7 +607,7 @@ class PreflightTests(unittest.TestCase):
                 patch.object(collect.ssh_runner, "launcher") as launch:
             with self.assertRaisesRegex(ValueError, "all requested points excluded"):
                 cli.main(["collect", "--output", tmp, "--profile", "smoke",
-                          "--flavor", "rdma", "--connections", "64"])
+                          "--flavor", "rdma-read", "--connections", "64"])
             launch.assert_not_called()
             directory, = Path(tmp).iterdir()
             archive = json.loads((directory / "plan.json").read_text())

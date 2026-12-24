@@ -258,7 +258,7 @@ Here handle and tasks are clones reserved for the factory. The supervisor retain
 | Flavor | Data path | Workloads |
 |---|---|---|
 | `tcp` | Kernel sockets with Tokio | Echo, gRPC, HTTP/1.1 |
-| `rdma` | Native v3 read ring, SharedFd | Echo, gRPC, HTTP/1.1 |
+| `rdma-read` | Native v3 read ring, SharedFd | Echo, gRPC, HTTP/1.1 |
 | `fabric` | Libfabric read ring, shared Tokio scheduling | Echo |
 
 > Shared Tokio scheduling and native SharedFd are different choices.
@@ -276,13 +276,13 @@ Use one worker per endpoint to compare shared and dedicated completion queues.
 
 ```sh
 just bench collect --local --device rxe0 --threads 1 \
-  --flavor rdma,rdma-fd,fabric --payload 64 \
+  --flavor rdma-read,rdma-read-fd,fabric --payload 64 \
   --connections 4 --in-flight 4
 ```
 
-- **rdma** shares a completion queue pair across connections.
+- **rdma-read** shares a completion queue pair across connections.
 - **fabric** can schedule both on the worker pool. It requires a thread-safe provider.
-- **rdma-fd** is the native dedicated FD read-ring control at the same load.
+- **rdma-read-fd** is the native dedicated FD read-ring control at the same load.
 
 Note:
 The --local flag places both processes on one machine, pinned to separate physical cores. Libfabric uses the shared Tokio scheduler, not native SharedFd.
@@ -365,7 +365,7 @@ The collector repeats every eligible load. Compare medians at matching loads.
 ## Run a matched-rate experiment
 
 ```sh
-just bench collect --workload echo --flavor tcp,rdma-fd,rdma \
+just bench collect --workload echo --flavor tcp,rdma-read-fd,rdma-read \
   --threads 1 --payload 64 --connections 4 --in-flight 4 \
   --rate 1000 --repeats 3
 ```

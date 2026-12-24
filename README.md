@@ -94,14 +94,14 @@ These three flavors run by default:
 | Flavor | Path | Workloads |
 |---|---|---|
 | `tcp` | Tokio TCP | echo, grpc, http1 |
-| `rdma` | rdma-io v3 read-ring, SharedFd | echo, grpc, http1 |
+| `rdma-read` | rdma-io v3 read-ring, SharedFd | echo, grpc, http1 |
 | `fabric` | libfabric verbs read-ring, shared Tokio scheduling, dedicated FD | echo |
 
 Select other polling modes and transports explicitly:
 
 | Transport | SharedFd | Dedicated FD | Busy-poll (echo only) |
 |---|---|---|---|
-| Native read-ring | `rdma` | `rdma-fd` | `rdma-busy` |
+| Native read-ring | `rdma-read` | `rdma-read-fd` | `rdma-read-busy` |
 | Native SEND/RECV | `rdma-send` | `rdma-send-fd` | `rdma-send-busy` |
 | Native credit-ring | `rdma-credit` | `rdma-credit-fd` | `rdma-credit-busy` |
 | Libfabric read-ring | — | `fabric` | `fabric-busy` |
@@ -125,14 +125,15 @@ The other two flavors are opt-in, remote, busy-polling TCP echo pairs:
 **Migration:** `dpdk` and `xdp` replace `dpdk-both` and `xdp-both` and now
 take over **both** data NICs during each sample. Redeploy both endpoints.
 The old kernel-client variants, rsocket and libfabric LocalSet are retired.
-For native RDMA, drop the old `-shared-fd` suffix or add `-fd` to reproduce
-the former dedicated-FD default. Compare flavors in a regular sweep;
+Native read-ring flavors now start with `rdma-read` instead of `rdma`.
+Use `rdma-read` for SharedFd, `rdma-read-fd` for dedicated FD and
+`rdma-read-busy` for busy polling. Compare flavors in a regular sweep;
 preflight excludes each point independently, without substituting another mode.
 
 ```sh
-just bench collect --flavor rdma-fd,fabric
-just bench collect --flavor rdma,rdma-send,rdma-credit
-just bench collect --local --device rxe0 --flavor rdma,rdma-fd,fabric \
+just bench collect --flavor rdma-read-fd,fabric
+just bench collect --flavor rdma-read,rdma-send,rdma-credit
+just bench collect --local --device rxe0 --flavor rdma-read,rdma-read-fd,fabric \
     --threads 1 --payload 64 --connections 1 --in-flight 4
 just bench collect --workload grpc,http1 --payload 8192 --connections 1,4
 just bench collect --threads 4 --connections 1,4,16,64 --in-flight 1,4,16
@@ -171,9 +172,9 @@ closed-loop collection is unchanged. gRPC cannot be combined with `--rate`.
 ```sh
 # Compare client CPU cost at one target across TCP and native RDMA.
 just bench collect --profile smoke --workload echo,http1 --connections 2 \
-    --flavor tcp,rdma --rate 1000
+    --flavor tcp,rdma-read --rate 1000
 # Sweep offered load at a fixed per-connection queue capacity.
-just bench collect --profile smoke --flavor tcp,rdma,fabric-busy \
+just bench collect --profile smoke --flavor tcp,rdma-read,fabric-busy \
     --in-flight 4 --rate 1000,10000,100000
 ```
 
@@ -219,7 +220,7 @@ the installed supervisor uses the same NIC checks and exclusive lock for
 
 ```sh
 just bench collect --profile smoke --preflight
-just bench collect --preflight --flavor rdma,rdma-busy,rdma-fd \
+just bench collect --preflight --flavor rdma-read,rdma-read-busy,rdma-read-fd \
     --connections 1,22,23,45,46,64 --in-flight 1 --payload 64
 just bench collect --local --device rxe0 --preflight
 ```
@@ -254,12 +255,12 @@ it is not converted to a preflight exclusion.
 ## Debug one load
 
 `just bench run` uses the same direct SSH runner as `collect`. It defaults
-to `rdma` echo and smoke timing (1 s warmup, 3 s measured). Choose one
+to `rdma-read` echo and smoke timing (1 s warmup, 3 s measured). Choose one
 value per load option, including `--rate` if pacing. Use `collect` for
 sweeps and repeats. Use `--local` for a single-machine run.
 
 ```sh
-just bench run --flavor rdma --workload grpc --connections 4 \
+just bench run --flavor rdma-read --workload grpc --connections 4 \
     --rust-log 'info,rdma_io=debug' --save-logs
 just bench run --flavor fabric-busy --preflight
 just bench run --flavor tcp --workload http1 --rate 1000
@@ -433,7 +434,7 @@ just bench collect --profile smoke --flavor tcp,xdp \
 just bench collect --profile smoke --flavor xdp \
     --connections 16,64,120 --in-flight 4 --threads 2 --xdp-cores 0,1 --preflight
 # On a prepared combined pair with DPDK, RDMA and the MANA backport deployed:
-just bench collect --profile smoke --flavor dpdk,xdp,rdma-busy,rdma-credit-busy,rdma-fd,rdma-credit-fd \
+just bench collect --profile smoke --flavor dpdk,xdp,rdma-read-busy,rdma-credit-busy,rdma-read-fd,rdma-credit-fd \
     --threads 2 --xdp-cores 0,1 --connections 16,64,120 --payload 64 --in-flight 4 \
     --warmup 1 --duration 4 --repeats 3 --mana-rearm-fix
 ```
@@ -508,7 +509,7 @@ just bench collect --profile standard --threads 1 --flavor tcp,dpdk
 just bench collect --profile smoke --threads 1 --flavor tcp,dpdk \
     --connections 16 --in-flight 4 --duration 4 --repeats 3
 # Two queues on the qualified NetVSC/MANA pair:
-just bench collect --profile smoke --threads 2 --flavor tcp,dpdk,rdma-busy \
+just bench collect --profile smoke --threads 2 --flavor tcp,dpdk,rdma-read-busy \
     --connections 16 --in-flight 4 --duration 4 --repeats 3 --mana-rearm-fix
 ```
 
@@ -554,9 +555,9 @@ This is a compatibility exclusion, not a queue limit.
 
 ```sh
 just bench collect --profile smoke --workload grpc,http1 \
-    --flavor tcp,rdma,rdma-send,rdma-credit,rdma-fd --payload 64,8192
+    --flavor tcp,rdma-read,rdma-send,rdma-credit,rdma-read-fd --payload 64,8192
 just bench collect --profile smoke --payload 64,8192 \
-    --flavor tcp,rdma,rdma-send,rdma-credit,rdma-fd,rdma-busy,fabric-busy,fabric-send-busy \
+    --flavor tcp,rdma-read,rdma-send,rdma-credit,rdma-read-fd,rdma-read-busy,fabric-busy,fabric-send-busy \
     --server-device roceP30832p0s0 --client-device roceP30832p0s0
 ```
 

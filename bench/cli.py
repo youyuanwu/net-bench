@@ -32,7 +32,7 @@ def axis(choices=None):
 
 
 def load_options(p, single=False):
-    p.add_argument("--flavor", type=axis(grid.FLAVORS), default=["rdma"] if single else None,
+    p.add_argument("--flavor", type=axis(grid.FLAVORS), default=["rdma-read"] if single else None,
                    help=("one of: " if single else "comma-separated: ") + ", ".join(grid.FLAVORS))
     p.add_argument("--workload", type=axis(STREAM_MODES), default=["echo"], help="echo, grpc, http1")
     for key in ("payload", "connections", "in-flight"):
