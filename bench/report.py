@@ -6,7 +6,7 @@ import math
 import statistics
 from collections import defaultdict
 
-import grid
+from backends import BACKENDS, NIC_BACKENDS, RDMA_BACKENDS
 from local import RXE_COUNTERS
 
 LOAD = ("workload", "payload", "connections", "in_flight", "threads", "flavor")
@@ -25,7 +25,7 @@ def read_sample(path, point, *, archived=True):
                     target_rps=point.get("target_rps"))
     if archived:
         expected.update(point)
-    elif point["backend"] in grid.NIC_BACKENDS:
+    elif point["backend"] in NIC_BACKENDS:
         expected["flavor"] = point["flavor"]
     elif point["backend"] == "libfabric":
         expected.update(backend="libfabric", threading=point["threading"])
@@ -245,9 +245,11 @@ def archived_family(plan, point, role):
     if plan.get("schema_version", 1) == 1:
         if point["backend"] == "rsocket":
             return "rdma"
-        if role == "client" and point["backend"] in grid.NIC_BACKENDS and not point["flavor"].endswith("-both"):
+        if role == "client" and point["backend"] in NIC_BACKENDS and not point["flavor"].endswith("-both"):
             return "rdma"
-    return "rdma" if point["backend"] == "tcp" else point["backend"]
+    if point["backend"] not in BACKENDS:
+        raise ValueError(f"unknown archived backend: {point['backend']}")
+    return BACKENDS[point["backend"]].family
 
 
 def comparison_input(directory):
@@ -373,7 +375,7 @@ def generate(directory):
     if settings.get("split_networks"):
         lines.extend(["", "The server inventory specifies different addresses for RDMA transports "
                       "(`rdma_ip`) versus TCP, DPDK and XDP (`data_ip`)."])
-    if settings.get("mana_rearm_fix") and any(p["backend"] in grid.RDMA_BACKENDS or p["backend"] == "rsocket"
+    if settings.get("mana_rearm_fix") and any(p["backend"] in RDMA_BACKENDS or p["backend"] == "rsocket"
                                               for p in points):
         lines.extend(["", "RDMA endpoints used the private MANA CQ rearm backport "
                       "(`2e9811b6`), not the system provider."])

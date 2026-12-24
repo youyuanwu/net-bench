@@ -9,6 +9,8 @@ import sys
 import collect
 import grid
 import report
+from backends import adapter
+from backends.base import STREAM_MODES
 
 
 def number(value, minimum=1):
@@ -32,7 +34,7 @@ def axis(choices=None):
 def load_options(p, single=False):
     p.add_argument("--flavor", type=axis(grid.FLAVORS), default=["rdma"] if single else None,
                    help=("one of: " if single else "comma-separated: ") + ", ".join(grid.FLAVORS))
-    p.add_argument("--workload", type=axis(grid.STREAM_MODES), default=["echo"], help="echo, grpc, http1")
+    p.add_argument("--workload", type=axis(STREAM_MODES), default=["echo"], help="echo, grpc, http1")
     for key in ("payload", "connections", "in-flight"):
         p.add_argument("--" + key, type=axis(), help="positive integer" if single else "comma-separated positive integers")
     p.add_argument("--threads", type=number, default=1, help="workers per endpoint")
@@ -90,11 +92,11 @@ def main(argv=None):
     else:
         settings, points = grid.plan(args)
         if args.mana_rearm_fix:
-            if args.local or not any(p.flavor.backend in grid.RDMA_BACKENDS for p in points):
+            if args.local or not any(adapter(p).uses_rdma for p in points):
                 raise ValueError("--mana-rearm-fix requires an SSH RDMA flavor")
         if args.local and (args.inventory or args.server_device or args.client_device):
             raise ValueError("inventory and server/client devices are SSH options")
-        if args.device and (not args.local or not any(p.flavor.backend in grid.RDMA_BACKENDS for p in points)):
+        if args.device and (not args.local or not any(adapter(p).uses_rdma for p in points)):
             raise ValueError("--device requires a local RDMA flavor")
         if (args.server_device or args.client_device) and not any(p.flavor.backend == "libfabric" for p in points):
             raise ValueError("server/client device selection requires a fabric flavor")

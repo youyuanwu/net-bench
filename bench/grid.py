@@ -2,11 +2,11 @@
 
 from itertools import product
 
+from backends import BACKENDS
+from backends.nic import parse_xdp_cores
 from model import BenchmarkPoint, Flavor, Load, Settings
 
 PRIMARY = ("tcp", "rdma", "fabric")
-RDMA_BACKENDS = {"rdma", "libfabric"}
-NIC_BACKENDS = {"dpdk", "xdp"}
 FLAVORS = {f.name: f for f in (
     Flavor("tcp", "tcp", "tcp", None),
     Flavor("xdp", "xdp", "tcp", "busy", "queue"),
@@ -27,8 +27,6 @@ FLAVORS = {f.name: f for f in (
     Flavor("fabric-credit", "libfabric", "credit-ring", "fd"),
     Flavor("fabric-credit-busy", "libfabric", "credit-ring", "busy-poll"),
 )}
-TCP_MODES = {"echo": "echo", "grpc": "tcp", "http1": "tcp1"}
-STREAM_MODES = {"echo": "stream-echo", "grpc": "rh2", "http1": "rh1"}
 PROFILES = {
     "smoke": dict(payload=(64,), connections=(1,), in_flight=(1,), warmup=1, duration=3, repeats=1),
     "standard": dict(payload=(64, 8192), connections=(1, 4, 16), in_flight=(1, 4),
@@ -42,15 +40,7 @@ def settings_for(args) -> Settings:
         for key in ("flavor", "workload", "payload", "connections", "in_flight", "rate"):
             if len(getattr(args, key) or []) > 1:
                 raise ValueError(f"run accepts one --{key.replace('_', '-')}; use collect for sweeps")
-    cores = ()
-    if args.xdp_cores is not None:
-        if not any(FLAVORS[name].backend == "xdp" for name in args.flavor or ()):
-            raise ValueError("--xdp-cores requires an XDP flavor")
-        values = [value.strip() for value in args.xdp_cores.split(",")]
-        if (len(values) != args.threads or not all(value.isdecimal() for value in values)
-                or len(set(map(int, values))) != args.threads):
-            raise ValueError("--xdp-cores requires one distinct nonnegative CPU ID per thread")
-        cores = tuple(map(int, values))
+    cores = parse_xdp_cores(args.xdp_cores, args.threads, [FLAVORS[name] for name in args.flavor or PRIMARY])
     defaults = PROFILES[args.profile]
     depths = args.in_flight or defaults["in_flight"]
     if args.rate and args.in_flight is None:
@@ -62,7 +52,7 @@ def settings_for(args) -> Settings:
         warmup=defaults["warmup"] if args.warmup is None else args.warmup,
         duration=args.duration or defaults["duration"], repeats=args.repeats or defaults["repeats"],
         rates=tuple(args.rate or ()), xdp_cores=cores, mana_rearm_fix=args.mana_rearm_fix,
-        rust_log=args.rust_log if single or args.local else None, save_logs=not single or args.save_logs,
+        rust_log=args.rust_log if single or args.local else "info", save_logs=not single or args.save_logs,
     )
     if settings.rates:
         if "grpc" in args.workload:
@@ -83,52 +73,19 @@ def plan(args) -> tuple[Settings, list[BenchmarkPoint]]:
     settings = settings_for(args)
     points = []
     for workload in args.workload:
-        flavors = args.flavor or [name for name in PRIMARY if FLAVORS[name].supports(workload)]
+        flavors = [FLAVORS[name] for name in args.flavor or PRIMARY]
         depths = settings.in_flight
         if workload == "http1":
             if args.in_flight is not None and args.in_flight != [1]:
                 raise ValueError("http1 requires --in-flight 1")
             depths = (1,)
-        for size, count, depth, rate, name in product(settings.payload, settings.connections,
-                                                      depths, settings.rates or (None,), flavors):
-            flavor = FLAVORS[name]
-            if not flavor.supports(workload):
-                raise ValueError(f"{name} does not support {workload}")
-            if flavor.backend == "dpdk" and args.threads.bit_count() != 1:
-                raise ValueError("dpdk requires --threads to be a power of two")
-            if flavor.backend in NIC_BACKENDS and args.local:
-                raise ValueError(f"{name} requires two hosts with dedicated data NICs")
-            modes = TCP_MODES if flavor.transport == "tcp" else STREAM_MODES
+        for size, count, depth, rate, flavor in product(settings.payload, settings.connections,
+                                                        depths, settings.rates or (None,), flavors):
+            backend = BACKENDS[flavor.backend]
+            if not backend.supports(flavor, workload):
+                if args.flavor:
+                    raise ValueError(f"{flavor.name} does not support {workload}")
+                continue
             load = Load(workload, settings.threads, size, count, depth, settings.warmup, settings.duration, rate)
-            size_limit, slots = 0, 0
-            if flavor.transport == "read-ring":
-                size_limit, slots = 4096, 43
-            elif flavor.transport == "credit-ring":
-                size_limit, slots = (65536, 8) if flavor.backend == "libfabric" else (4096, 7)
-            points.append(BenchmarkPoint(load, flavor, modes[workload], size_limit, slots,
-                                         settings.xdp_cores if flavor.backend == "xdp" else ()))
+            points.append(backend.plan(flavor, load, settings))
     return settings, points
-
-
-def endpoint_args(point: BenchmarkPoint) -> list[str]:
-    load, flavor = point.load, point.flavor
-    args = ["--mode", point.mode, "--transport", flavor.transport]
-    if flavor.completion and flavor.transport != "tcp":
-        args.extend(["--completion-mode", flavor.completion])
-    args.extend(["--threads", str(load.threads), "--connections", str(load.connections),
-                 "--in-flight", str(load.in_flight), "--payload", str(load.payload)])
-    if point.ring_queue_depth:
-        args.extend(["--ring-max-msg", str(point.ring_max_msg), "--ring-queue-depth", str(point.ring_queue_depth)])
-    return args
-
-
-def client_args(point: BenchmarkPoint) -> list[str]:
-    load = point.load
-    args = ["--report", "json", "--warmup", str(load.warmup), "--duration", str(load.duration)]
-    if load.target_rps is not None:
-        args.extend(["--target-rps", str(load.target_rps)])
-    return args
-
-
-def binary_family(point: BenchmarkPoint) -> str:
-    return "rdma" if point.flavor.backend == "tcp" else point.flavor.backend

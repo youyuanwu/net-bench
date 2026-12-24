@@ -19,6 +19,7 @@ import local
 import preflight
 import probe
 import report
+from backends import adapter
 
 
 def plan(*args):
@@ -70,7 +71,7 @@ class FlavorTests(unittest.TestCase):
                     with self.subTest(flavor=name):
                         _, (point,) = plan("--profile", "smoke", "--flavor", name, "--threads", "2",
                                            "--payload", "8192", "--in-flight", "32")
-                        args = grid.endpoint_args(point)
+                        args = adapter(point).endpoint(point, "server", "127.0.0.1:0", local_device="rxe0").arguments
                         flags = dict(zip(args[::2], args[1::2], strict=True))
                         self.assertEqual(flags["--transport"], transport)
                         self.assertEqual(flags["--completion-mode"], completion)
@@ -93,8 +94,9 @@ class FlavorTests(unittest.TestCase):
         names = "rdma-send-busy,rdma-credit-busy,rdma-busy"
         _, points = plan("--profile", "smoke", "--flavor", names)
         for point, transport in zip(points, ("send-recv", "credit-ring", "read-ring"), strict=True):
-            args = grid.endpoint_args(point)
-            self.assertEqual(grid.binary_family(point), "rdma")
+            spec = adapter(point).endpoint(point, "server", "127.0.0.1:0")
+            args = spec.arguments
+            self.assertEqual(spec.binary, "rdma-bench-server")
             self.assertEqual(args[args.index("--mode") + 1], "stream-echo")
             self.assertEqual(args[args.index("--transport") + 1], transport)
             self.assertEqual(args[args.index("--completion-mode") + 1], "busy-poll")
@@ -190,8 +192,9 @@ class OfferedRateTests(unittest.TestCase):
         self.assertEqual([(p.load.workload, p.load.in_flight, p.load.target_rps) for p in points[::2]],
                          [("echo", 64, 500), ("echo", 64, 1000), ("http1", 1, 500), ("http1", 1, 1000)])
         for p in points:
-            self.assertNotIn("--target-rps", grid.endpoint_args(p))
-            self.assertEqual(grid.client_args(p)[-2:], ["--target-rps", str(p.load.target_rps)])
+            self.assertNotIn("--target-rps", adapter(p).endpoint(p, "server", "127.0.0.1:0").arguments)
+            client = adapter(p).endpoint(p, "client", "127.0.0.1:50051")
+            self.assertEqual(client.arguments[-2:], ("--target-rps", str(p.load.target_rps)))
         _, (fabric,) = plan("--profile", "smoke", "--flavor", "fabric", "--rate", "50", "--in-flight", "4")
         self.assertEqual(fabric.load.in_flight, 4)
         self.assertIn("target=50", report.exclusion(dict(point=fabric.archive(), role="client",
@@ -325,7 +328,7 @@ class PreflightTests(unittest.TestCase):
                "rss-input-transformation": {"symmetric-xor": False, "symmetric-or-xor": False}}
         server = dict(vf="ens1d1", pci="7870:00:00.0", ip="10.0.2.4", mac="00:0d:3a:01:02:03",
                       gateway="10.0.2.1", management_ip="10.0.1.4", peer="10.0.2.5", pmd="mana",
-                      queues=4, cpus=[0, 1, 2, 3], rss=rss)
+                      interface="eth1", queues=4, cpus=[0, 1, 2, 3], rss=rss)
         client = dict(server, ip=server["peer"], peer=server["ip"], queues=8,
                       rss={**rss, "rss-hash-key": list(range(1, 41)), "rss-indirection-table": list(range(8)) * 16})
         hosts = {"vm1": dict(cores=4, xdp=server), "vm2": dict(cores=4, xdp=client)}
@@ -362,7 +365,8 @@ class PreflightTests(unittest.TestCase):
                                         "--connections", "120,121"])
         settings, points = grid.plan(args)
         server = dict(vf="ens1d1", pci="7870:00:00.0", ip="10.0.2.4", mac="00:0d:3a:01:02:03",
-                      gateway="10.0.2.1", management_ip="10.0.1.4", peer="10.0.2.5", pmd="mana")
+                      gateway="10.0.2.1", management_ip="10.0.1.4", peer="10.0.2.5", pmd="mana",
+                      interface="eth1", queues=1, cpus=[0])
         client = dict(server, vf="ens2d1", ip=server["peer"], peer=server["ip"], management_ip="10.0.1.5")
         hosts = {"vm1": {"xdp": server}, "vm2": {"xdp": client}}
         with patch.object(collect.ssh_runner, "discover", return_value=hosts) as discover:
@@ -415,13 +419,19 @@ class PreflightTests(unittest.TestCase):
         self.assertIn("hugepages", excluded.reason)
         self.assertEqual(excluded.point.client.cores, (3,))
 
+    def mana_pair(self, queues):
+        server = dict(interface="eth1", pmd="mana", version="25.11.3", cpus=list(range(queues)), queues=queues,
+                      required_pages=1024, free_pages=1024, pci="7870:00:00.0", mac="00:0d:3a:01:02:03",
+                      ip="10.0.2.4", peer="10.0.2.5", management_ip="10.0.1.4", gateway="10.0.2.1")
+        return server, dict(server, ip=server["peer"], peer=server["ip"], management_ip="10.0.1.5")
+
     def test_mana_requires_qualified_multi_queue_client_and_keeps_tcp_controls(self):
-        device = dict(interface="eth1", pmd="mana", version="25.11.3", cpus=[0, 1], queues=2,
-                      required_pages=1024, free_pages=1024)
-        client = device.copy()
+        device, client = self.mana_pair(2)
         hosts = {"vm1": {"dpdk": device}, "vm2": {"dpdk": client}}
         _, points = plan("--profile", "smoke", "--flavor", "tcp,dpdk", "--threads", "2")
-        self.assertEqual(preflight.partition(points, hosts, False), (points, []))
+        allowed, excluded = preflight.partition(points, hosts, False)
+        self.assertFalse(excluded)
+        self.assertEqual([p.flavor.name for p in allowed], ["tcp", "dpdk"])
         for change in (dict(pmd="mlx5"), dict(version="25.11.2"), dict(queues=1)):
             with self.subTest(change=change), patch.dict(client, change):
                 eligible, (skip,) = preflight.partition(points, hosts, False)
@@ -433,13 +443,13 @@ class PreflightTests(unittest.TestCase):
             self.assertEqual([s.role for s in skipped], ["server"])
 
     def test_mana_queue_counts_follow_endpoint_capacity(self):
-        server = dict(interface="eth1", pmd="mana", version="25.11.3", cpus=list(range(8)), queues=8,
-                      required_pages=1024, free_pages=1024)
-        client = server.copy()
+        server, client = self.mana_pair(8)
         hosts = {"vm1": {"dpdk": server}, "vm2": {"dpdk": client}}
         for threads in ("4", "8"):
             _, points = plan("--profile", "smoke", "--flavor", "dpdk", "--threads", threads)
-            self.assertEqual(preflight.partition(points, hosts, False), (points, []))
+            (resolved,), excluded = preflight.partition(points, hosts, False)
+            self.assertFalse(excluded)
+            self.assertEqual(resolved.nic("client").cores, tuple(range(int(threads))))
             with patch.dict(client, queues=2):
                 eligible, (skip,) = preflight.partition(points, hosts, False)
                 self.assertFalse(eligible)
@@ -528,13 +538,26 @@ class PreflightTests(unittest.TestCase):
                         mana=dict(file="libmana-rdmav59.so"))
             host["limits"]["devices"]["nic"]["fabric"] = dict(
                 tx=384, rx=384, order=["FI_ORDER_SAS"], max_msg_size=65536,
-                threading="FI_THREAD_SAFE", mr_mode=["FI_MR_LOCAL"])
+                threading="FI_THREAD_SAFE", mr_mode=["FI_MR_LOCAL"], caps=[], cq_data_size=0,
+                max_order_waw_size=0, protocol="FI_PROTO_RDMA_CM_IB_RC", posted=False)
         allowed, excluded = preflight.partition(points, self.hosts, False)
         self.assertEqual(allowed, points[1:])
         self.assertEqual([e.kind for e in excluded], ["compatibility"])
         for host in self.hosts.values():
             host["mana"]["file"] = "libmana-2e9811b6-rdmav59.so"
         self.assertEqual(preflight.partition(points, self.hosts, False), (points, []))
+
+    def test_fabric_device_precedence_and_provider_check_are_role_specific(self):
+        _, points = plan("--profile", "smoke", "--flavor", "rdma,fabric")
+        for host in self.hosts.values():
+            host.update(libfabric_device="inventory", rdma={
+                "inventory": {"driver": "mana"}, "explicit": {"driver": "mlx5"}})
+        allowed, (skip,) = preflight.partition(points, self.hosts, False, client_device="explicit")
+        self.assertEqual(allowed, points[:1])
+        self.assertEqual((skip.point.server, skip.point.client), ("inventory", "explicit"))
+        self.assertEqual((skip.role, skip.kind), ("server", "device"))
+        with self.assertRaisesRegex(ValueError, "vm2: --mana-rearm-fix requires a MANA domain"):
+            preflight.partition(points, self.hosts, False, client_device="explicit", mana_fix=True)
 
     def test_libfabric_domain_and_queue_depth_apply_to_the_selected_host(self):
         info = probe.fabric_limits("""fi_info:
@@ -558,12 +581,12 @@ class PreflightTests(unittest.TestCase):
 """)
         self.assertIn("FI_MR_LOCAL", info["mr_mode"])
         _, points = plan("--profile", "smoke", "--flavor", "fabric,fabric-credit")
-        points = [replace(p, server="nic", client="other") for p in points]
         server = self.hosts["vm1"]["limits"]["devices"]["nic"]
         server["fabric"] = info
         self.hosts["vm2"]["limits"]["devices"]["other"] = dict(server, fabric=dict(info, rx=44))
+        self.hosts["vm2"]["libfabric_device"] = "other"
         allowed, (skip,) = preflight.partition(points, self.hosts, False)
-        self.assertEqual(allowed, points[1:])
+        self.assertEqual(allowed, [replace(points[1], server="nic", client="other")])
         self.assertEqual(skip.role, "client")
         self.assertIn("need 45, limit 44", skip.reason)
         info["cq_data_size"] = 2

@@ -598,6 +598,13 @@ benchmark points](bench/model.py). Discovery produces resolved copies with
 per-endpoint bindings. The models' `archive()` methods preserve the flat JSON
 fields used for reports and exact resume checks.
 
+The [backend registry](bench/backends/__init__.py) maps each backend to an
+adapter. The [TCP and common endpoint code](bench/backends/base.py),
+[verbs adapters](bench/backends/verbs.py) and [NIC adapters](bench/backends/nic.py)
+own workload support, device selection, capacity checks and endpoint arguments.
+Local, SSH and Ansible execution use the same endpoint specifications.
+The remote supervisor still selects installed binaries and owns NIC recovery.
+
 ### Compare a collection with a baseline
 
 ```sh

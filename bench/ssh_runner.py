@@ -8,8 +8,9 @@ import subprocess
 import tempfile
 import time
 
-import grid
-from model import BenchmarkPoint, Role, cpu_list
+from backends import adapter
+from backends.base import server_address
+from model import BenchmarkPoint, Role
 
 PLAYBOOKS = Path(__file__).resolve().parents[1] / "infra/ansible"
 SUPERVISOR = Path(__file__).with_name("ssh_endpoint.py").read_text()
@@ -35,24 +36,6 @@ def discover(inventory, families, mana_rearm_fix=False, rdma=True):
         return hosts
 
 
-def devices(cfg, hosts):
-    """Resolve domains separately: verbs device names need not match across VMs."""
-    selected = {}
-    for name, key in (("vm1", "server_device"), ("vm2", "client_device")):
-        host = hosts[name]
-        device = cfg.get(key) or host.get("libfabric_device") or host["limits"]["device"]
-        available = host.get("rdma", {})
-        if not device and not host["limits"]["devices"]:
-            continue
-        if not isinstance(device, str) or not device.strip():
-            raise ValueError(f"set --{key.replace('_', '-')} or {name}'s libfabric_device; "
-                             f"detected devices: {sorted(available)}")
-        if cfg.get("mana_rearm_fix") and available.get(device, {}).get("driver") != "mana":
-            raise ValueError(f"{name}: --mana-rearm-fix requires a MANA domain, got {device}")
-        selected[key] = device
-    return selected
-
-
 def ssh_command(host):
     cmd = ["ssh", "-T", "-oBatchMode=yes", "-oConnectTimeout=10",
            "-oServerAliveInterval=5", "-oServerAliveCountMax=3",
@@ -67,102 +50,59 @@ def ssh_command(host):
     return [*cmd, "--", host["ansible_host"]]
 
 
-def server_address(ip):
-    return f"[{ip}]:50051" if ":" in ip else f"{ip}:50051"
-
-
 def endpoint_address(point, ip, rdma_ip):
     # MANA supports RDMA-CM only on port 1, even when both ports report ACTIVE.
-    if rdma_ip and point.flavor.backend in grid.RDMA_BACKENDS:
+    if rdma_ip and adapter(point).uses_rdma:
         return server_address(rdma_ip)
     return server_address(ip)
 
 
 def client_budget(point):
     # The server stays up until the client's NIC has returned to Linux.
-    handoff = NIC_STARTUP + NIC_RECOVERY if point.flavor.backend in grid.NIC_BACKENDS else 0
+    handoff = NIC_STARTUP + NIC_RECOVERY if adapter(point).privileged else 0
     return point.load.client_timeout + handoff
 
 
 def endpoint_args(point: BenchmarkPoint, role: Role, address, mana_sha256, rust_log):
-    serving = role == "server"
-    limit = client_budget(point) + SERVER_GRACE if serving else point.load.client_timeout
-    args = [role, str(limit), str(MIN_AVAILABLE_MB), "--rust-log", rust_log]
-    family = grid.binary_family(point)
-    if family in grid.NIC_BACKENDS:
-        server = point.nic("server")
-        device = point.nic(role)
-        if address != server_address(server.ip):
-            raise ValueError(f"{family.upper()} server address changed after data NIC discovery")
-        if not serving and (device.peer != server.ip or server.peer != device.ip):
-            raise ValueError(f"{family.upper()} client and server data routes disagree")
-        args.append("--" + family)
-        if family == "xdp":
-            args.extend([device.management_ip, device.peer, device.mac, device.pci])
-            args.extend(["--queues", str(point.load.threads)])
-            if point.xdp_cores:
-                args.extend(["--cores", cpu_list(point.xdp_cores)])
-            if point.load.threads > 1:
-                args.extend(["--mana-rss", device.rss])
-            args.extend(["--interface", device.vf])
-        elif device.pmd == "mana":
-            args.extend(["--mana-handoff", device.management_ip, device.peer])
-        args.extend(["--bind", address if serving else device.ip])
-        if family == "dpdk":
-            args.extend(["--pci", device.pci, "--mac", device.mac, "--gateway", device.gateway,
-                         "--cores", cpu_list(device.cores)])
-        if serving:
-            return args
-        return [*args, "--connect", address, "--connections", str(point.load.connections),
-                "--in-flight", str(point.load.in_flight), "--payload", str(point.load.payload),
-                *grid.client_args(point)]
-    if mana_sha256 and point.flavor.backend in grid.RDMA_BACKENDS:
-        args.extend(["--mana-rearm-fix", mana_sha256])
-    if point.flavor.backend == "libfabric":
-        args.extend(["--libfabric", "--device", point.server if serving else point.client])
-    args.extend(["--bind" if serving else "--connect", address, *grid.endpoint_args(point)])
-    if point.load.workload != "echo":
-        args.extend(["--cert", "certs/cert.pem", "--key", "certs/key.pem"])
-    if not serving:
-        args.extend(grid.client_args(point))
-    return args
+    limit = client_budget(point) + SERVER_GRACE if role == "server" else point.load.client_timeout
+    spec = adapter(point).endpoint(point, role, address, mana_sha256=mana_sha256)
+    return [role, str(limit), str(MIN_AVAILABLE_MB), "--rust-log", rust_log, *spec.supervisor_args, *spec.arguments]
 
 
 def endpoint_command(point, role, address, mana_sha256, rust_log):
     args = endpoint_args(point, role, address, mana_sha256, rust_log)
-    if point.flavor.backend in grid.NIC_BACKENDS:
+    if adapter(point).privileged:
         # Only the installed supervisor and endpoint run privileged, never inline
         # Python or a binary from the benchmark login's writable directory.
         return [*NIC_SUPERVISOR, *args]
     return ["python3", "-c", SUPERVISOR, *args]
 
 
-def ready_message(address, backend):
-    prefix = {"libfabric": "libfabric ", "dpdk": "DPDK ", "xdp": "XDP "}.get(backend, "")
-    return f"{prefix}server listening on {address} "
+def ready_message(address, point):
+    return f"{adapter(point).ready_prefix}server listening on {address} "
 
 
-def check_shutdown(log, fabric):
-    if not fabric and "shutdown signal received; draining connections" not in log.read_text():
+def check_shutdown(log, drains):
+    if not drains and "shutdown signal received; draining connections" not in log.read_text():
         raise RuntimeError("missing graceful server shutdown")
 
 
 def ansible_launcher(inventory, ip, mana_sha256, rust_log, rdma_ip=None):
     def measure(point, directory):
         address = endpoint_address(point, ip, rdma_ip)
-        fabric = point.flavor.backend == "libfabric"
-        nic = point.flavor.backend in grid.NIC_BACKENDS
+        backend = adapter(point)
+        nic = backend.privileged
         watchdog = client_budget(point) + SERVER_GRACE + (NIC_STARTUP + NIC_RECOVERY if nic else 20)
-        extra = dict(bench_out=str(directory.resolve()), bench_server_timeout=watchdog, bench_fabric=fabric,
+        extra = dict(bench_out=str(directory.resolve()), bench_server_timeout=watchdog, bench_fabric=backend.drains,
                      bench_ready_timeout=NIC_STARTUP if nic else 20,
-                     bench_ready=ready_message(address, point.flavor.backend),
+                     bench_ready=ready_message(address, point),
                      bench_server=endpoint_command(point, "server", address, mana_sha256, rust_log),
                      bench_client=endpoint_command(point, "client", address, mana_sha256, rust_log))
         result = subprocess.run(["ansible-playbook", "-i", inventory, PLAYBOOKS / "bench_run.yml",
                                  "-e", json.dumps(extra)], timeout=watchdog + 70)
         if result.returncode:
             raise RuntimeError(f"Ansible benchmark failed (exit {result.returncode})")
-        check_shutdown(directory / "server.log", fabric)
+        check_shutdown(directory / "server.log", backend.drains)
 
     return measure
 
@@ -183,8 +123,8 @@ def launcher(inventory, mana_sha256=None, rust_log="info"):
 
     def measure(point, directory):
         address = endpoint_address(point, ip, server_host.get("rdma_ip"))
-        fabric = point.flavor.backend == "libfabric"
-        nic = point.flavor.backend in grid.NIC_BACKENDS
+        backend = adapter(point)
+        nic = backend.privileged
         limit = client_budget(point)
 
         def command(role):
@@ -195,7 +135,7 @@ def launcher(inventory, mana_sha256=None, rust_log="info"):
                 [*server, command("server")], stdin=subprocess.PIPE, stdout=stderr, stderr=stderr) as proc:
             try:
                 deadline = time.monotonic() + (NIC_STARTUP if nic else 20)
-                ready = ready_message(address, point.flavor.backend)
+                ready = ready_message(address, point)
                 while ready not in log.read_text():
                     if proc.poll() is not None:
                         raise RuntimeError(f"server exited before listening ({proc.returncode})")
@@ -217,22 +157,22 @@ def launcher(inventory, mana_sha256=None, rust_log="info"):
                             except subprocess.TimeoutExpired:
                                 client_run.kill()
                                 client_run.wait()
-                if fabric and not client_run.returncode:
+                if backend.drains and not client_run.returncode:
                     try:
                         proc.wait(timeout=15)
                     except subprocess.TimeoutExpired:
-                        raise RuntimeError("libfabric server drain timed out") from None
+                        raise RuntimeError(f"{backend.family} server drain timed out") from None
             finally:
                 if proc.poll() is None:
                     try:
                         # EOF cancels a failed libfabric run; other servers use SIGTERM.
-                        proc.communicate(input=None if fabric else b"stop\n",
+                        proc.communicate(input=None if backend.drains else b"stop\n",
                                          timeout=NIC_RECOVERY if nic else 20)
                     except subprocess.TimeoutExpired:
                         proc.kill()
                         raise RuntimeError("SSH server shutdown timed out") from None
         if proc.returncode or client_run.returncode:
             raise RuntimeError(f"server exit {proc.returncode}, client exit {client_run.returncode}")
-        check_shutdown(log, fabric)
+        check_shutdown(log, backend.drains)
 
     return measure

@@ -1,12 +1,14 @@
 """Immutable benchmark inputs. archive() preserves the flat v2 JSON format."""
 
 from dataclasses import asdict, dataclass
-from typing import Literal
+from types import MappingProxyType
+from typing import Iterable, Literal, Mapping
 
 Role = Literal["server", "client"]
+Problem = tuple[str, str]
 
 
-def cpu_list(cpus: tuple[int, ...]) -> str:
+def cpu_list(cpus: Iterable[int]) -> str:
     return ",".join(map(str, cpus))
 
 
@@ -23,7 +25,7 @@ class Settings:
     repeats: int
     rates: tuple[int, ...] = ()
     xdp_cores: tuple[int, ...] = ()
-    rust_log: str | None = None
+    rust_log: str = "info"
     save_logs: bool = True
     mana_rearm_fix: bool = False
     split_networks: bool = False
@@ -37,7 +39,7 @@ class Settings:
             data["rates"] = list(self.rates)
         if self.xdp_cores:
             data["xdp_cores"] = cpu_list(self.xdp_cores)
-        if self.rust_log is not None:
+        if self.runner == "local" or self.profile == "single":
             data["rust_log"] = self.rust_log
         if self.profile == "single":
             data["save_logs"] = self.save_logs
@@ -71,11 +73,6 @@ class Flavor:
     transport: str
     completion: str | None
     threading: str = "shared"
-
-    def supports(self, workload: str) -> bool:
-        return workload == "echo" or (
-            self.backend in ("tcp", "rdma") and self.completion != "busy-poll"
-        )
 
 
 @dataclass(frozen=True)
@@ -153,3 +150,83 @@ class Exclusion:
 
     def archive(self) -> dict:
         return dict(point=self.point.archive(), role=self.role, kind=self.kind, reason=self.reason)
+
+
+@dataclass(frozen=True)
+class EndpointSpec:
+    binary: str
+    arguments: tuple[str, ...]
+    supervisor_args: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class NicFacts:
+    binding: Nic
+    interface: str
+    queues: int
+    cpus: tuple[int, ...]
+    version: str | None = None
+    required_pages: int | None = None
+    free_pages: int | None = None
+    qualified_rss: bool = False
+
+
+@dataclass(frozen=True)
+class FabricInfo:
+    tx: int
+    rx: int
+    threading: str
+    max_msg_size: int
+    order: frozenset[str]
+    mr_mode: frozenset[str]
+    caps: frozenset[str]
+    cq_data_size: int
+    max_order_waw_size: int
+    protocol: str
+    posted: bool
+
+
+@dataclass(frozen=True)
+class DeviceLimits:
+    max_qp: int
+    max_qp_wr: int
+    max_cq: int
+    max_cqe: int
+    max_mr: int
+    max_mr_size: int
+    max_qp_rd_atom: int
+    max_qp_init_rd_atom: int
+    fabric: FabricInfo | None = None
+
+
+@dataclass(frozen=True)
+class HostFacts:
+    """Only the facts used for admission. Keep the full discovery record for resume."""
+
+    cores: int | None
+    dpdk: NicFacts | None
+    xdp: NicFacts | None
+    device: str | None
+    libfabric_device: str | None
+    devices: Mapping[str, DeviceLimits]
+    drivers: Mapping[str, str | None]
+    memlock_bytes: int | None
+    ibverbs_providers: str | None
+    mana_file: str | None
+
+    @classmethod
+    def from_discovery(cls, raw: dict, dpdk: NicFacts | None, xdp: NicFacts | None) -> "HostFacts":
+        limits = raw.get("limits", {})
+        devices = {}
+        for name, values in limits.get("devices", {}).items():
+            fields = values.copy()
+            info = fields.pop("fabric", None)
+            if info:
+                flags = {key: frozenset(info[key]) for key in ("order", "mr_mode", "caps")}
+                fields["fabric"] = FabricInfo(**{**info, **flags})
+            devices[name] = DeviceLimits(**fields)
+        drivers = {name: device.get("driver") for name, device in raw.get("rdma", {}).items()}
+        return cls(cores=raw.get("cores"), dpdk=dpdk, xdp=xdp, device=limits.get("device"),
+                   libfabric_device=raw.get("libfabric_device"), devices=MappingProxyType(devices),
+                   drivers=MappingProxyType(drivers), memlock_bytes=limits.get("memlock_bytes"),
+                   ibverbs_providers=raw.get("ibverbs_providers"), mana_file=raw.get("mana", {}).get("file"))

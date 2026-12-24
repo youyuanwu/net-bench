@@ -10,7 +10,10 @@ import subprocess
 import tempfile
 import time
 
-import grid
+import probe
+from backends import adapter
+from backends.verbs import local_fabric_facts
+from model import BenchmarkPoint, Role, cpu_list
 
 RXE_COUNTERS = ("rcvd_rnr_err", "completer_retry_err", "out_of_seq_request")
 
@@ -46,6 +49,15 @@ def environment(device, threads, rdma):
     return env
 
 
+def discover(device, threads, rdma, families):
+    env = environment(device, threads, rdma)
+    if rdma:
+        env["limits"] = probe.discover(env["ip"], "libfabric" in families, env["device"])
+    if "libfabric" in families:
+        env.update(local_fabric_facts())
+    return env
+
+
 def counters(link):
     stats, = query("rdma", "-j", "statistic", "show", "link", link)
     if not all(type(stats.get(key)) is int for key in RXE_COUNTERS):
@@ -66,29 +78,24 @@ def listening(server, log, ip):
 
 
 def launcher(binaries, env, rust_log):
-    def measure(point, directory):
-        common = grid.endpoint_args(point)
-        family = grid.binary_family(point)
-        fabric = family == "libfabric"
-        tcp = point.flavor.backend == "tcp"
-        child_env = dict(os.environ, RUST_LOG=rust_log)
-        if fabric:
-            common.extend(["--device", env["device"]])
-            child_env.setdefault("FI_MR_CACHE_MONITOR", "disabled")
+    def measure(point: BenchmarkPoint, directory):
+        backend = adapter(point)
+        child_env = dict(os.environ, RUST_LOG=rust_log, **backend.local_env(env))
         ip = env["ip"]
         port = 0
-        if tcp:
+        if not backend.uses_rdma:
             # The TCP servers print the requested address, not the assigned port.
             with socket.socket() as probe:
                 probe.bind((ip, 0))
                 port = probe.getsockname()[1]
 
-        def command(role, flag, address):
-            cpus = ",".join(map(str, env[f"{role}_cpus"]))
-            return ["taskset", "-c", cpus, binaries / f"{family}-bench-{role}", flag, address, *common]
+        def command(role: Role, address: str):
+            spec = backend.endpoint(point, role, address, local_device=env.get("device"), cert_dir=tls)
+            cpus = cpu_list(env[f"{role}_cpus"])
+            return ["taskset", "-c", cpus, binaries / spec.binary, *spec.arguments]
 
         log = directory / "server.log"
-        before = {} if tcp else counters(env["link"])
+        before = counters(env["link"]) if backend.uses_rdma else {}
         with tempfile.TemporaryDirectory() as tls, log.open("w") as stderr:
             if point.load.workload != "echo":
                 cert, key = Path(tls) / "cert.pem", Path(tls) / "key.pem"
@@ -96,16 +103,15 @@ def launcher(binaries, env, rust_log):
                                 "-keyout", key, "-out", cert, "-days", "1", "-subj", "/CN=rdma-bench",
                                 "-addext", "subjectAltName=DNS:rdma-bench",
                                 "-addext", "basicConstraints=critical,CA:FALSE"], check=True, stderr=stderr)
-                common.extend(["--cert", cert, "--key", key])
-            server = subprocess.Popen(command("server", "--bind", f"{ip}:{port}"),
+            server = subprocess.Popen(command("server", f"{ip}:{port}"),
                                       stdout=stderr, stderr=stderr, env=child_env)
             try:
                 addr = listening(server, log, ip)
                 with (directory / "bench-client.json").open("w") as output, (directory / "client.log").open("w") as errors:
-                    subprocess.run([*command("client", "--connect", addr), *grid.client_args(point)],
+                    subprocess.run(command("client", addr),
                                    stdout=output, stderr=errors, check=True, env=child_env,
                                    timeout=point.load.client_timeout)
-                if fabric:
+                if backend.drains:
                     server.wait(timeout=10)
                 elif server.poll() is not None:
                     raise RuntimeError(f"server exited early ({server.returncode})")
@@ -120,7 +126,7 @@ def launcher(binaries, env, rust_log):
                         raise RuntimeError("server shutdown timed out") from None
         if server.returncode:
             raise RuntimeError(f"server exited {server.returncode}")
-        if not tcp:
+        if backend.uses_rdma:
             after = counters(env["link"])
             delta = {key: after[key] - before[key] for key in before}
             if min(delta.values()) < 0:
