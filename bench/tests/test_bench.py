@@ -17,7 +17,7 @@ import collect
 import grid
 import local
 import preflight
-import probe
+import rdma_probe
 import report
 from backends import adapter
 
@@ -473,8 +473,8 @@ class PreflightTests(unittest.TestCase):
         outputs = [json.dumps(devices), json.dumps([dict(type="local", dev="lo", dst=address)]),
                    json.dumps([dict(ifname="eth0", addr_info=[dict(local=address)])]),
                    "\n".join(f"{k}: {v}" for k, v in limits.items())]
-        with patch.object(probe.subprocess, "check_output", side_effect=outputs) as query:
-            result = probe.discover(address, False)
+        with patch.object(rdma_probe.subprocess, "check_output", side_effect=outputs) as query:
+            result = rdma_probe.discover(address, False)
         self.assertEqual(result["device"], "roce0")
         self.assertEqual(result["devices"], {"roce0": limits})
         self.assertEqual(query.call_args.args[0][-1], "roce0")
@@ -560,7 +560,7 @@ class PreflightTests(unittest.TestCase):
             preflight.partition(points, self.hosts, False, client_device="explicit", mana_fix=True)
 
     def test_libfabric_domain_and_queue_depth_apply_to_the_selected_host(self):
-        info = probe.fabric_limits("""fi_info:
+        info = rdma_probe.fabric_limits("""fi_info:
     caps: [ FI_RMA, FI_READ, FI_WRITE, FI_REMOTE_READ, FI_REMOTE_WRITE ]
     mode: [ FI_RX_CQ_DATA, FI_LOCAL_MR ]
     fi_tx_attr:

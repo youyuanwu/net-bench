@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 import time
 
-import probe
+import rdma_probe
 from backends import adapter
 from backends.verbs import local_fabric_facts
 from model import BenchmarkPoint, Role, cpu_list
@@ -52,7 +52,7 @@ def environment(device, threads, rdma):
 def discover(device, threads, rdma, families):
     env = environment(device, threads, rdma)
     if rdma:
-        env["limits"] = probe.discover(env["ip"], "libfabric" in families, env["device"])
+        env["limits"] = rdma_probe.discover(env["ip"], "libfabric" in families, env["device"])
     if "libfabric" in families:
         env.update(local_fabric_facts())
     return env

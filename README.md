@@ -203,6 +203,13 @@ offline. Use `--preflight` to see which points fit the actual hosts without
 building, running benchmarks or creating a collection. Remote previews
 require prepared hosts with the requested binaries deployed.
 
+Ansible runs standalone, read-only Python probes for [host facts and binary
+hashes](bench/host_probe.py), [RDMA limits](bench/rdma_probe.py) and
+[dedicated NIC identity and RSS](bench/nic_probe.py). During measurement,
+the installed supervisor uses the same NIC checks and exclusive lock for
+[DPDK](bench/dpdk_handoff.py) and [XDP](bench/xdp_handoff.py). Redeploy with
+`just deploy-dpdk` or `just deploy-xdp` after updating these helpers.
+
 ```sh
 just bench collect --profile smoke --preflight
 just bench collect --preflight --flavor rdma,rdma-busy,rdma-fd \

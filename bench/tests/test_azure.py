@@ -1,6 +1,7 @@
 from contextlib import ExitStack, nullcontext
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -9,7 +10,10 @@ from unittest.mock import call, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import dpdk_probe
+import dpdk_handoff
+import host_probe
+import nic_probe
+import xdp_handoff
 from infra.azure import inventory
 
 
@@ -98,23 +102,47 @@ class AzureInventoryTests(unittest.TestCase):
                 self.resolve()
 
 
-class DpdkProbeTests(unittest.TestCase):
+class HostProbeTests(unittest.TestCase):
+    def test_combined_probe_distinguishes_physical_cores_and_logical_affinity(self):
+        cpus = {1, 2, 3, 4}
+        physical, nodes = host_probe.topology(cpus, "# CPU,Core,Socket,Node\n"
+                                              "0,0,0,0\n1,0,0,0\n2,1,0,0\n3,1,0,0\n4,0,1,1\n5,0,2,2")
+        self.assertEqual((physical, nodes), ([1, 2, 4], 2))
+        path = dict(vf="ens1d1", rss={"rss-indirection-table": [0, 1]})
+        with patch.object(subprocess, "check_output", return_value="25.11.3\n"), \
+                patch.object(host_probe.os.path, "ismount", return_value=True), \
+                patch.object(Path, "read_text", return_value="1024\n"):
+            facts = host_probe.data_nics(["xdp", "dpdk"], path, cpus, physical, "512")
+        self.assertEqual(facts["xdp"], dict(path, cpus=[1, 2, 3, 4]))
+        self.assertEqual(facts["dpdk"], dict(vf="ens1d1", cpus=[1, 2, 4], version="25.11.3",
+                                             required_pages=512, free_pages=1024))
+
+    def test_mana_backport_requires_a_matching_device_and_provider(self):
+        with self.assertRaisesRegex(ValueError, "requires a MANA device"):
+            host_probe.mana_provider({"rxe0": {"driver": "rdma_rxe"}}, True)
+        with patch.object(host_probe.shutil, "which", return_value="dpkg-query"), \
+                patch.object(subprocess, "check_output", return_value="61.0-2ubuntu3\nother\n"), \
+                self.assertRaisesRegex(ValueError, "requires Ubuntu rdma-core"):
+            host_probe.mana_provider({"nic": {"driver": "mana"}}, True)
+
+
+class NicProbeTests(unittest.TestCase):
     def handoff(self, default="eth0"):
         stack = ExitStack()
         self.addCleanup(stack.close)
         lock = stack.enter_context(tempfile.TemporaryFile())
-        stack.enter_context(patch.object(dpdk_probe, "open", return_value=lock, create=True))
+        stack.enter_context(patch.object(nic_probe, "open", return_value=lock, create=True))
         device = dict(interface="eth1", vf="ens1d1", pmd="mana", pci="7870:00:00.0")
-        stack.enter_context(patch.object(dpdk_probe, "probe", return_value=device))
-        stack.enter_context(patch.object(dpdk_probe, "netvsc_channel", return_value=nullcontext("test-guid")))
+        stack.enter_context(patch.object(nic_probe, "probe", return_value=device))
+        stack.enter_context(patch.object(dpdk_handoff, "netvsc_channel", return_value=nullcontext("test-guid")))
         stack.enter_context(patch.object(Path, "read_text", return_value="0x1003"))
         stack.enter_context(patch.object(Path, "exists", return_value=True))
-        stack.enter_context(patch.object(dpdk_probe.subprocess, "run"))
-        stack.enter_context(patch.object(dpdk_probe.subprocess, "check_output", side_effect=[
+        stack.enter_context(patch.object(subprocess, "run"))
+        stack.enter_context(patch.object(subprocess, "check_output", side_effect=[
             '[{"dev":"' + default + '"}]', '[{"dev":"eth1","prefsrc":"10.0.2.4"}]']))
-        link = stack.enter_context(patch.object(dpdk_probe, "link"))
+        link = stack.enter_context(patch.object(dpdk_handoff, "link"))
         args = ["--bind", "10.0.2.4:50051", "--mac", "00:0d:3a:01:02:03", "--pci", device["pci"]]
-        return dpdk_probe.mana_handoff("10.0.1.4", "10.0.2.5", args), link
+        return dpdk_handoff.handoff("10.0.1.4", "10.0.2.5", args), link
 
     def test_mana_never_releases_the_default_route(self):
         handoff, link = self.handoff(default="eth1")
@@ -129,19 +157,31 @@ class DpdkProbeTests(unittest.TestCase):
         self.assertEqual(link.call_args_list, [call("eth1", "down"), call("ens1d1", "down"),
                                                call("eth1", "up"), call("ens1d1", "up")])
 
+    def test_dpdk_ownership_prevents_xdp_handoff(self):
+        dpdk, _ = self.handoff()
+        args = ["--interface", "ens1d1", "--bind", "10.0.2.4:50051"]
+        with tempfile.TemporaryDirectory() as tmp:
+            def open_lock(path, mode):
+                return (Path(tmp) / Path(path).name).open(mode)
+
+            with patch.object(nic_probe, "open", side_effect=open_lock), dpdk, \
+                    self.assertRaises(BlockingIOError), \
+                    xdp_handoff.handoff("10.0.1.4", "10.0.2.5", "mac", "7870:00:00.0", args):
+                self.fail("XDP acquired the data NIC while DPDK owned it")
+
     def test_xdp_restores_address_and_channels_even_on_failed_start(self):
         device = dict(interface="eth1", vf="ens1d1", queues=2)
         address = dict(local="10.0.2.4", metric=200, broadcast="10.0.2.255")
         args = ["--interface", "ens1d1", "--bind", "10.0.2.4:50051"]
-        with patch.object(dpdk_probe, "dedicated_mana", return_value=nullcontext(device)), \
-                patch.object(dpdk_probe, "probe", return_value=device), \
-                patch.object(dpdk_probe, "xdp_state", return_value=(address, {"rss-indirection-table": [0, 1]})), \
-                patch.object(dpdk_probe, "dpdk_device", return_value=dict(vf="ens1d1", queues=1)), \
-                patch.object(dpdk_probe, "xdp_rss", return_value={"rss-indirection-table": [0, 0]}), \
-                patch.object(dpdk_probe.subprocess, "check_output", return_value="[]"), \
-                patch.object(dpdk_probe.subprocess, "run") as run:
+        with patch.object(nic_probe, "dedicated_mana", return_value=nullcontext(device)), \
+                patch.object(nic_probe, "probe", return_value=device), \
+                patch.object(nic_probe, "xdp_state", return_value=(address, {"rss-indirection-table": [0, 1]})), \
+                patch.object(nic_probe, "accelerated_device", return_value=dict(vf="ens1d1", queues=1)), \
+                patch.object(nic_probe, "xdp_rss", return_value={"rss-indirection-table": [0, 0]}), \
+                patch.object(subprocess, "check_output", return_value="[]"), \
+                patch.object(subprocess, "run") as run:
             with self.assertRaisesRegex(OSError, "startup"), \
-                    dpdk_probe.xdp_handoff("10.0.1.4", "10.0.2.5", "mac", "pci", args):
+                    xdp_handoff.handoff("10.0.1.4", "10.0.2.5", "mac", "pci", args):
                 raise OSError("startup failed")
         self.assertEqual([c.args[0] for c in run.call_args_list], [
             ["ethtool", "-X", "ens1d1", "equal", "1"],
@@ -159,17 +199,17 @@ class DpdkProbeTests(unittest.TestCase):
                "rss-indirection-table": [0, 1] * 32,
                "rss-input-transformation": {"symmetric-xor": False, "symmetric-or-xor": False}}
         args = ["--interface", "ens1d1", "--bind", "10.0.2.4:50051", "--queues", "2", "--mana-rss", json.dumps(rss)]
-        with patch.object(dpdk_probe, "dedicated_mana", side_effect=lambda *args: nullcontext(device)), \
-                patch.object(dpdk_probe, "probe", return_value=device), \
-                patch.object(dpdk_probe, "xdp_state", return_value=(address, rss)), \
-                patch.object(dpdk_probe.subprocess, "check_output", return_value="[]"), \
-                patch.object(dpdk_probe.subprocess, "run") as run:
+        with patch.object(nic_probe, "dedicated_mana", side_effect=lambda *args: nullcontext(device)), \
+                patch.object(nic_probe, "probe", return_value=device), \
+                patch.object(nic_probe, "xdp_state", return_value=(address, rss)), \
+                patch.object(subprocess, "check_output", return_value="[]"), \
+                patch.object(subprocess, "run") as run:
             with patch.dict(rss, {"rss-hash-key": list(range(1, 41))}), self.assertRaisesRegex(ValueError, "changed"):
-                with dpdk_probe.xdp_handoff("10.0.1.4", "10.0.2.5", "mac", "pci", args):
+                with xdp_handoff.handoff("10.0.1.4", "10.0.2.5", "mac", "pci", args):
                     self.fail("accepted stale VF RSS")
             run.assert_not_called()
             with self.assertRaisesRegex(OSError, "startup"), \
-                    dpdk_probe.xdp_handoff("10.0.1.4", "10.0.2.5", "mac", "pci", args):
+                    xdp_handoff.handoff("10.0.1.4", "10.0.2.5", "mac", "pci", args):
                 raise OSError("startup failed")
         self.assertEqual([c.args[0] for c in run.call_args_list], [
             ["ip", "addr", "del", "10.0.2.4/24", "dev", "eth1"],
@@ -183,14 +223,14 @@ class DpdkProbeTests(unittest.TestCase):
                     "rss-input-transformation": {"symmetric-xor": False, "symmetric-or-xor": False}}
         reduced = {**original, "rss-indirection-table": list(range(4)) * 16}
         args = ["--interface", "ens1d1", "--bind", "10.0.2.4", "--queues", "4", "--mana-rss", json.dumps(original)]
-        with patch.object(dpdk_probe, "dedicated_mana", side_effect=lambda *args: nullcontext(device)), \
-                patch.object(dpdk_probe, "probe", return_value=device), \
-                patch.object(dpdk_probe, "dpdk_device", return_value=dict(vf="ens1d1", queues=4)), \
-                patch.object(dpdk_probe, "xdp_state", return_value=({}, original)), \
-                patch.object(dpdk_probe, "xdp_rss", side_effect=[reduced, original]), \
-                patch.object(dpdk_probe.subprocess, "check_output", return_value="[]"), \
-                patch.object(dpdk_probe.subprocess, "run") as run:
-            with dpdk_probe.xdp_handoff("10.0.1.4", "10.0.2.5", "mac", "pci", args) as effective:
+        with patch.object(nic_probe, "dedicated_mana", side_effect=lambda *args: nullcontext(device)), \
+                patch.object(nic_probe, "probe", return_value=device), \
+                patch.object(nic_probe, "accelerated_device", return_value=dict(vf="ens1d1", queues=4)), \
+                patch.object(nic_probe, "xdp_state", return_value=({"local": "10.0.2.4"}, original)), \
+                patch.object(nic_probe, "xdp_rss", side_effect=[reduced, original]), \
+                patch.object(subprocess, "check_output", return_value="[]"), \
+                patch.object(subprocess, "run") as run:
+            with xdp_handoff.handoff("10.0.1.4", "10.0.2.5", "mac", "pci", args) as effective:
                 self.assertEqual(effective, reduced)
             restore = [["ethtool", "-L", "ens1d1", "combined", "8"], ["ethtool", "-X", "ens1d1", "default"]]
             commands = [c.args[0] for c in run.call_args_list]
@@ -199,19 +239,19 @@ class DpdkProbeTests(unittest.TestCase):
             self.assertEqual(commands[-2:], restore)
             run.reset_mock()
             with self.assertRaisesRegex(RuntimeError, "invalid RSS"), \
-                    dpdk_probe.xdp_handoff("10.0.1.4", "10.0.2.5", "mac", "pci", args):
+                    xdp_handoff.handoff("10.0.1.4", "10.0.2.5", "mac", "pci", args):
                 self.fail("accepted stale eight-channel table after reduction")
             self.assertEqual([c.args[0] for c in run.call_args_list], commands[:2] + restore)
 
     def test_xdp_refuses_existing_program_before_touching_the_vf(self):
         device = dict(interface="eth1", vf="ens1d1", queues=2)
         args = ["--interface", "ens1d1", "--bind", "10.0.2.4:50051"]
-        with patch.object(dpdk_probe, "dedicated_mana", return_value=nullcontext(device)), \
-                patch.object(dpdk_probe.subprocess, "check_output", side_effect=[
+        with patch.object(nic_probe, "dedicated_mana", return_value=nullcontext(device)), \
+                patch.object(subprocess, "check_output", side_effect=[
                     '[{"mtu":1500,"flags":["UP"]}]', '[{"xdp":{"prog_id":123}}]']), \
-                patch.object(dpdk_probe.subprocess, "run") as run:
+                patch.object(subprocess, "run") as run:
             with self.assertRaisesRegex(ValueError, "XDP program"), \
-                    dpdk_probe.xdp_handoff("10.0.1.4", "10.0.2.5", "mac", "pci", args):
+                    xdp_handoff.handoff("10.0.1.4", "10.0.2.5", "mac", "pci", args):
                 self.fail("started XDP over an existing attachment")
             run.assert_not_called()
 
@@ -222,12 +262,12 @@ class DpdkProbeTests(unittest.TestCase):
         data = dict(ifname="eth2", address=mac, addr_info=[dict(local=data_ip)])
         route = dict(dev="eth2", prefsrc=data_ip)
         args = ([management, data], route, management_ip, data_ip, mac)
-        self.assertEqual(dpdk_probe.data_interface(*args), "eth2")
+        self.assertEqual(nic_probe.data_interface(*args), "eth2")
         for obj, change in ((route, dict(dev="eth0")), (route, dict(prefsrc=management_ip)),
                             (data, dict(address=management["address"])), (data, dict(address="wrong")),
                             (data, dict(ifname="eth0"))):
             with self.subTest(change=change), patch.dict(obj, change), self.assertRaises(ValueError):
-                dpdk_probe.data_interface(*args)
+                nic_probe.data_interface(*args)
 
     def test_resolves_netvsc_lower_device_and_rejects_ambiguous_vfs(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -242,17 +282,18 @@ class DpdkProbeTests(unittest.TestCase):
             (pci / "driver").symlink_to(root / "mana")
             for queue in ("rx-0", "tx-0", "rx-1"):
                 (vf / "queues" / queue).mkdir(parents=True)
-            self.assertEqual(dpdk_probe.dpdk_device(nic),
+            self.assertEqual(nic_probe.accelerated_device(nic),
                              dict(vf="vf0", pci=pci.name, driver="mana", pmd="mana", queues=1))
             (vf / "address").write_text("00:0d:3a:01:02:04\n")
             with self.assertRaisesRegex(ValueError, "VF MAC"):
-                dpdk_probe.dpdk_device(nic)
+                nic_probe.accelerated_device(nic)
             (nic / "lower_vf1").symlink_to(root)
             with self.assertRaisesRegex(ValueError, "ambiguous"):
-                dpdk_probe.dpdk_device(nic)
+                nic_probe.accelerated_device(nic)
 
     def test_mana_client_rejects_peer_drift_before_release(self):
         args = ["--bind", "10.0.2.5", "--connect", "10.0.2.6:50051"]
-        with self.assertRaisesRegex(ValueError, "verified peer"), \
-                dpdk_probe.mana_handoff("10.0.1.4", "10.0.2.4", args):
-            self.fail("released client NIC for a different peer")
+        for handoff in (dpdk_handoff.handoff("10.0.1.4", "10.0.2.4", args),
+                        xdp_handoff.handoff("10.0.1.4", "10.0.2.4", "mac", "pci", args)):
+            with self.assertRaisesRegex(ValueError, "verified peer"), handoff:
+                self.fail("released client NIC for a different peer")

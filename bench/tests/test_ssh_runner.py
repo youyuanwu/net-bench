@@ -166,11 +166,11 @@ class SSHRunnerTests(unittest.TestCase):
     def test_xdp_supervisor_passes_resized_rss_to_the_binary(self):
         supervisor = self.root / "bin/ssh_endpoint.py"
         supervisor.write_text(ssh_runner.SUPERVISOR)
-        supervisor.with_name("dpdk_probe.py").write_text("""
+        supervisor.with_name("xdp_handoff.py").write_text("""
 from contextlib import contextmanager
 
 @contextmanager
-def xdp_handoff(*args):
+def handoff(*args):
     yield {"rss-indirection-table": [0, 1, 0, 1]}
 """)
         self.executable("client", 'printf "%s\\n" "$@" >client.args', "xdp")
@@ -209,13 +209,13 @@ def xdp_handoff(*args):
     def test_mana_signals_during_restoration_do_not_interrupt_cleanup_or_report_success(self):
         supervisor = self.root / "bin/ssh_endpoint.py"
         supervisor.write_text(ssh_runner.SUPERVISOR)
-        supervisor.with_name("dpdk_probe.py").write_text("""
+        supervisor.with_name("dpdk_handoff.py").write_text("""
 from contextlib import contextmanager
 from pathlib import Path
 import signal
 
 @contextmanager
-def mana_handoff(*args):
+def handoff(*args):
     try:
         yield "test-channel"
     finally:

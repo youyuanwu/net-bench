@@ -58,9 +58,9 @@ Management and data ports can share a PCI function, so the shared MANA PCI
 driver stays bound throughout.
 
 1. The [supervisor](../bench/ssh_endpoint.py) locks the handoff and
-   [rechecks the route, MAC and PCI identity](../bench/dpdk_probe.py).
+   [rechecks the route, MAC and PCI identity](../bench/nic_probe.py).
    It refuses to release a default-route interface.
-2. It brings down the data interface and its virtual function (VF), then
+2. The [DPDK handoff](../bench/dpdk_handoff.py) brings down the data interface and its virtual function (VF), then
    temporarily assigns only the data interface's Hyper-V channel to
    `uio_hv_generic`. NetVSC steers traffic to the MAC-selected MANA VF.
    Each [DPDK endpoint](../crates/dpdk-bench/src/lib.rs) requires nonzero

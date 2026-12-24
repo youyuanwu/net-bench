@@ -8,11 +8,11 @@
     page_dir: /sys/kernel/mm/hugepages/hugepages-2048kB
   tasks:
     - name: Validate the DPDK network
-      ansible.builtin.import_tasks: probe_dpdk.yml
+      ansible.builtin.import_tasks: probe_nic.yml
 
     - name: Show verified data path
       ansible.builtin.debug:
-        msg: "{{ dpdk_path.stdout | from_json }}"
+        msg: "{{ nic_path.stdout | from_json }}"
 
     - name: Prepare both DPDK endpoints
       become: true
@@ -33,7 +33,7 @@
             test "$(echo "$version" | cut -d. -f1,2)" = 25.11
             ldconfig -p | grep -F "librte_net_${PMD}.so"
           environment:
-            PMD: "{{ (dpdk_path.stdout | from_json).pmd }}"
+            PMD: "{{ (nic_path.stdout | from_json).pmd }}"
           changed_when: false
           check_mode: false
           when: not ansible_check_mode or not packages.changed

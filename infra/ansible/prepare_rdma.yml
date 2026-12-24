@@ -57,10 +57,11 @@
       ansible.builtin.command:
         argv:
           - python3
-          - -c
-          - "{{ lookup('ansible.builtin.file', playbook_dir + '/../../bench/probe.py') }}"
+          - -I
+          - '-'
           - "{{ hostvars['vm1'].rdma_ip }}"
           - rdma
+        stdin: "{{ lookup('ansible.builtin.file', playbook_dir + '/../../bench/rdma_probe.py') }}"
       environment:
         BENCH_MANA_FIX: '0'
       register: probe

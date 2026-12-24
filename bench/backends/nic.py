@@ -3,7 +3,7 @@
 from dataclasses import replace
 import json
 
-import dpdk_probe
+import nic_probe
 from model import (BenchmarkPoint, EndpointSpec, Flavor, HostFacts, Load, Nic, NicFacts,
                    Problem, Role, Settings, cpu_list)
 from .base import Backend, client_args, load_args, server_address
@@ -30,7 +30,7 @@ def nic_facts(raw: dict, xdp: bool) -> NicFacts:
     return NicFacts(binding=binding, interface=raw["interface"], queues=raw["queues"], cpus=tuple(raw["cpus"]),
                     version=raw.get("version"), required_pages=raw.get("required_pages"),
                     free_pages=raw.get("free_pages"),
-                    qualified_rss=xdp and dpdk_probe.qualified_xdp_rss(vf, rss, raw["queues"]))
+                    qualified_rss=xdp and nic_probe.qualified_xdp_rss(vf, rss, raw["queues"]))
 
 
 class NicBackend(Backend):

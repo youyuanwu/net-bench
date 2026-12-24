@@ -12,13 +12,14 @@
   ansible.builtin.command:
     argv:
       - python3
-      - -c
-      - "{{ lookup('ansible.builtin.file', playbook_dir + '/../../bench/dpdk_probe.py') }}"
+      - -I
+      - '-'
       - "{{ 'xdp' if xdp_endpoint | default(false) | bool else 'device' }}"
       - "{{ management_ip }}"
       - "{{ data_ip }}"
       - "{{ data_mac }}"
       - "{{ hostvars['vm2' if inventory_hostname == 'vm1' else 'vm1'].data_ip }}"
-  register: dpdk_path
+    stdin: "{{ lookup('ansible.builtin.file', playbook_dir + '/../../bench/nic_probe.py') }}"
+  register: nic_path
   changed_when: false
   check_mode: false
