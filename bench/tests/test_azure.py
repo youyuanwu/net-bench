@@ -155,11 +155,17 @@ class DpdkProbeTests(unittest.TestCase):
             (pci / "driver").symlink_to(root / "mana")
             for queue in ("rx-0", "tx-0", "rx-1"):
                 (vf / "queues" / queue).mkdir(parents=True)
-            self.assertEqual(dpdk_probe.server_device(nic),
+            self.assertEqual(dpdk_probe.dpdk_device(nic),
                              dict(vf="vf0", pci=pci.name, driver="mana", pmd="mana", queues=1))
             (vf / "address").write_text("00:0d:3a:01:02:04\n")
             with self.assertRaisesRegex(ValueError, "VF MAC"):
-                dpdk_probe.server_device(nic)
+                dpdk_probe.dpdk_device(nic)
             (nic / "lower_vf1").symlink_to(root)
             with self.assertRaisesRegex(ValueError, "ambiguous"):
-                dpdk_probe.server_device(nic)
+                dpdk_probe.dpdk_device(nic)
+
+    def test_mana_client_rejects_peer_drift_before_release(self):
+        args = ["--bind", "10.0.2.5", "--connect", "10.0.2.6:50051"]
+        with self.assertRaisesRegex(ValueError, "verified peer"), \
+                dpdk_probe.mana_handoff("10.0.1.4", "10.0.2.4", args):
+            self.fail("released client NIC for a different peer")

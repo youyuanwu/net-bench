@@ -116,16 +116,17 @@ def prepare(args, settings, points):
             if shutil.which("fi_info"):
                 hosts["fi_info"] = subprocess.check_output(["fi_info", "--version"], text=True).strip()
     else:
-        hosts = ssh_runner.discover(args.inventory, families, args.mana_rearm_fix, rdma)
+        client_families = sorted({grid.binary_family(p, "client") for p in points})
+        hosts = ssh_runner.discover(args.inventory, families, client_families, args.mana_rearm_fix, rdma)
         if "dpdk" in families:
-            device = hosts["vm1"]["dpdk"]
             for point in points:
-                if point["backend"] == "dpdk":
-                    point.update(dpdk_pci=device["pci"], dpdk_mac=device["mac"],
-                                 dpdk_pmd=device["pmd"], dpdk_peer=device["peer"],
-                                 dpdk_management_ip=device["management_ip"],
-                                 dpdk_gateway=device["gateway"], dpdk_ip=device["ip"],
-                                 dpdk_cores=",".join(map(str, device["cpus"][:point["threads"]])))
+                for role, host, prefix in (("server", "vm1", "dpdk_"), ("client", "vm2", "client_dpdk_")):
+                    if grid.binary_family(point, role) != "dpdk":
+                        continue
+                    device = hosts[host]["dpdk"]
+                    for key in ("pci", "mac", "pmd", "peer", "management_ip", "gateway", "ip"):
+                        point[prefix + key] = device[key]
+                    point[prefix + "cores"] = ",".join(map(str, device["cpus"][:point["threads"]]))
         if "libfabric" in families:
             devices = ssh_runner.devices(vars(args), hosts)
             for point in points:

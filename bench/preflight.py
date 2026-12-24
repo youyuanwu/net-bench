@@ -45,15 +45,18 @@ def fabric_problem(point, info):
 
 def endpoint_problem(point, host, client, local):
     if point["backend"] == "dpdk":
-        if client:
+        if client and grid.binary_family(point, "client") != "dpdk":
             return None
         device = host["dpdk"]
+        if client and point["threads"] > 1 and device["pmd"] != "mana":
+            return "compatibility", "Multi-queue DPDK clients require NetVSC/MANA reply steering"
         if device["pmd"] == "mana":
-            if point["threads"] > 1:
-                return "compatibility", ("MANA can deliver ARP to nonzero queues; dpdk-net only "
-                                         "distributes ARP replies from queue 0. Use --threads 1")
             if point["poll_mode"] != "busy":
                 return "compatibility", "NetVSC 25.11 lacks per-queue RX interrupts. Use --flavor dpdk"
+            if point["threads"].bit_count() != 1:
+                return "compatibility", "NetVSC/MANA requires --threads to be a power of two"
+            if point["threads"] > 1 and device["version"] != "25.11.3":
+                return "compatibility", "MANA multi-queue RSS requires DPDK 25.11.3. Use --threads 1"
         for resource, need, limit in (("queues", point["threads"], device["queues"]),
                                       ("cores", point["threads"], len(device["cpus"])),
                                       ("free 2 MiB hugepages", device["required_pages"], device["free_pages"])):

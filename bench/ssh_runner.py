@@ -21,9 +21,10 @@ DPDK_STARTUP = 60
 DPDK_RECOVERY = 60
 
 
-def discover(inventory, families, mana_rearm_fix=False, rdma=True):
+def discover(inventory, families, client_families, mana_rearm_fix=False, rdma=True):
     with tempfile.TemporaryDirectory() as tmp:
         extra = {"bench_facts_dir": tmp, "bench_families": families, "bench_mana_fix": mana_rearm_fix,
+                 "bench_client_families": client_families, "dpdk_client": "dpdk" in client_families,
                  "bench_rdma": rdma}
         subprocess.run(["ansible-playbook", "-i", inventory, PLAYBOOKS / "bench_facts.yml",
                         "-e", json.dumps(extra)], check=True, timeout=120)
@@ -77,19 +78,34 @@ def endpoint_address(point, ip, rdma_ip):
     return server_address(ip)
 
 
+def client_budget(point):
+    # The server stays up until the client's NIC has returned to Linux.
+    handoff = DPDK_STARTUP + DPDK_RECOVERY if grid.binary_family(point, "client") == "dpdk" else 0
+    return grid.client_timeout(point) + handoff
+
+
 def endpoint_args(point, role, address, mana_sha256, rust_log):
     serving = role == "server"
-    limit = grid.client_timeout(point) + (SERVER_GRACE if serving else 0)
+    limit = client_budget(point) + SERVER_GRACE if serving else grid.client_timeout(point)
     args = [role, str(limit), str(MIN_AVAILABLE_MB), "--rust-log", rust_log]
-    if serving and point["backend"] == "dpdk":
+    if grid.binary_family(point, role) == "dpdk":
         if address != server_address(point["dpdk_ip"]):
             raise ValueError("DPDK server address changed after data NIC discovery")
+        prefix = "dpdk_" if serving else "client_dpdk_"
+        if not serving and (point["client_dpdk_peer"] != point["dpdk_ip"]
+                            or point["dpdk_peer"] != point["client_dpdk_ip"]):
+            raise ValueError("DPDK client and server data routes disagree")
         args.append("--dpdk")
-        if point["dpdk_pmd"] == "mana":
-            args.extend(["--mana-handoff", point["dpdk_management_ip"], point["dpdk_peer"]])
-        return [*args, "--bind", address, "--pci", point["dpdk_pci"],
-                "--mac", point["dpdk_mac"], "--gateway", point["dpdk_gateway"],
-                "--cores", point["dpdk_cores"], "--poll-mode", point["poll_mode"]]
+        if point[prefix + "pmd"] == "mana":
+            args.extend(["--mana-handoff", point[prefix + "management_ip"], point[prefix + "peer"]])
+        args.extend(["--bind", address if serving else point["client_dpdk_ip"]])
+        for key in ("pci", "mac", "gateway", "cores"):
+            args.extend(["--" + key, point[prefix + key]])
+        if serving:
+            return [*args, "--poll-mode", point["poll_mode"]]
+        return [*args, "--connect", address, "--connections", str(point["connections"]),
+                "--in-flight", str(point["in_flight"]), "--payload", str(point["payload"]),
+                *grid.client_args(point)]
     if mana_sha256 and point["backend"] in grid.RDMA_BACKENDS:
         args.extend(["--mana-rearm-fix", mana_sha256])
     if point["backend"] == "libfabric":
@@ -104,8 +120,8 @@ def endpoint_args(point, role, address, mana_sha256, rust_log):
 
 def endpoint_command(point, role, address, mana_sha256, rust_log):
     args = endpoint_args(point, role, address, mana_sha256, rust_log)
-    if role == "server" and point["backend"] == "dpdk":
-        # Only the installed supervisor and server run privileged, never inline
+    if grid.binary_family(point, role) == "dpdk":
+        # Only the installed supervisor and endpoint run privileged, never inline
         # Python or a binary from the benchmark login's writable directory.
         return [*DPDK_SUPERVISOR, *args]
     return ["python3", "-c", SUPERVISOR, *args]
@@ -126,7 +142,7 @@ def ansible_launcher(inventory, ip, mana_sha256, rust_log, rdma_ip=None):
         address = endpoint_address(point, ip, rdma_ip)
         fabric = point["backend"] == "libfabric"
         dpdk = point["backend"] == "dpdk"
-        watchdog = grid.client_timeout(point) + SERVER_GRACE + (DPDK_STARTUP + DPDK_RECOVERY if dpdk else 20)
+        watchdog = client_budget(point) + SERVER_GRACE + (DPDK_STARTUP + DPDK_RECOVERY if dpdk else 20)
         extra = dict(bench_out=str(directory.resolve()), bench_server_timeout=watchdog, bench_fabric=fabric,
                      bench_ready_timeout=DPDK_STARTUP if dpdk else 20,
                      bench_ready=ready_message(address, point["backend"]),
@@ -159,7 +175,7 @@ def launcher(inventory, mana_sha256=None, rust_log="info"):
         address = endpoint_address(point, ip, server_host.get("rdma_ip"))
         fabric = point.get("backend") == "libfabric"
         dpdk = point["backend"] == "dpdk"
-        limit = grid.client_timeout(point)
+        limit = client_budget(point)
 
         def command(role):
             return shlex.join(endpoint_command(point, role, address, mana_sha256, rust_log))
@@ -187,7 +203,7 @@ def launcher(inventory, mana_sha256=None, rust_log="info"):
                         if client_run.poll() is None:
                             client_run.stdin.close()
                             try:
-                                client_run.wait(timeout=15)
+                                client_run.wait(timeout=DPDK_RECOVERY if grid.binary_family(point, "client") == "dpdk" else 15)
                             except subprocess.TimeoutExpired:
                                 client_run.kill()
                                 client_run.wait()

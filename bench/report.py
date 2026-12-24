@@ -25,6 +25,8 @@ def read_sample(path, point, *, archived=True):
                     target_rps=point.get("target_rps"))
     if archived:
         expected.update(point)
+    elif point["flavor"] == "dpdk-both":
+        expected["flavor"] = "dpdk-both"
     elif point["backend"] == "libfabric":
         expected.update(backend="libfabric", threading=point["threading"])
     for key in ("backend", "threading", "provider", "flavor", "workload"):
@@ -320,8 +322,8 @@ def generate(directory):
              f"median of {settings['repeats']} run(s). CPU and RSS are client-side.", "",
              "Revisions: " + ", ".join(f"{k} `{v}`" for k, v in plan["revisions"].items())]
     if any(p["backend"] == "dpdk" for p in points):
-        lines.extend(["", "DPDK flavors use a DPDK TCP server and the same kernel TCP client as `tcp`. "
-                      "Server workers each own one hardware queue."])
+        lines.extend(["", "DPDK flavors use a DPDK TCP server. `dpdk-both` also uses DPDK on the client; "
+                      "other DPDK flavors use the kernel TCP client. Each DPDK worker owns one hardware queue."])
     if settings.get("split_networks"):
         lines.extend(["", "The server inventory specifies different addresses for RDMA, libfabric "
                       "and rsocket (`rdma_ip`) versus TCP and DPDK (`data_ip`)."])

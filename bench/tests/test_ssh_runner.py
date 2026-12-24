@@ -136,6 +136,45 @@ class SSHRunnerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing hash for dpdk-bench-server"):
             report.comparison_input(self.root)
 
+    def test_dpdk_both_runs_the_installed_client_and_requires_its_hash(self):
+        self.cfg, (self.point,) = grid.plan(cli.parser().parse_args(
+            ["collect", "--profile", "smoke", "--flavor", "dpdk-both"]))
+        self.point.update(dpdk_ip="192.0.2.1", dpdk_gateway="192.0.2.254", dpdk_pmd="mlx5",
+                          dpdk_pci="c001:00:02.0", dpdk_mac="00:0d:3a:01:02:03", dpdk_cores="3",
+                          dpdk_peer="192.0.2.2", client_dpdk_peer="192.0.2.1", client_dpdk_ip="192.0.2.2",
+                          client_dpdk_gateway="192.0.2.254", client_dpdk_pmd="mlx5",
+                          client_dpdk_pci="c002:00:02.0", client_dpdk_mac="00:0d:3a:01:02:04",
+                          client_dpdk_cores="4")
+        supervisor = self.root / "bin/ssh_endpoint.py"
+        supervisor.write_text(ssh_runner.SUPERVISOR)
+        self.executable("server", """
+            trap 'echo "shutdown signal received; draining connections"; exit 0' TERM
+            echo 'DPDK server listening on 192.0.2.1:50051 (mode=echo, transport=tcp)'
+            while true; do sleep 0.02; done
+        """, "dpdk")
+        self.executable("client", """
+            echo "$@" >client.args
+            echo '{"flavor":"dpdk-both","mode":"echo","transport":"tcp","connections":1,
+                   "in_flight":1,"threads":1,"duration_secs":3,"payload_bytes":64,
+                   "total_requests":30,"errors":0,"throughput_rps":10,"latency_us":{"p50":1,"p99":2},
+                   "cpu_us_per_op":10,"peak_rss_kb":1024}'
+        """, "dpdk")
+        with patch.object(ssh_runner, "DPDK_SUPERVISOR", [sys.executable, "-I", str(supervisor)]):
+            self.run_point()
+        args = (self.root / "client.args").read_text().split()
+        flags = dict(zip(args[::2], args[1::2], strict=True))
+        self.assertEqual(flags["--bind"], "192.0.2.2")
+        self.assertEqual(flags["--connect"], "192.0.2.1:50051")
+        self.assertEqual(flags["--cores"], "4")
+        self.assertEqual(flags["--pci"], "c002:00:02.0")
+        self.assertNotIn("--poll-mode", flags)
+        collect.save(self.root / "plan.json", dict(settings=self.cfg, points=[self.point]))
+        env = {"vm1": {"sha256": {"dpdk-bench-server": "server"}},
+               "vm2": {"sha256": {"rdma-bench-client": "wrong"}}}
+        collect.save(self.root / "environment.json", env)
+        with self.assertRaisesRegex(ValueError, "missing hash for dpdk-bench-client"):
+            report.comparison_input(self.root)
+
     def test_dpdk_rejects_address_drift_before_launch(self):
         _, (point,) = grid.plan(cli.parser().parse_args(["run", "--flavor", "dpdk"]))
         point["dpdk_ip"] = "192.0.2.2"

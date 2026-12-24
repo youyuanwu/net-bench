@@ -2,8 +2,8 @@
 
 Compare network transports under the same load. Pick a **flavor** rather than
 combining backend, provider, polling and threading flags. The collector owns
-planning, execution and reports. The [Rust workspace](Cargo.toml) owns both
-endpoint pairs and the [DPDK echo server](crates/dpdk-bench).
+planning, execution and reports. The [Rust workspace](Cargo.toml) owns all
+three endpoint pairs.
 
 See [benchmark results and methodology](docs/bench/README.md) for the
 historical Azure MANA and local RXE studies, how to read their tables,
@@ -27,8 +27,9 @@ just bench report build/bench/<collection>
 ```
 
 Without `just`, use `python3 bench/cli.py` in place of `just bench`.
-`just build` builds both release pairs under `build/target/release` from the
-root [Cargo.lock](Cargo.lock). Local collection builds only the required pairs.
+`just build` builds the RDMA and libfabric pairs under `build/target/release`
+from the root [Cargo.lock](Cargo.lock). `just build-dpdk` builds the DPDK pair.
+Local collection builds only the required pairs.
 `just test` runs the offline tests, including SSH supervisor process tests.
 
 ### Rust endpoints
@@ -38,7 +39,7 @@ Local builds with rustup and CI use the Rust version pinned in
 
 [CI](.github/workflows/ci.yml) builds the entire workspace in release mode on
 Ubuntu 26.04, runs Clippy with warnings denied, and runs the DPDK virtual-ring
-echo test and a one-second TCP loopback smoke test. Neither test requires a
+echo tests and a one-second TCP loopback smoke test. These tests require no
 physical NIC or hugepages.
 
 Run `just init` to initialize all three submodules for Cargo dependency
@@ -59,8 +60,8 @@ cargo test --locked --release -j 2 --workspace
   native RDMA, rsocket and TCP, including the TLS gRPC and HTTP/1.1 workloads.
 - [libfabric-bench](crates/libfabric-bench) builds `libfabric-bench-{client,server}`
   for verbs echo. It owns the LocalSet and shared Tokio driver lifetimes.
-- [dpdk-bench](crates/dpdk-bench) builds `dpdk-bench-server`. It uses the
-  same raw TCP echo workload and kernel TCP client.
+- [dpdk-bench](crates/dpdk-bench) builds `dpdk-bench-{client,server}` for
+  raw TCP echo. Use either the kernel or the DPDK client with the same server.
 - [bench-common](crates/bench-common) shares the stream echo loop, request
   schedule, histogram, client CPU/RSS sampler and measurement fields.
 
@@ -101,8 +102,11 @@ Both rsocket modes are echo-only and subject to the same MANA exclusions.
 
 For remote TCP echo with a DPDK server, select `dpdk` (busy polling),
 `dpdk-interrupt` or `dpdk-adaptive`. All three use the same kernel client as
-`tcp`. They require [dedicated data NICs](#azure-dpdk-host-preparation) and
-are never selected by default. **On Azure MANA use `dpdk` with `--threads 1`.**
+`tcp`. Use `dpdk-both` for busy-polling DPDK on both endpoints. Multi-queue
+clients require NetVSC/MANA on DPDK 25.11.3. All DPDK flavors require
+[dedicated data NICs](#azure-dpdk-host-preparation) and are opt-in.
+On Azure MANA use `dpdk` or `dpdk-both` with a power-of-two `--threads` count.
+Only one and two queues have been verified on hardware.
 See [DPDK driver limitations](docs/dpdk.md).
 
 Libfabric verbs supports echo only:
@@ -280,8 +284,8 @@ endpoints for active devices, QP and CQ capacity, READ support, registered
 memory and memlock limits, and requested libfabric capabilities. Local
 endpoints share NIC resources but have separate process memlock limits.
 TCP and DPDK plans do not probe RDMA limits unless an RDMA flavor is also
-selected. For DPDK, discovery verifies both data routes and the server VF,
-DPDK version and hugepage mount. Insufficient queues, physical cores or free
+selected. For DPDK, discovery verifies both data routes and each DPDK endpoint's
+VF, DPDK version and hugepage mount. Insufficient queues, physical cores or free
 hugepages exclude DPDK points without dropping matching TCP controls.
 Driver startup can still reject RSS or interrupt configuration. A successful
 start does not prove that traffic reached every queue.
@@ -357,7 +361,7 @@ key stays on `vm1`. Use hosts compatible with the controller's binaries.
 Deployment does not provision VMs or configure RDMA. For libfabric, the
 per-role device flags override inventory `libfabric_device`. Otherwise the
 planner matches the server address and client route to active RDMA links.
-SSH does not change host CPU affinity. The DPDK server pins its own workers.
+SSH does not change host CPU affinity. DPDK endpoints pin their own workers.
 
 ### Azure deployment profiles
 
@@ -457,11 +461,12 @@ reapplying the template.
 
 [DPDK preparation](infra/ansible/prepare_dpdk.yml) requires both private IPs
 to be configured in each guest. It verifies the data MAC and peer route on
-both VMs, identifies the server's MANA or mlx5 VF and queue count, and leaves
-kernel drivers bound. Only `vm1` gets DPDK 25.11 and a reservation of at least
-1024 free 2 MiB hugepages (2 GiB by default; set `dpdk_hugepages` in inventory
-to adjust). Rerun after reboot. `vm2` uses kernel TCP. The checks do not start
-a poll mode driver or certify hardware performance.
+both VMs, identifies each DPDK endpoint's MANA or mlx5 VF and queue count,
+and leaves kernel drivers bound. `just prepare-dpdk` prepares only `vm1`;
+`just prepare-dpdk-both` prepares both VMs for `dpdk-both`. Each prepared VM
+gets DPDK 25.11 and a reservation of 1024 free 2 MiB hugepages by default
+(2 GiB **per VM**; set `dpdk_hugepages` in inventory to adjust). Rerun after
+reboot. Preparation does not start a poll mode driver.
 
 ### DPDK TCP echo
 
@@ -471,11 +476,11 @@ On Ubuntu 26.04 with updates, install `libdpdk-dev`, `libjitterentropy3-dev`,
 For MANA the controller SDK must include both `net/mana` and `net/netvsc`
 with their PCI and VMBus drivers. The guest needs `uio_hv_generic`.
 The controller also needs the [RDMA build dependencies](rdma-io/README.md)
-for the existing kernel TCP client and control server. The DPDK server uses
+for the existing kernel TCP client and control server. The DPDK pair uses
 the production DPDK crates, not the upstream HTTP benchmarks.
 
-Use a dedicated VM pair. On MANA the server's secondary NIC is unavailable
-to Linux during each DPDK sample. See [driver limitations, NIC handoff and
+Use a dedicated VM pair. On MANA each DPDK endpoint's secondary NIC is unavailable
+to Linux during its sample. See [driver limitations, NIC handoff and
 manual debugging](docs/dpdk.md) before running on hardware.
 
 ```sh
@@ -484,21 +489,47 @@ just deploy-dpdk     # controller build and role-specific Ansible deployment
 just bench collect --profile smoke --flavor tcp,dpdk --preflight
 just bench run --flavor dpdk
 just bench collect --profile standard --threads 1 --flavor tcp,dpdk
+
+# Optional: use the DPDK client as well as the kernel client control.
+just prepare-dpdk-both
+just deploy-dpdk-both
+just bench collect --profile smoke --threads 1 --flavor tcp,dpdk,dpdk-both \
+    --connections 16 --in-flight 4 --duration 4 --repeats 3
+# Two queues on the qualified NetVSC/MANA pair:
+just bench collect --profile smoke --threads 2 --flavor tcp,dpdk,dpdk-both,rdma-busy \
+    --connections 16 --in-flight 4 --duration 4 --repeats 3 --mana-rearm-fix
 ```
 
 `just deploy-dpdk` installs the TCP control pair and places the DPDK server,
 supervisor and NIC checks in the root-owned `/usr/local/libexec/net-bench` on `vm1`.
+`just deploy-dpdk-both` also installs the DPDK client and helpers on `vm2`.
 Both deployment builds use `build/target/release` even if `CARGO_TARGET_DIR` is set.
-The login must already have noninteractive sudo access on `vm1` for that
-supervisor. Deployment does not change sudo policy. Only the DPDK server uses
-privileged execution during measurement. For libfabric comparisons on a
+The login must already have noninteractive sudo access for the installed
+supervisor on each DPDK host. Deployment does not change sudo policy.
+Kernel TCP clients still run unprivileged. For libfabric comparisons on a
 `combined` pair also run `just deploy`.
 
 `run` and `collect` use the private data address for both server types.
+Both echo servers disable Nagle's algorithm on accepted TCP connections so
+small pipelined replies need not wait for earlier acknowledgments.
 The DPDK server polls continuously unless you choose an interrupt or adaptive
 flavor. Adaptive polling arms interrupts after 64 idle turns. The archive
-records the server poll mode, CPUs, VF and DPDK revision alongside the kernel
-client's `tcp` measurement. CPU and RSS metrics remain client-side.
+records the poll mode, CPUs, VF and DPDK revision for the selected endpoints.
+CPU and RSS metrics remain client-side. `dpdk-both` uses the shared stream
+echo client with TCP_NODELAY, including its timing, request pacing and
+histograms. It can batch writes differently from the kernel TCP load generator;
+compare completed requests, not just NIC packet counts.
+With multiple client workers, `--connections` and `--rate` remain totals, not
+per-worker settings. Workers share a measurement window, merge their latency
+histograms and sample process CPU and RSS once. `client.log` records the
+number of established connections on each client queue.
+
+At shutdown, `server.log` records `DPDK worker drained` with the queue ID,
+lcore ID and accepted TCP connection count for each worker, including idle
+workers. These counts show connection distribution, not per-queue packet rates.
+For individual accepts and closes, use `just bench run --flavor dpdk
+--rust-log info,dpdk_bench_server=debug --save-logs`. Connection IDs are
+local to each queue.
 
 ### Azure MANA smoke checks
 
