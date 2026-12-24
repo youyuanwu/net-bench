@@ -494,6 +494,10 @@ just bench collect --profile smoke --flavor tcp,xdp,xdp-both \
 
 The [XDP stack](xdp-net/README.md) uses native driver attachment (no generic
 fallback), AF_XDP **copy mode**, busy polling and 64 KiB TCP buffers.
+Each XDP endpoint uses 256 descriptors per ring and 512 frames per direction.
+The endpoint logs record the configured capacities and kernel RX drops, full
+rings, fill starvation and invalid descriptors at shutdown. These are packet
+counters for the entire run, not request errors during the measurement window.
 `xdp-both` shares the DPDK client's measurement and pacing code. The server
 reserves eight of the reactor's 128 sockets for listeners, so preflight
 excludes loads above 120 connections. Multi-queue XDP is not yet qualified.

@@ -8,7 +8,7 @@ use tokio::{
 };
 use tokio_util::{compat::FuturesAsyncReadCompatExt, sync::CancellationToken};
 use xdp_net::{WorkerContext, tcp::TcpListener};
-use xdp_net_bench::{app, drain, options};
+use xdp_net_bench::{app, drain, log_stats, options};
 
 #[derive(Clone, Copy, ValueEnum)]
 enum Client {
@@ -36,8 +36,10 @@ fn main() -> Result<()> {
         eprintln!("shutdown signal received; draining connections");
         signal.cancel();
     })?;
-    app(args.interface, *args.bind.ip())?
-        .run(|worker| serve(worker, args.bind, args.client, stop.clone()))
+    let stats = app(args.interface, *args.bind.ip())?
+        .run_with_stats(|worker| serve(worker, args.bind, args.client, stop.clone()))?;
+    log_stats(&stats);
+    Ok(())
 }
 
 async fn serve(

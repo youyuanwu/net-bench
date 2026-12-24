@@ -4,7 +4,7 @@ use clap::Parser;
 use std::{net::Ipv4Addr, sync::mpsc};
 use tokio_util::compat::FuturesAsyncReadCompatExt;
 use xdp_net::tcp::TcpStream;
-use xdp_net_bench::{app, drain, options};
+use xdp_net_bench::{app, drain, log_stats, options};
 
 #[derive(Parser)]
 #[command(about = "Native AF_XDP TCP echo client on a dedicated data interface")]
@@ -33,7 +33,7 @@ fn main() -> Result<()> {
     ctrlc::set_handler(move || shutdown.request())?;
     let group = Group::new(args.load, 1);
     let (send, receive) = mpsc::channel();
-    app.run(|worker| {
+    let stats = app.run_with_stats(|worker| {
         let send = send.clone();
         let group = &group;
         async move {
@@ -50,6 +50,7 @@ fn main() -> Result<()> {
             Ok(())
         }
     })?;
+    log_stats(&stats);
     drop(send);
     group.combine("xdp-both", receive)?.print(args.report)?;
     Ok(())
