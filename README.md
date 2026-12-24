@@ -495,6 +495,8 @@ privileged execution during measurement. For libfabric comparisons on a
 `combined` pair also run `just deploy`.
 
 `run` and `collect` use the private data address for both server types.
+Both echo servers disable Nagle's algorithm on accepted TCP connections so
+small pipelined replies need not wait for earlier acknowledgments.
 The DPDK server polls continuously unless you choose an interrupt or adaptive
 flavor. Adaptive polling arms interrupts after 64 idle turns. The archive
 records the server poll mode, CPUs, VF and DPDK revision alongside the kernel

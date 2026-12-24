@@ -169,7 +169,9 @@ async fn serve(
             _ = stop.cancelled() => break,
             Some(done) = tasks.join_next(), if !tasks.is_empty() => done??,
             accepted = listener.accept() => {
-                let mut stream = accepted?.compat();
+                let stream = accepted?;
+                stream.set_nodelay(true)?;
+                let mut stream = stream.compat();
                 let conn_id = connections;
                 connections += 1;
                 tracing::debug!(queue_id, lcore, conn_id, "DPDK echo connection accepted");
