@@ -24,6 +24,7 @@
         BENCH_RDMA_IP: "{{ rdma_ip | default('') }}"
         LIBFABRIC_DEVICE: "{{ libfabric_device | default('') }}"
         BENCH_MANA_FIX: "{{ mana_fix }}"
+        BENCH_MANA_RSOCKET: "{{ (bench_mana_rsocket | default(false) | bool) | ternary('1', '0') }}"
       register: hardware
       changed_when: false
 

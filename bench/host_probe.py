@@ -94,6 +94,26 @@ def mana_provider(devices, fix):
     return facts
 
 
+def rsocket_library(role):
+    version = subprocess.check_output(["dpkg-query", "-W", "-f=${Version}", "librdmacm1t64"], text=True)
+    if version != "61.0-2ubuntu3":
+        raise ValueError("MANA rsocket requires Ubuntu librdmacm1t64 61.0-2ubuntu3")
+    directory = Path.home() / "bin/mana-rsocket"
+    library = directory / "librdmacm.so.1"
+    if not library.is_file() or library.is_symlink() or list(directory.iterdir()) != [library]:
+        raise ValueError("Expected only the private librdmacm.so.1 in ~/bin/mana-rsocket; run just deploy-mana-fix")
+    inline = Path("/usr/local/etc/rdma/rsocket/inline_default")
+    if inline.exists() and inline.read_text().strip() != "0":
+        raise ValueError(f"MANA rsocket requires zero inline; check {inline}")
+    binary = Path.home() / "bin" / f"rdma-bench-{role}"
+    libs = subprocess.check_output(["ldd", binary], text=True, env=dict(os.environ, LD_LIBRARY_PATH=str(directory)))
+    if f"librdmacm.so.1 => {library} (" not in libs or "not found" in libs:
+        raise ValueError(f"{binary} cannot load the private MANA rsocket library")
+    if "rsocket" not in subprocess.check_output([binary, "--help"], text=True):
+        raise ValueError(f"{binary} lacks rsocket support; run just deploy")
+    return digest(library)
+
+
 def discover(env):
     cpus = os.sched_getaffinity(0)
     physical, nodes = topology(cpus, subprocess.check_output(["lscpu", "-p=cpu,core,socket,node"], text=True))
@@ -114,6 +134,8 @@ def discover(env):
         binary = directory / f"{family}-bench-{role}"
         facts["sha256"][binary.name] = digest(binary)
     facts.update(mana_provider(devices, env["BENCH_MANA_FIX"] == "1"))
+    if env.get("BENCH_MANA_RSOCKET") == "1":
+        facts["mana"]["rsocket_sha256"] = rsocket_library(role)
     if "libfabric" in families:
         if env["LIBFABRIC_DEVICE"]:
             facts["libfabric_device"] = env["LIBFABRIC_DEVICE"]

@@ -1,4 +1,4 @@
-"""Native RDMA and libfabric share verbs limits, but reserve different resources."""
+"""Native RDMA, rsocket and libfabric share verbs limits, but reserve different resources."""
 
 from dataclasses import replace
 import os
@@ -6,7 +6,7 @@ import shutil
 import subprocess
 
 from model import (BenchmarkPoint, DeviceLimits, EndpointSpec, FabricInfo, Flavor,
-                   HostFacts, Load, Problem, Role, Settings)
+                   HostFacts, Load, ManaFix, Problem, Role, Settings)
 from .base import Backend, STREAM_MODES
 
 FRAME = 65536
@@ -17,7 +17,7 @@ class Verbs(Backend):
     credit_limits = (4096, 7)
 
     def plan(self, flavor: Flavor, load: Load, settings: Settings) -> BenchmarkPoint:
-        sizes = {"send-recv": (0, 0), "read-ring": (4096, 43), "credit-ring": self.credit_limits}
+        sizes = {"send-recv": (0, 0), "rsocket": (0, 0), "read-ring": (4096, 43), "credit-ring": self.credit_limits}
         return BenchmarkPoint(load, flavor, STREAM_MODES[load.workload], *sizes[flavor.transport])
 
     def device(self, point: BenchmarkPoint, host: HostFacts, role: Role, local: bool) -> str | None:
@@ -49,6 +49,31 @@ class Verbs(Backend):
             if need > limit:
                 return "capacity", f"{device} {resource}: need {need}, limit {limit}"
         return None
+
+
+class Rsocket(Verbs):
+    family = "rdma"
+
+    def bind(self, point, host: HostFacts, role: Role, device, mana_fix) -> None:
+        if mana_fix and host.device and host.drivers.get(host.device) != "mana":
+            raise ValueError(f"{role}: --mana-rearm-fix requires a MANA rsocket device")
+
+    def requirements(self, point, host, role, local, caps, checks):
+        if (host.device and host.drivers.get(host.device) == "mana"
+                and host.ibverbs_providers == "61.0-2ubuntu3"
+                and not (host.mana_file == "libmana-2e9811b6-rdmav59.so" and host.mana_rsocket_sha256)):
+            return ("compatibility", "MANA rsocket inline and control writes (youyuanwu/rust-rdma-io#116); "
+                    "run just deploy-mana-fix and use --mana-rearm-fix"), []
+        return None, []
+
+    def endpoint(self, point: BenchmarkPoint, role: Role, address: str, *, mana: ManaFix | None = None,
+                 local_device: str | None = None, cert_dir: str = "certs") -> EndpointSpec:
+        spec = super().endpoint(point, role, address, mana=mana)
+        if not mana:
+            return spec
+        if not mana.rsocket_sha256:
+            raise ValueError("Missing verified MANA rsocket library")
+        return replace(spec, supervisor_args=(*spec.supervisor_args, "--mana-rsocket", mana.rsocket_sha256))
 
 
 def read_limits(caps: DeviceLimits, checks, role: Role, transport: str):
@@ -168,9 +193,9 @@ class Libfabric(Verbs):
             regions = [FRAME] * (2 * min(depth, 8))
         return None, regions
 
-    def endpoint(self, point: BenchmarkPoint, role: Role, address: str, *, mana_sha256: str | None = None,
+    def endpoint(self, point: BenchmarkPoint, role: Role, address: str, *, mana: ManaFix | None = None,
                  local_device: str | None = None, cert_dir: str = "certs") -> EndpointSpec:
-        spec = super().endpoint(point, role, address, mana_sha256=mana_sha256)
+        spec = super().endpoint(point, role, address, mana=mana)
         device = local_device or (point.server if role == "server" else point.client)
         if not isinstance(device, str) or not device:
             raise ValueError(f"missing {role} libfabric domain")

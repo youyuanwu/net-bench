@@ -260,11 +260,14 @@ Here handle and tasks are clones reserved for the factory. The supervisor retain
 | `tcp` | Kernel sockets with Tokio | Echo, gRPC, HTTP/1.1 |
 | `rdma-read` | Native v3 read ring, SharedFd | Echo, gRPC, HTTP/1.1 |
 | `fabric-read` | Libfabric read ring, shared Tokio scheduling | Echo |
+| `rsocket` | librdmacm rsockets, blocking polling driver | Echo |
+| `dpdk` | DPDK TCP, busy polling | Echo (remote) |
+| `xdp` | AF_XDP TCP, busy polling | Echo (remote) |
 
 > Shared Tokio scheduling and native SharedFd are different choices.
 
 Note:
-These are the default paths for echo. Both endpoints must agree. A net-bench workload restriction is not a statement about what the underlying library supports.
+Remote echo collections default to all six paths. DPDK and XDP require dedicated data NICs on both hosts. Local collections default to the first four paths. On affected MANA hosts, rsocket needs both the CQ rearm backport and the patched librdmacm.
 
 ---
 
@@ -318,13 +321,14 @@ just inventory-refresh
 just prepare-rdma
 just rping-test
 just deploy
-just bench collect --profile smoke --preflight
+just bench collect --profile smoke --preflight \
+  --flavor tcp,rdma-read,fabric-read,rsocket
 ```
 
-> Check the exclusion list. On affected MANA providers, libfabric FD needs an explicit rearm backport.
+> Check the exclusions. On affected MANA hosts, use `just deploy-mana-fix` and `--mana-rearm-fix` for libfabric FD and rsocket.
 
 Note:
-Set AZURE_RESOURCE_GROUP first. Preparation and deployment change the guests. Use --dry-run for a fully offline plan. Never mix private and stock provider results.
+Set AZURE_RESOURCE_GROUP first. Preparation and deployment change the guests. Use --dry-run for a fully offline plan. Only rsocket uses the private librdmacm. Never mix private and stock provider results.
 
 ---
 

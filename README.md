@@ -58,7 +58,7 @@ cargo test --locked --release -j 2 --workspace
 ```
 
 - [rdma-bench](crates/rdma-bench) builds `rdma-bench-{client,server}` for
-  native RDMA and TCP, including the TLS gRPC and HTTP/1.1 workloads.
+  native RDMA, TCP and rsocket. Native RDMA and TCP also support TLS gRPC and HTTP/1.1.
 - [libfabric-bench](crates/libfabric-bench) builds `libfabric-bench-{client,server}`
   for verbs echo with shared Tokio scheduling.
 - [dpdk-bench](crates/dpdk-bench) builds `dpdk-bench-{client,server}` for
@@ -72,7 +72,7 @@ cargo test --locked --release -j 2 --workspace
 
 **Redeploy both endpoints before collecting new samples.** The runners now
 require structured server events and versioned client results. Run `just deploy`
-for TCP, RDMA and libfabric, `just deploy-dpdk` for DPDK, or `just deploy-xdp`
+for TCP, RDMA, rsocket and libfabric, `just deploy-dpdk` for DPDK, or `just deploy-xdp`
 for XDP. Existing archives remain readable without redeployment.
 
 The endpoint sources were imported from the MIT-licensed
@@ -101,10 +101,10 @@ per connection. Select a subset with `--case`, in the order you want to run them
 | `bandwidth` | 65536 | 4 | 4 | Large-message throughput |
 | `efficiency` (opt-in) | 64 | 16 | 4 | Client CPU cost and latency at a fixed request rate |
 
-| Profile | Default `collect` cases | Warmup + measured | Repeats | Default points / samples |
+| Profile | Default `collect` cases | Warmup + measured | Repeats | Remote points / samples |
 |---|---|---|---:|---:|
-| `smoke` | `latency` | 1 + 3 s | 1 | 3 / 3 |
-| `standard` (default) | Five unpaced cases | 2 + 5 s | 3 | 15 / 45 |
+| `smoke` | `latency` | 1 + 3 s | 1 | 6 / 6 |
+| `standard` (default) | Five unpaced cases | 2 + 5 s | 3 | 30 / 90 |
 
 `--case` replaces the profile's case list without changing timing or repeats.
 For example, to try two cases locally with smoke timing:
@@ -114,13 +114,28 @@ just bench collect --local --flavor tcp --profile smoke --case latency,pipeline
 ```
 
 Both endpoints always use the same backend. Echo is the default workload.
-These three flavors run by default:
+Remote `collect` and `sweep` use these six flavors by default for echo:
 
 | Flavor | Path | Workloads |
 |---|---|---|
 | `tcp` | Tokio TCP | echo, grpc, http1 |
 | `rdma-read` | rdma-io v3 read-ring, SharedFd | echo, grpc, http1 |
 | `fabric-read` | libfabric verbs read-ring, shared Tokio scheduling, dedicated FD | echo |
+| `rsocket` | librdmacm rsockets, blocking polling driver | echo |
+| `dpdk` | DPDK TCP, busy polling | echo |
+| `xdp` | AF_XDP TCP, busy polling | echo |
+
+**Remote defaults require dedicated data NICs on both hosts.** Prepare and
+deploy all six backends before running them. For a single-NIC RDMA pair,
+use `--flavor tcp,rdma-read,fabric-read,rsocket`. These four are also the defaults
+with `--local` (20 points / 60 samples for standard `collect`).
+
+`rsocket` uses the experimental [rdma-io-rsocket](rdma-io/rdma-io-rsocket)
+adapter, not the native v3 streams. Use a recent librdmacm for multiple
+connections. On MANA with `ibverbs-providers` `61.0-2ubuntu3`, preflight
+excludes stock rsocket because of [inline and control write failures](https://github.com/youyuanwu/rust-rdma-io/issues/116).
+Use the [paired MANA fixes](#azure-mana-smoke-checks) to run it. The CQ
+rearm backport alone is insufficient.
 
 Select other polling modes and transports explicitly:
 
@@ -139,7 +154,7 @@ Both read-ring implementations use fixed 4096-byte
 WRITEs and depth 43. Credit-ring limits differ: 4096/7 for rdma-io versus
 65536/8 for libfabric. These are end-to-end comparisons.
 
-The other two flavors are opt-in, remote, busy-polling TCP echo pairs:
+The two remote-only TCP echo flavors have additional requirements:
 
 - [DPDK](#dpdk-tcp-echo): `dpdk` requires a power-of-two worker count.
   Multiple queues require NetVSC/MANA client steering on DPDK 25.11.3.
@@ -149,7 +164,7 @@ The other two flavors are opt-in, remote, busy-polling TCP echo pairs:
 
 **Migration:** `dpdk` and `xdp` replace `dpdk-both` and `xdp-both` and now
 take over **both** data NICs during each sample. Redeploy both endpoints.
-The old kernel-client variants, rsocket and libfabric LocalSet are retired.
+The old kernel-client variants, `rsocket-busy` and libfabric LocalSet are retired.
 Native read-ring flavors now start with `rdma-read` instead of `rdma`.
 Libfabric `fabric` and `fabric-busy` are now `fabric-read` and `fabric-read-busy`.
 Use `rdma-read` for SharedFd, `rdma-read-fd` for dedicated FD and
@@ -324,7 +339,7 @@ Python 3.10+ and Linux `pidfd_open` on the hosts. The controller needs
 `ansible-core` for inventory and hardware discovery, not sample execution.
 Remove `--runner ansible` from older commands. Set `ansible_host` for SSH,
 `data_ip` for TCP, DPDK and XDP,
-and `rdma_ip` for RDMA and libfabric. With just one private address
+and `rdma_ip` for native RDMA, rsocket and libfabric. With just one private address
 all flavors use it; with neither the runner uses `ansible_host`. Allow
 port 50051 between the hosts. Reports distinguish different server addresses,
 which can belong to the same interface in a custom inventory.
@@ -332,7 +347,7 @@ which can belong to the same interface in a custom inventory.
 ```sh
 export ANSIBLE_INVENTORY=/absolute/path/to/inventory
 just deploy
-just bench collect --profile smoke
+just bench collect --profile smoke --flavor tcp,rdma-read,fabric-read,rsocket
 just bench collect --flavor fabric-read --server-device rxe0 --client-device rxe0
 ```
 
@@ -404,7 +419,7 @@ just inventory-refresh            # read-only Azure queries
 just prepare-rdma                 # install verbs/RDMA-CM tools and check memlock
 just rping-test                   # ten validated exchanges on the private addresses
 just deploy                       # install the benchmark endpoints
-just bench collect --profile smoke --preflight
+just bench collect --profile smoke --flavor tcp,rdma-read,fabric-read,rsocket --preflight
 ```
 
 For `rdma`, the [generator](infra/azure/inventory.py) checks that `<prefix>-nic-0` and
@@ -596,25 +611,40 @@ just bench sweep --profile smoke --payload 64,8192 \
     --server-device roceP30832p0s0 --client-device roceP30832p0s0
 ```
 
-For FD comparisons on these guests, optionally build and stage the
-[upstream rearm fix](https://github.com/linux-rdma/rdma-core/commit/2e9811b6e7feaa33db8b65ca652a6cbccbe7ce11).
+For FD and rsocket comparisons, `just deploy-mana-fix` builds and stages:
+
+- A private MANA provider with the [upstream CQ rearm fix](https://github.com/linux-rdma/rdma-core/commit/2e9811b6e7feaa33db8b65ca652a6cbccbe7ce11).
+- A [patched librdmacm](infra/mana_rsocket.patch) for rsocket only. It
+  defaults inline data to zero and initializes the remote address and key
+  on zero-length control WRITEs.
+
 The controller needs a compatible Ubuntu build environment (`build-essential`,
 `cmake`, `dpkg-dev`, `patch`, `pkg-config`, `libnl-3-dev`, `libnl-route-3-dev`,
 `libudev-dev` and `python3-dev`). The build verifies the Ubuntu source and
-patch checksums and builds only the MANA target. Both VMs must have
-`libibverbs1` and `ibverbs-providers` version `61.0-2ubuntu3` and `ibv_devices`.
+upstream patch checksums. Both VMs must have `libibverbs1`, `ibverbs-providers`
+and `librdmacm1t64` version `61.0-2ubuntu3` and `ibv_devices`. Run `just deploy`
+first if the deployed endpoint binaries predate rsocket support.
 
 ```sh
 just deploy-mana-fix
+just bench collect --profile smoke --flavor rsocket --mana-rearm-fix
 just bench sweep --profile smoke --payload 64,8192 --mana-rearm-fix \
     --flavor fabric-read,fabric-send,fabric-credit \
     --server-device roceP30832p0s0 --client-device roceP30832p0s0
 ```
 
-Staging copies a private provider to `~/bin` without replacing system
-packages. Only `--mana-rearm-fix` selects it, for RDMA and libfabric endpoints
-in that collection. Repeat the flag on resume. The report labels these
-results separately from stock runs. There is no polling or transport fallback.
+Staging leaves system packages untouched. `--mana-rearm-fix` selects the
+private provider in `~/bin` for native RDMA, libfabric and rsocket. Only
+rsocket endpoints also use `~/bin/mana-rsocket/librdmacm.so.1`. Keep this
+directory free of other libraries and leave `/usr/local/etc/rdma/rsocket/inline_default`
+unset or zero.
+
+For rsocket, discovery checks both private libraries on both hosts against
+the controller's `build/mana/` copies. Keep those files after deployment.
+The supervisor checks hashes again before launch. Missing or mismatched
+fixes fail the requested patched run rather than falling back to stock.
+The environment archive records the hashes and reports identify patched
+runs. Repeat the flag on resume.
 
 ## Results
 

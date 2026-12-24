@@ -1,6 +1,6 @@
 """Backend contract and the endpoint arguments shared by the Rust binaries."""
 
-from model import BenchmarkPoint, EndpointSpec, Flavor, HostFacts, Load, Nic, Problem, Role, Settings
+from model import BenchmarkPoint, EndpointSpec, Flavor, HostFacts, Load, ManaFix, Nic, Problem, Role, Settings
 
 TCP_MODES = {"echo": "echo", "grpc": "tcp", "http1": "tcp1"}
 STREAM_MODES = {"echo": "stream-echo", "grpc": "rh2", "http1": "rh1"}
@@ -44,10 +44,10 @@ class Backend:
     def local_env(self, facts: dict) -> dict[str, str]:
         return {}
 
-    def endpoint(self, point: BenchmarkPoint, role: Role, address: str, *, mana_sha256: str | None = None,
+    def endpoint(self, point: BenchmarkPoint, role: Role, address: str, *, mana: ManaFix | None = None,
                  local_device: str | None = None, cert_dir: str = "certs") -> EndpointSpec:
         load, flavor = point.load, point.flavor
-        supervisor = ("--mana-rearm-fix", mana_sha256) if mana_sha256 and self.uses_rdma else ()
+        supervisor = ("--mana-rearm-fix", mana.provider_sha256) if mana and self.uses_rdma else ()
         args = ["--bind" if role == "server" else "--connect", address,
                 "--mode", point.mode, "--transport", flavor.transport]
         if flavor.completion:

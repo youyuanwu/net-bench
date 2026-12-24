@@ -27,6 +27,7 @@ hyper-util.workspace = true
 openssl.workspace = true
 prost.workspace = true
 rdma-io.workspace = true
+rdma-io-rsocket.workspace = true
 rdma-io-tonic.workspace = true
 serde.workspace = true
 tokio = { workspace = true, features = ["full"] }

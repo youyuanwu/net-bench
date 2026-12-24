@@ -7,9 +7,11 @@ from backends import BACKENDS
 from backends.nic import parse_xdp_cores
 from model import BenchmarkPoint, Flavor, Load, Settings
 
-PRIMARY = ("tcp", "rdma-read", "fabric-read")
+LOCAL_PRIMARY = ("tcp", "rdma-read", "fabric-read", "rsocket")
+PRIMARY = (*LOCAL_PRIMARY, "dpdk", "xdp")
 FLAVORS = {f.name: f for f in (
     Flavor("tcp", "tcp", "tcp", None),
+    Flavor("rsocket", "rsocket", "rsocket", "blocking", "blocking"),
     Flavor("xdp", "xdp", "tcp", "busy", "queue"),
     Flavor("dpdk", "dpdk", "tcp", "busy", "lcore"),
     Flavor("rdma-read", "rdma", "read-ring", "shared-fd"),
@@ -45,13 +47,13 @@ PROFILES = {
 }
 
 
-def settings_for(args) -> Settings:
+def settings_for(args, flavors: list[Flavor]) -> Settings:
     single = args.command == "run"
     if single:
         for key in ("flavor", "workload", "payload", "connections", "in_flight", "rate"):
             if len(getattr(args, key) or []) > 1:
                 raise ValueError(f"run accepts one --{key.replace('_', '-')}; use sweep for multiple values")
-    cores = parse_xdp_cores(args.xdp_cores, args.threads, [FLAVORS[name] for name in args.flavor or PRIMARY])
+    cores = parse_xdp_cores(args.xdp_cores, args.threads, flavors)
     defaults = PROFILES[args.profile]
     settings = Settings(
         profile="single" if single else args.profile, runner="local" if args.local else "ssh",
@@ -114,9 +116,10 @@ def loads(args, settings: Settings):
 
 
 def plan(args) -> tuple[Settings, list[BenchmarkPoint]]:
-    settings = settings_for(args)
+    names = args.flavor or (LOCAL_PRIMARY if args.local else PRIMARY)
+    flavors = [FLAVORS[name] for name in names]
+    settings = settings_for(args, flavors)
     points = []
-    flavors = [FLAVORS[name] for name in args.flavor or PRIMARY]
     for load in loads(args, settings):
         validate_rate(load)
         for flavor in flavors:

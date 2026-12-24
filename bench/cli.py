@@ -60,7 +60,7 @@ def load_options(p, *, single=False, named=False):
     p.add_argument("--server-device", help="remote server libfabric domain")
     p.add_argument("--client-device", help="remote client libfabric domain")
     p.add_argument("--mana-rearm-fix", action="store_true",
-                   help="use the private MANA CQ rearm backport for remote RDMA endpoints")
+                   help="use the private MANA CQ backport and, for rsocket only, patched librdmacm")
     p.add_argument("--output", type=Path, default=collect.ROOT / "build/bench")
 
 
@@ -118,6 +118,8 @@ def main(argv=None):
         if args.dry_run or args.preflight:
             if args.mana_rearm_fix:
                 print("MANA: private CQ rearm backport (2e9811b6) for RDMA endpoints")
+                if any(p.flavor.backend == "rsocket" for p in points):
+                    print("MANA: private librdmacm for rsocket only (zero inline and initialized control writes)")
             fields = ("flavor", "workload", "case", "payload", "connections", "in_flight", "threads", "target_rps",
                       "completion_mode", "poll_mode", "dpdk_cores", "client_dpdk_cores", "xdp_mode",
                       "xdp_io", "xdp_cores", "xdp_vf", "client_xdp_vf")

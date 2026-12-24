@@ -4,7 +4,7 @@ from dataclasses import replace
 import json
 
 import nic_probe
-from model import (BenchmarkPoint, EndpointSpec, Flavor, HostFacts, Load, Nic, NicFacts,
+from model import (BenchmarkPoint, EndpointSpec, Flavor, HostFacts, Load, ManaFix, Nic, NicFacts,
                    Problem, Role, Settings, cpu_list)
 from .base import Backend, client_args, load_args, server_address
 
@@ -44,7 +44,7 @@ class NicBackend(Backend):
     def device_args(self, point: BenchmarkPoint, device: Nic, bind: str) -> tuple[list[str], list[str]]:
         raise NotImplementedError
 
-    def endpoint(self, point: BenchmarkPoint, role: Role, address: str, *, mana_sha256: str | None = None,
+    def endpoint(self, point: BenchmarkPoint, role: Role, address: str, *, mana: ManaFix | None = None,
                  local_device: str | None = None, cert_dir: str = "certs") -> EndpointSpec:
         server, device = point.nic("server"), point.nic(role)
         if address != server_address(server.ip):

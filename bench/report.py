@@ -255,8 +255,6 @@ def summarize(directory, *, compare_rates=False):
 
 def archived_family(plan, point, role):
     if plan.get("schema_version", 1) == 1:
-        if point["backend"] == "rsocket":
-            return "rdma"
         if role == "client" and point["backend"] in NIC_BACKENDS and not point["flavor"].endswith("-both"):
             return "rdma"
     if point["backend"] not in BACKENDS:
@@ -328,6 +326,8 @@ def compare(directory, baseline):
         lines.append(f"- {label}: `{path.name}`, {archive['settings']['repeats']} repeat(s). {revisions}")
     if plan["settings"].get("mana_rearm_fix"):
         lines.append("- Both collections used the private MANA CQ rearm backport (`2e9811b6`).")
+        if any(p["backend"] == "rsocket" for p in plan["points"]):
+            lines.append("- Both collections used the private librdmacm for rsocket only.")
     lines.extend(["", f"{len(rows)} of {len(current)} eligible loads were confirmed in both collections. "
                   "Cells show baseline -> current medians (change). Higher throughput and lower client "
                   "CPU/op and p99 are better."])
@@ -391,10 +391,11 @@ def generate(directory):
     if settings.get("split_networks"):
         lines.extend(["", "The server inventory specifies different addresses for RDMA transports "
                       "(`rdma_ip`) versus TCP, DPDK and XDP (`data_ip`)."])
-    if settings.get("mana_rearm_fix") and any(p["backend"] in RDMA_BACKENDS or p["backend"] == "rsocket"
-                                              for p in points):
+    if settings.get("mana_rearm_fix") and any(p["backend"] in RDMA_BACKENDS for p in points):
         lines.extend(["", "RDMA endpoints used the private MANA CQ rearm backport "
                       "(`2e9811b6`), not the system provider."])
+        if any(p["backend"] == "rsocket" for p in points):
+            lines.append("Only rsocket used the private librdmacm with zero inline and initialized control writes.")
     if settings.get("native_ring_sizing") == "adaptive":
         lines.extend(["", "Native rings used adaptive sizing based on payload and in-flight depth. "
                       "Libfabric settings are unchanged; see `plan.json` for each load."])

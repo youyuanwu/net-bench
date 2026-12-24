@@ -1,0 +1,13 @@
+--- a/librdmacm/rsocket.c
++++ b/librdmacm/rsocket.c
+@@ -132,4 +132,4 @@
+-static uint16_t def_inline = 64;
++static uint16_t def_inline = 0;
+ static uint16_t def_sqsize = 384;
+ static uint16_t def_rqsize = 384;
+ static uint32_t def_mem = (1 << 17);
+@@ -1766 +1766,3 @@ static int rs_post_msg(struct rsocket *rs, uint32_t msg)
+-		wr.opcode = IBV_WR_RDMA_WRITE_WITH_IMM;
++		wr.opcode = IBV_WR_RDMA_WRITE_WITH_IMM;
++		wr.wr.rdma.remote_addr = 0;
++		wr.wr.rdma.rkey = 0;

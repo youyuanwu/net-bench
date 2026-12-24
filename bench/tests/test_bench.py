@@ -44,12 +44,18 @@ class FlavorTests(unittest.TestCase):
         expected = {"latency": (64, 1, 1), "pipeline": (64, 1, 32), "concurrency": (64, 16, 4),
                     "scaling": (64, 64, 4), "bandwidth": (65536, 4, 4)}
         self.assertEqual(settings.archive()["cases"], list(expected))
-        self.assertEqual(len(points) * settings.repeats, 45)
+        self.assertEqual(len(points) * settings.repeats, 90)
         self.assertEqual([(p.load.case, p.flavor.name, p.load.payload, p.load.connections, p.load.in_flight)
                           for p in points],
                          [(name, flavor, *load) for name, load in expected.items()
-                          for flavor in ("tcp", "rdma-read", "fabric-read")])
+                          for flavor in ("tcp", "rdma-read", "fabric-read", "rsocket", "dpdk", "xdp")])
         self.assertTrue(all(p.load.workload == "echo" and p.load.target_rps is None for p in points))
+
+    def test_local_defaults_omit_remote_only_flavors(self):
+        for command in ("collect", "sweep"):
+            with self.subTest(command=command):
+                _, points = grid.plan(cli.parser().parse_args([command, "--local", "--profile", "smoke"]))
+                self.assertEqual([p.flavor.name for p in points], ["tcp", "rdma-read", "fabric-read", "rsocket"])
 
     def test_collect_selection_overrides_smoke_case_but_not_timing(self):
         settings, points = grid.plan(cli.parser().parse_args(
@@ -73,7 +79,7 @@ class FlavorTests(unittest.TestCase):
             prepare.assert_not_called()
 
     def test_sweep_profiles_compare_only_primary_flavors_at_matching_loads(self):
-        for profile, count in (("smoke", 3), ("standard", 36)):
+        for profile, count in (("smoke", 6), ("standard", 72)):
             settings, points = plan("--profile", profile, "--threads", "4")
             self.assertEqual(len(points), count)
             self.assertEqual({p.load.threads for p in points}, {4})
@@ -82,9 +88,9 @@ class FlavorTests(unittest.TestCase):
                 load = (p.load.payload, p.load.connections, p.load.in_flight)
                 loads.setdefault(load, []).append(p.flavor.name)
             for flavors in loads.values():
-                self.assertEqual(flavors, ["tcp", "rdma-read", "fabric-read"])
+                self.assertEqual(flavors, ["tcp", "rdma-read", "fabric-read", "rsocket", "dpdk", "xdp"])
             if profile == "standard":
-                self.assertEqual(settings.repeats * len(points), 108)
+                self.assertEqual(settings.repeats * len(points), 216)
 
     def test_experiments_are_opt_in_and_deduplicated(self):
         _, points = plan("--profile", "smoke", "--flavor", "fabric-read,rdma-credit,fabric-read",
@@ -113,7 +119,7 @@ class FlavorTests(unittest.TestCase):
                                          tuple(map(str, ring)) if ring else (None, None))
 
     def test_retired_options_fail_before_host_access(self):
-        options = [("--flavor", name) for name in ("rsocket", "rsocket-busy", "fabric-local", "dpdk-both",
+        options = [("--flavor", name) for name in ("rsocket-busy", "fabric-local", "dpdk-both",
                                                      "xdp-both", "dpdk-interrupt", "dpdk-adaptive",
                                                      "rdma", "rdma-fd", "rdma-busy", "fabric", "fabric-busy")]
         options += [("--comparison", "fd-compare"), ("--sampling", "two-stage"),
@@ -123,6 +129,22 @@ class FlavorTests(unittest.TestCase):
                 with self.subTest(flags=flags), self.assertRaises(SystemExit):
                     cli.main(["collect", *flags])
             execute.assert_not_called()
+
+    def test_rsocket_uses_blocking_echo_without_v3_ring_settings(self):
+        _, (point,) = plan("--profile", "smoke", "--flavor", "rsocket")
+        self.assertNotIn("api_version", point.archive())
+        self.assertEqual(point.archive()["threading"], "blocking")
+        for role in ("client", "server"):
+            spec = adapter(point).endpoint(point, role, "192.0.2.1:50051")
+            self.assertEqual(spec.binary, f"rdma-bench-{role}")
+            args = dict(zip(spec.arguments[::2], spec.arguments[1::2], strict=True))
+            self.assertEqual(args["--mode"], "stream-echo")
+            self.assertEqual(args["--transport"], "rsocket")
+            self.assertEqual(args["--completion-mode"], "blocking")
+            self.assertNotIn("--ring-queue-depth", args)
+        for workload in ("grpc", "http1"):
+            with self.assertRaisesRegex(ValueError, "does not support"):
+                plan("--workload", workload, "--flavor", "rsocket")
 
     def test_busy_streams_use_native_echo_only(self):
         names = "rdma-send-busy,rdma-credit-busy,rdma-read-busy"
@@ -433,7 +455,7 @@ class PreflightTests(unittest.TestCase):
         hosts = {"vm1": {"xdp": server}, "vm2": {"xdp": client}}
         with patch.object(collect.ssh_runner, "discover", return_value=hosts) as discover:
             _, eligible, excluded = collect.prepare(args, settings, points)
-        discover.assert_called_once_with(args.inventory, ["rdma", "xdp"], False, False)
+        discover.assert_called_once_with(args.inventory, ["rdma", "xdp"], mana_rearm_fix=False, rdma=False, rsocket=False)
         self.assertEqual([p.flavor.name for p in eligible], ["tcp", "xdp", "tcp"])
         self.assertEqual([s.kind for s in excluded], ["capacity"])
         self.assertEqual(eligible[1].client.vf, client["vf"])
@@ -453,7 +475,7 @@ class PreflightTests(unittest.TestCase):
         hosts = {"vm1": {"dpdk": device}, "vm2": {"dpdk": client}}
         with patch.object(collect.ssh_runner, "discover", return_value=hosts) as discover:
             _, eligible, excluded = collect.prepare(args, settings, points)
-            discover.assert_called_once_with(args.inventory, ["dpdk", "rdma"], False, False)
+            discover.assert_called_once_with(args.inventory, ["dpdk", "rdma"], mana_rearm_fix=False, rdma=False, rsocket=False)
         self.assertFalse(excluded)
         tcp, dpdk = eligible
         self.assertEqual(dpdk.server.cores, (1, 4))
@@ -474,7 +496,7 @@ class PreflightTests(unittest.TestCase):
         hosts = {"vm1": {"dpdk": server}, "vm2": {"dpdk": client}}
         with patch.object(collect.ssh_runner, "discover", return_value=hosts) as discover:
             _, (control,), (excluded,) = collect.prepare(args, settings, points)
-        discover.assert_called_once_with(args.inventory, ["dpdk", "rdma"], False, False)
+        discover.assert_called_once_with(args.inventory, ["dpdk", "rdma"], mana_rearm_fix=False, rdma=False, rsocket=False)
         self.assertEqual(control.flavor.name, "tcp")
         self.assertIsNone(control.client)
         self.assertEqual(excluded.role, "client")
@@ -591,6 +613,25 @@ class PreflightTests(unittest.TestCase):
         allowed, (skip,) = preflight.partition(points, self.hosts["vm1"], True)
         self.assertEqual(allowed, points[:1])
         self.assertIn("max_qp: need 258", skip.reason)
+
+    def test_rsocket_requires_both_mana_fixes_on_both_hosts(self):
+        _, points = plan("--profile", "smoke", "--flavor", "rsocket")
+        self.assertEqual(preflight.partition(points, self.hosts, False), (points, []))
+        client = self.hosts["vm2"]
+        client.update(rdma={"nic": dict(driver="mana")}, ibverbs_providers="61.0-2ubuntu3")
+        for fix in (False, True):
+            if fix:
+                self.hosts["vm1"].update(rdma={"nic": dict(driver="mana")}, ibverbs_providers="61.0-2ubuntu3",
+                                         mana=dict(file="libmana-2e9811b6-rdmav59.so", rsocket_sha256="verified"))
+                client["mana"] = dict(file="libmana-2e9811b6-rdmav59.so")
+            allowed, (skip,) = preflight.partition(points, self.hosts, False, mana_fix=fix)
+            self.assertFalse(allowed)
+            self.assertEqual((skip.role, skip.kind), ("client", "compatibility"))
+            self.assertIn("rust-rdma-io#116", skip.reason)
+        client["mana"]["rsocket_sha256"] = "verified"
+        self.assertEqual(preflight.partition(points, self.hosts, False, mana_fix=True), (points, []))
+        client["mana"]["file"] = "libmana-rdmav59.so"
+        self.assertFalse(preflight.partition(points, self.hosts, False, mana_fix=True)[0])
 
     def test_mana_backport_only_removes_the_fd_exclusion(self):
         _, points = plan("--profile", "smoke", "--flavor", "fabric-send,fabric-send-busy")

@@ -159,6 +159,12 @@ class Exclusion:
 
 
 @dataclass(frozen=True)
+class ManaFix:
+    provider_sha256: str
+    rsocket_sha256: str | None = None
+
+
+@dataclass(frozen=True)
 class EndpointSpec:
     binary: str
     arguments: tuple[str, ...]
@@ -219,6 +225,7 @@ class HostFacts:
     memlock_bytes: int | None
     ibverbs_providers: str | None
     mana_file: str | None
+    mana_rsocket_sha256: str | None
 
     @classmethod
     def from_discovery(cls, raw: dict, dpdk: NicFacts | None, xdp: NicFacts | None) -> "HostFacts":
@@ -235,4 +242,5 @@ class HostFacts:
         return cls(cores=raw.get("cores"), dpdk=dpdk, xdp=xdp, device=limits.get("device"),
                    libfabric_device=raw.get("libfabric_device"), devices=MappingProxyType(devices),
                    drivers=MappingProxyType(drivers), memlock_bytes=limits.get("memlock_bytes"),
-                   ibverbs_providers=raw.get("ibverbs_providers"), mana_file=raw.get("mana", {}).get("file"))
+                   ibverbs_providers=raw.get("ibverbs_providers"), mana_file=raw.get("mana", {}).get("file"),
+                   mana_rsocket_sha256=raw.get("mana", {}).get("rsocket_sha256"))

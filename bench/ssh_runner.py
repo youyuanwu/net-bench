@@ -7,12 +7,14 @@ import shlex
 import subprocess
 import tempfile
 
+import host_probe
 import lifecycle
 from backends import adapter
 from backends.base import server_address
-from model import BenchmarkPoint, Role
+from model import BenchmarkPoint, ManaFix, Role
 
-PLAYBOOKS = Path(__file__).resolve().parents[1] / "infra/ansible"
+ROOT = Path(__file__).resolve().parents[1]
+PLAYBOOKS = ROOT / "infra/ansible"
 SUPERVISOR = Path(__file__).with_name("ssh_endpoint.py").read_text()
 NIC_SUPERVISOR = ["sudo", "-A", "/usr/bin/python3", "-I", "/usr/local/libexec/net-bench/ssh_endpoint.py"]
 MIN_AVAILABLE_MB = 256
@@ -23,16 +25,30 @@ NIC_STARTUP = 60
 NIC_RECOVERY = 60
 
 
-def discover(inventory, families, mana_rearm_fix=False, rdma=True):
+def verify_rsocket_libraries(hosts):
+    directory = ROOT / "build/mana"
+    for name, key in (("libmana-2e9811b6-rdmav59.so", "sha256"), ("librdmacm.so.1", "rsocket_sha256")):
+        path = directory / name
+        if not path.is_file():
+            raise ValueError(f"Missing controller build of {name}; run just deploy-mana-fix")
+        expected = host_probe.digest(path)
+        for role, host in hosts.items():
+            if host["mana"].get(key) != expected:
+                raise ValueError(f"{role}: {name} differs from controller build; run just deploy-mana-fix")
+
+
+def discover(inventory, families, mana_rearm_fix=False, rdma=True, rsocket=False):
     with tempfile.TemporaryDirectory() as tmp:
         extra = {"bench_facts_dir": tmp, "bench_families": families, "bench_mana_fix": mana_rearm_fix,
-                 "bench_rdma": rdma}
+                 "bench_rdma": rdma, "bench_mana_rsocket": mana_rearm_fix and rsocket}
         subprocess.run(["ansible-playbook", "-i", inventory, PLAYBOOKS / "bench_facts.yml",
                         "-e", json.dumps(extra)], check=True, timeout=120)
         hosts = {host: json.loads((Path(tmp) / f"{host}.json").read_text())
                  for host in ("vm1", "vm2")}
         if mana_rearm_fix and hosts["vm1"]["mana"] != hosts["vm2"]["mana"]:
             raise ValueError("MANA providers differ between hosts; run just deploy-mana-fix")
+        if mana_rearm_fix and rsocket:
+            verify_rsocket_libraries(hosts)
         return hosts
 
 
@@ -63,14 +79,14 @@ def client_budget(point):
     return point.load.client_timeout + handoff
 
 
-def endpoint_args(point: BenchmarkPoint, role: Role, address, mana_sha256, rust_log):
+def endpoint_args(point: BenchmarkPoint, role: Role, address, mana: ManaFix | None, rust_log):
     limit = client_budget(point) + SERVER_GRACE if role == "server" else point.load.client_timeout
-    spec = adapter(point).endpoint(point, role, address, mana_sha256=mana_sha256)
+    spec = adapter(point).endpoint(point, role, address, mana=mana)
     return [role, str(limit), str(MIN_AVAILABLE_MB), "--rust-log", rust_log, *spec.supervisor_args, *spec.arguments]
 
 
-def endpoint_command(point, role, address, mana_sha256, rust_log):
-    args = endpoint_args(point, role, address, mana_sha256, rust_log)
+def endpoint_command(point, role, address, mana, rust_log):
+    args = endpoint_args(point, role, address, mana, rust_log)
     if adapter(point).privileged:
         # Only the installed supervisor and endpoint run privileged, never inline
         # Python or a binary from the benchmark login's writable directory.
@@ -78,7 +94,7 @@ def endpoint_command(point, role, address, mana_sha256, rust_log):
     return ["python3", "-c", SUPERVISOR, *args]
 
 
-def launcher(inventory, mana_sha256=None, rust_log="info"):
+def launcher(inventory, mana: ManaFix | None = None, rust_log="info"):
     result = subprocess.run(["ansible-inventory", "-i", inventory, "--list"],
                             text=True, stdout=subprocess.PIPE, check=True, timeout=30)
     hosts = json.loads(result.stdout).get("_meta", {}).get("hostvars", {})
@@ -99,7 +115,7 @@ def launcher(inventory, mana_sha256=None, rust_log="info"):
         limit = client_budget(point)
 
         def command(role):
-            return shlex.join(endpoint_command(point, role, address, mana_sha256, rust_log))
+            return shlex.join(endpoint_command(point, role, address, mana, rust_log))
 
         log = directory / "server.log"
         events = directory / "server.events.log"

@@ -13,7 +13,7 @@ import local
 import preflight
 import report
 import ssh_runner
-from model import BenchmarkPoint, Settings
+from model import BenchmarkPoint, ManaFix, Settings
 
 ROOT = Path(__file__).resolve().parents[1]
 TARGET = ROOT / "build/target"
@@ -93,7 +93,9 @@ def prepare(args, settings: Settings, points: list[BenchmarkPoint]):
     if args.local:
         hosts = local.discover(args.device, settings.threads, rdma, families)
     else:
-        hosts = ssh_runner.discover(args.inventory, families, args.mana_rearm_fix, rdma)
+        rsocket = any(p.flavor.backend == "rsocket" for p in points)
+        hosts = ssh_runner.discover(args.inventory, families, mana_rearm_fix=args.mana_rearm_fix,
+                                    rdma=rdma, rsocket=rsocket)
     eligible, excluded = preflight.partition(points, hosts, args.local, args.server_device,
                                              args.client_device, settings.mana_rearm_fix)
     return hosts, eligible, excluded
@@ -131,7 +133,10 @@ def execute(args, settings: Settings, points: list[BenchmarkPoint]):
     if args.local:
         measure = local.launcher(TARGET / "release", hosts, settings.rust_log)
     else:
-        mana_sha256 = hosts["vm1"]["mana"]["sha256"] if args.mana_rearm_fix else None
-        measure = ssh_runner.launcher(args.inventory, mana_sha256, settings.rust_log)
+        mana = None
+        if args.mana_rearm_fix:
+            info = hosts["vm1"]["mana"]
+            mana = ManaFix(info["sha256"], info.get("rsocket_sha256"))
+        measure = ssh_runner.launcher(args.inventory, mana, settings.rust_log)
     run(points, settings, directory, measure)
     report.generate(directory)
