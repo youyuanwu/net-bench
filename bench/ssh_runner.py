@@ -100,6 +100,11 @@ def endpoint_args(point, role, address, mana_sha256, rust_log):
         args.append("--" + family)
         if family == "xdp":
             args.extend([point[prefix + key] for key in ("management_ip", "peer", "mac", "pci")])
+            args.extend(["--queues", str(point["threads"])])
+            if "xdp_cores" in point:
+                args.extend(["--cores", point["xdp_cores"]])
+            if point["threads"] > 1:
+                args.extend(["--mana-rss", point[prefix + "rss"]])
             args.extend(["--interface", point[prefix + "vf"]])
         elif point[prefix + "pmd"] == "mana":
             args.extend(["--mana-handoff", point[prefix + "management_ip"], point[prefix + "peer"]])

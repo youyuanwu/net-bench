@@ -1,4 +1,5 @@
 from contextlib import ExitStack, nullcontext
+import json
 from pathlib import Path
 import sys
 import tempfile
@@ -135,6 +136,7 @@ class DpdkProbeTests(unittest.TestCase):
         with patch.object(dpdk_probe, "dedicated_mana", return_value=nullcontext(device)), \
                 patch.object(dpdk_probe, "probe", return_value=device), \
                 patch.object(dpdk_probe, "xdp_state", return_value=(address, {"rss-indirection-table": [0, 1]})), \
+                patch.object(dpdk_probe, "dpdk_device", return_value=dict(vf="ens1d1", queues=1)), \
                 patch.object(dpdk_probe, "xdp_rss", return_value={"rss-indirection-table": [0, 0]}), \
                 patch.object(dpdk_probe.subprocess, "check_output", return_value="[]"), \
                 patch.object(dpdk_probe.subprocess, "run") as run:
@@ -149,6 +151,57 @@ class DpdkProbeTests(unittest.TestCase):
             ["ethtool", "-L", "ens1d1", "combined", "2"],
             ["ethtool", "-X", "ens1d1", "default"],
         ])
+
+    def test_two_queue_xdp_rechecks_rss_and_never_reprograms_channels(self):
+        device = dict(interface="eth1", vf="ens1d1", queues=2)
+        address = dict(local="10.0.2.4", metric=200)
+        rss = {"ifname": "ens1d1", "rss-hash-key": list(range(40)), "rss-hash-function": "toeplitz",
+               "rss-indirection-table": [0, 1] * 32,
+               "rss-input-transformation": {"symmetric-xor": False, "symmetric-or-xor": False}}
+        args = ["--interface", "ens1d1", "--bind", "10.0.2.4:50051", "--queues", "2", "--mana-rss", json.dumps(rss)]
+        with patch.object(dpdk_probe, "dedicated_mana", side_effect=lambda *args: nullcontext(device)), \
+                patch.object(dpdk_probe, "probe", return_value=device), \
+                patch.object(dpdk_probe, "xdp_state", return_value=(address, rss)), \
+                patch.object(dpdk_probe.subprocess, "check_output", return_value="[]"), \
+                patch.object(dpdk_probe.subprocess, "run") as run:
+            with patch.dict(rss, {"rss-hash-key": list(range(1, 41))}), self.assertRaisesRegex(ValueError, "changed"):
+                with dpdk_probe.xdp_handoff("10.0.1.4", "10.0.2.5", "mac", "pci", args):
+                    self.fail("accepted stale VF RSS")
+            run.assert_not_called()
+            with self.assertRaisesRegex(OSError, "startup"), \
+                    dpdk_probe.xdp_handoff("10.0.1.4", "10.0.2.5", "mac", "pci", args):
+                raise OSError("startup failed")
+        self.assertEqual([c.args[0] for c in run.call_args_list], [
+            ["ip", "addr", "del", "10.0.2.4/24", "dev", "eth1"],
+            ["ip", "addr", "replace", "10.0.2.4/24", "dev", "eth1", "metric", "200"],
+        ])
+
+    def test_xdp_reduction_uses_effective_rss_and_restores_on_bad_readback(self):
+        device = dict(interface="eth1", vf="ens1d1", queues=8)
+        original = {"ifname": "ens1d1", "rss-hash-key": list(range(40)), "rss-hash-function": "toeplitz",
+                    "rss-indirection-table": list(range(8)) * 8,
+                    "rss-input-transformation": {"symmetric-xor": False, "symmetric-or-xor": False}}
+        reduced = {**original, "rss-indirection-table": list(range(4)) * 16}
+        args = ["--interface", "ens1d1", "--bind", "10.0.2.4", "--queues", "4", "--mana-rss", json.dumps(original)]
+        with patch.object(dpdk_probe, "dedicated_mana", side_effect=lambda *args: nullcontext(device)), \
+                patch.object(dpdk_probe, "probe", return_value=device), \
+                patch.object(dpdk_probe, "dpdk_device", return_value=dict(vf="ens1d1", queues=4)), \
+                patch.object(dpdk_probe, "xdp_state", return_value=({}, original)), \
+                patch.object(dpdk_probe, "xdp_rss", side_effect=[reduced, original]), \
+                patch.object(dpdk_probe.subprocess, "check_output", return_value="[]"), \
+                patch.object(dpdk_probe.subprocess, "run") as run:
+            with dpdk_probe.xdp_handoff("10.0.1.4", "10.0.2.5", "mac", "pci", args) as effective:
+                self.assertEqual(effective, reduced)
+            restore = [["ethtool", "-L", "ens1d1", "combined", "8"], ["ethtool", "-X", "ens1d1", "default"]]
+            commands = [c.args[0] for c in run.call_args_list]
+            self.assertEqual(commands[:2], [["ethtool", "-X", "ens1d1", "equal", "4"],
+                                             ["ethtool", "-L", "ens1d1", "combined", "4"]])
+            self.assertEqual(commands[-2:], restore)
+            run.reset_mock()
+            with self.assertRaisesRegex(RuntimeError, "invalid RSS"), \
+                    dpdk_probe.xdp_handoff("10.0.1.4", "10.0.2.5", "mac", "pci", args):
+                self.fail("accepted stale eight-channel table after reduction")
+            self.assertEqual([c.args[0] for c in run.call_args_list], commands[:2] + restore)
 
     def test_xdp_refuses_existing_program_before_touching_the_vf(self):
         device = dict(interface="eth1", vf="ens1d1", queues=2)

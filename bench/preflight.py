@@ -1,5 +1,6 @@
 """Compare planned loads with the limits of the actual endpoint devices."""
 
+import dpdk_probe
 import grid
 
 FRAME = 65536
@@ -45,11 +46,24 @@ def fabric_problem(point, info):
 
 def endpoint_problem(point, host, client, local):
     if point["backend"] == "xdp":
-        # xdp-net reserves a replacement listener before returning each accepted socket.
-        if not client and point["connections"] > 128 - 8:
-            return "capacity", "XDP supports 120 connections per queue (128 sockets minus 8 listeners)"
-        if (not client or grid.binary_family(point, "client") == "xdp") and host["xdp"]["pmd"] != "mana":
+        if client and grid.binary_family(point, "client") != "xdp":
+            return None
+        device = host["xdp"]
+        if device["pmd"] != "mana":
             return "compatibility", "Native XDP currently requires a dedicated MANA VF"
+        workers = point["threads"]
+        if workers > 1:
+            if workers > device["queues"]:
+                return "capacity", f"XDP VF channels: need {workers}, limit {device['queues']}"
+            if workers > host["cores"]:
+                return "capacity", f"XDP physical cores: need {workers}, limit {host['cores']}"
+            if not dpdk_probe.qualified_xdp_rss(device["vf"], device["rss"], device["queues"]):
+                return "compatibility", "Multi-queue XDP requires round-robin MANA Toeplitz RSS"
+        if "xdp_cores" in point and not set(map(int, point["xdp_cores"].split(","))).issubset(device["cpus"]):
+            return "capacity", f"XDP CPUs {point['xdp_cores']} unavailable; allowed: {device['cpus']}"
+        # RSS can still overload an individual worker below the aggregate ceiling.
+        if not client and point["connections"] > workers * (128 - 8):
+            return "capacity", "XDP supports 120 connections per queue (128 sockets minus 8 listeners)"
         return None
     if point["backend"] == "dpdk":
         if client and grid.binary_family(point, "client") != "dpdk":

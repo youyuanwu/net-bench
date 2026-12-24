@@ -111,7 +111,9 @@ class FlavorTests(unittest.TestCase):
                             ["--flavor", "dpdk-both", "--threads", "3"],
                             ["--flavor", "dpdk-both", "--local"],
                             ["--flavor", "xdp", "--local"],
-                            ["--flavor", "xdp-both", "--threads", "2"],
+                            ["--flavor", "xdp", "--threads", "2", "--xdp-cores", "1"],
+                            ["--flavor", "xdp-both", "--threads", "2", "--xdp-cores", "0,0"],
+                            ["--flavor", "tcp", "--xdp-cores", "0"],
                             ["--flavor", "xdp", "--workload", "http1"],
                             ["--local", "--flavor", "dpdk-interrupt"],
                             ["--mana-rearm-fix", "--flavor", "tcp,dpdk"],
@@ -387,6 +389,46 @@ class TwoStageTests(unittest.TestCase):
 
 
 class PreflightTests(unittest.TestCase):
+    def test_multi_queue_xdp_checks_each_native_role_and_keeps_controls(self):
+        args = cli.parser().parse_args(["collect", "--profile", "smoke", "--flavor", "tcp,xdp,xdp-both",
+                                        "--threads", "4", "--xdp-cores", "3,2,1,0", "--connections", "480,481"])
+        settings, points = grid.plan(args)
+        rss = {"ifname": "ens1d1", "rss-hash-key": list(range(40)), "rss-hash-function": "toeplitz",
+               "rss-indirection-table": [0, 1, 2, 3] * 16,
+               "rss-input-transformation": {"symmetric-xor": False, "symmetric-or-xor": False}}
+        server = dict(vf="ens1d1", pci="7870:00:00.0", ip="10.0.2.4", mac="00:0d:3a:01:02:03",
+                      gateway="10.0.2.1", management_ip="10.0.1.4", peer="10.0.2.5", pmd="mana",
+                      queues=4, cpus=[0, 1, 2, 3], rss=rss)
+        client = dict(server, ip=server["peer"], peer=server["ip"], queues=8,
+                      rss={**rss, "rss-hash-key": list(range(1, 41)), "rss-indirection-table": list(range(8)) * 16})
+        hosts = {"vm1": dict(cores=4, xdp=server), "vm2": dict(cores=4, xdp=client)}
+        with patch.object(collect.ssh_runner, "discover", return_value=hosts):
+            _, eligible, excluded = collect.prepare(args, settings, points)
+        self.assertEqual([p["flavor"] for p in eligible], ["tcp", "xdp", "xdp-both", "tcp"])
+        self.assertEqual([e["kind"] for e in excluded], ["capacity", "capacity"])
+        tcp, kernel, native, _ = eligible
+        self.assertNotIn("xdp_cores", tcp)
+        self.assertNotIn("client_xdp_rss", kernel)
+        self.assertEqual(native["xdp_cores"], "3,2,1,0")
+        for role, device in (("server", server), ("client", client)):
+            cmd = collect.ssh_runner.endpoint_args(native, role, "10.0.2.4:50051", None, "info")
+            self.assertEqual(cmd[cmd.index("--queues") + 1], "4")
+            self.assertEqual(cmd[cmd.index("--cores") + 1], "3,2,1,0")
+            self.assertEqual(json.loads(cmd[cmd.index("--mana-rss") + 1]), device["rss"])
+        with patch.dict(hosts["vm1"], cores=3):
+            _, skipped = preflight.partition(eligible, hosts, False)
+            self.assertEqual([s["kind"] for s in skipped], ["capacity", "capacity"])
+        for change in (dict(queues=2), dict(queues=4), dict(cpus=[0]),
+                       dict(rss={**client["rss"], "rss-indirection-table": list(range(8)) * 3}),
+                       dict(rss={**client["rss"], "rss-indirection-table": list(range(4))}),
+                       dict(rss={**client["rss"], "rss-hash-function": "xor"}),
+                       dict(rss={**client["rss"], "rss-hash-key": [0] * 39}),
+                       dict(rss={**client["rss"], "rss-input-transformation": {"symmetric-xor": True}})):
+            with self.subTest(change=change), patch.dict(client, change):
+                allowed, (skip,) = preflight.partition(eligible, hosts, False)
+                self.assertEqual(skip["role"], "client")
+                self.assertEqual([p["flavor"] for p in allowed], ["tcp", "xdp", "tcp"])
+
     def test_xdp_roles_and_socket_budget_preserve_tcp_controls(self):
         args = cli.parser().parse_args(["collect", "--profile", "smoke", "--flavor", "tcp,xdp,xdp-both",
                                         "--connections", "120,121"])

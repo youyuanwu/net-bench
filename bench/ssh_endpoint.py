@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager, nullcontext
 import hashlib
+import json
 import os
 from pathlib import Path
 import resource
@@ -84,10 +85,15 @@ def main():
         prefix = "libfabric-bench" if fabric else "rdma-bench"
         cmd = [f"bin/{prefix}-{role}", *args]
     with notice as interrupted:
-        with handoff as guid:
+        with handoff as config:
             check_interrupted(interrupted)
-            if guid:
-                cmd.extend(["--vmbus", guid])
+            if config is not None:
+                if family == "xdp":
+                    # The controller supplied the discovery snapshot. The binary
+                    # needs the actual VF readback after any channel reduction.
+                    cmd[cmd.index("--mana-rss") + 1] = json.dumps(config, separators=(",", ":"))
+                else:
+                    cmd.extend(["--vmbus", config])
             status = supervise(cmd, role, timeout, nic, fabric, interrupted)
         check_interrupted(interrupted)
     sys.exit(status)

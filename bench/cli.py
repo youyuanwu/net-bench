@@ -36,6 +36,7 @@ def load_options(p, single=False):
     for key in ("payload", "connections", "in-flight"):
         p.add_argument("--" + key, type=axis(), help="positive integer" if single else "comma-separated positive integers")
     p.add_argument("--threads", type=number, default=1, help="workers per endpoint")
+    p.add_argument("--xdp-cores", help="comma-separated CPU IDs in queue order on each XDP endpoint (default: unpinned)")
     p.add_argument("--warmup", type=lambda value: number(value, 0))
     p.add_argument("--duration", type=number)
     rate_help = "echo/http1: target req/s" if single else "echo/http1: one target req/s or a comma-separated rate sweep"
@@ -116,7 +117,8 @@ def main(argv=None):
             if args.mana_rearm_fix:
                 print("MANA: private CQ rearm backport (2e9811b6) for RDMA endpoints")
             fields = ("flavor", "workload", "payload", "connections", "in_flight", "threads", "target_rps",
-                      "poll_mode", "dpdk_cores", "client_dpdk_cores", "xdp_mode", "xdp_io", "xdp_vf", "client_xdp_vf")
+                      "poll_mode", "dpdk_cores", "client_dpdk_cores", "xdp_mode", "xdp_io", "xdp_cores",
+                      "xdp_vf", "client_xdp_vf")
             if args.native_ring_sizing == "adaptive":
                 fields += ("ring_max_msg", "ring_queue_depth")
             for p in points:
