@@ -247,7 +247,7 @@ def archived_family(plan, point, role):
             return "rdma"
         if role == "client" and point["backend"] in grid.NIC_BACKENDS and not point["flavor"].endswith("-both"):
             return "rdma"
-    return grid.binary_family(point)
+    return "rdma" if point["backend"] == "tcp" else point["backend"]
 
 
 def comparison_input(directory):

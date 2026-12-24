@@ -90,14 +90,13 @@ def main(argv=None):
     else:
         settings, points = grid.plan(args)
         if args.mana_rearm_fix:
-            if args.local or not any(p["backend"] in grid.RDMA_BACKENDS for p in points):
+            if args.local or not any(p.flavor.backend in grid.RDMA_BACKENDS for p in points):
                 raise ValueError("--mana-rearm-fix requires an SSH RDMA flavor")
-            settings["mana_rearm_fix"] = True
         if args.local and (args.inventory or args.server_device or args.client_device):
             raise ValueError("inventory and server/client devices are SSH options")
-        if args.device and (not args.local or not any(p["backend"] in grid.RDMA_BACKENDS for p in points)):
+        if args.device and (not args.local or not any(p.flavor.backend in grid.RDMA_BACKENDS for p in points)):
             raise ValueError("--device requires a local RDMA flavor")
-        if (args.server_device or args.client_device) and not any(p["backend"] == "libfabric" for p in points):
+        if (args.server_device or args.client_device) and not any(p.flavor.backend == "libfabric" for p in points):
             raise ValueError("server/client device selection requires a fabric flavor")
         args.inventory = args.inventory or os.getenv("ANSIBLE_INVENTORY", collect.ROOT / "build/inventory.json")
         if args.preflight:
@@ -105,7 +104,7 @@ def main(argv=None):
                 raise ValueError("--preflight cannot resume a collection")
             _, points, excluded = collect.prepare(args, settings, points)
             for item in excluded:
-                print(report.exclusion(item))
+                print(report.exclusion(item.archive()))
             print(f"{len(excluded)} excluded points")
         if args.dry_run or args.preflight:
             if args.mana_rearm_fix:
@@ -113,12 +112,13 @@ def main(argv=None):
             fields = ("flavor", "workload", "payload", "connections", "in_flight", "threads", "target_rps",
                       "completion_mode", "poll_mode", "dpdk_cores", "client_dpdk_cores", "xdp_mode",
                       "xdp_io", "xdp_cores", "xdp_vf", "client_xdp_vf")
-            for p in points:
+            for point in points:
+                p = point.archive()
                 print(" ".join(f"{k}={p[k]}" for k in fields if k in p))
             if args.command == "run":
-                print(f"{settings['runner']}: {len(points)} sample(s), RUST_LOG={settings['rust_log']}")
+                print(f"{settings.runner}: {len(points)} sample(s), RUST_LOG={settings.rust_log}")
             else:
-                print(f"{settings['runner']}: {len(points)} points, {len(points) * settings['repeats']} samples")
+                print(f"{settings.runner}: {len(points)} points, {len(points) * settings.repeats} samples")
             return
         collect.execute(args, settings, points)
 

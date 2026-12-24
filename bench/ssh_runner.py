@@ -9,6 +9,7 @@ import tempfile
 import time
 
 import grid
+from model import BenchmarkPoint, Role, cpu_list
 
 PLAYBOOKS = Path(__file__).resolve().parents[1] / "infra/ansible"
 SUPERVISOR = Path(__file__).with_name("ssh_endpoint.py").read_text()
@@ -72,56 +73,55 @@ def server_address(ip):
 
 def endpoint_address(point, ip, rdma_ip):
     # MANA supports RDMA-CM only on port 1, even when both ports report ACTIVE.
-    if rdma_ip and point["backend"] in grid.RDMA_BACKENDS:
+    if rdma_ip and point.flavor.backend in grid.RDMA_BACKENDS:
         return server_address(rdma_ip)
     return server_address(ip)
 
 
 def client_budget(point):
     # The server stays up until the client's NIC has returned to Linux.
-    handoff = NIC_STARTUP + NIC_RECOVERY if point["backend"] in grid.NIC_BACKENDS else 0
-    return grid.client_timeout(point) + handoff
+    handoff = NIC_STARTUP + NIC_RECOVERY if point.flavor.backend in grid.NIC_BACKENDS else 0
+    return point.load.client_timeout + handoff
 
 
-def endpoint_args(point, role, address, mana_sha256, rust_log):
+def endpoint_args(point: BenchmarkPoint, role: Role, address, mana_sha256, rust_log):
     serving = role == "server"
-    limit = client_budget(point) + SERVER_GRACE if serving else grid.client_timeout(point)
+    limit = client_budget(point) + SERVER_GRACE if serving else point.load.client_timeout
     args = [role, str(limit), str(MIN_AVAILABLE_MB), "--rust-log", rust_log]
     family = grid.binary_family(point)
     if family in grid.NIC_BACKENDS:
-        server = f"{family}_"
-        prefix = server if serving else f"client_{family}_"
-        if address != server_address(point[server + "ip"]):
+        server = point.nic("server")
+        device = point.nic(role)
+        if address != server_address(server.ip):
             raise ValueError(f"{family.upper()} server address changed after data NIC discovery")
-        if not serving and (point[prefix + "peer"] != point[server + "ip"]
-                            or point[server + "peer"] != point[prefix + "ip"]):
+        if not serving and (device.peer != server.ip or server.peer != device.ip):
             raise ValueError(f"{family.upper()} client and server data routes disagree")
         args.append("--" + family)
         if family == "xdp":
-            args.extend([point[prefix + key] for key in ("management_ip", "peer", "mac", "pci")])
-            args.extend(["--queues", str(point["threads"])])
-            if "xdp_cores" in point:
-                args.extend(["--cores", point["xdp_cores"]])
-            if point["threads"] > 1:
-                args.extend(["--mana-rss", point[prefix + "rss"]])
-            args.extend(["--interface", point[prefix + "vf"]])
-        elif point[prefix + "pmd"] == "mana":
-            args.extend(["--mana-handoff", point[prefix + "management_ip"], point[prefix + "peer"]])
-        args.extend(["--bind", address if serving else point[prefix + "ip"]])
+            args.extend([device.management_ip, device.peer, device.mac, device.pci])
+            args.extend(["--queues", str(point.load.threads)])
+            if point.xdp_cores:
+                args.extend(["--cores", cpu_list(point.xdp_cores)])
+            if point.load.threads > 1:
+                args.extend(["--mana-rss", device.rss])
+            args.extend(["--interface", device.vf])
+        elif device.pmd == "mana":
+            args.extend(["--mana-handoff", device.management_ip, device.peer])
+        args.extend(["--bind", address if serving else device.ip])
         if family == "dpdk":
-            for key in ("pci", "mac", "gateway", "cores"):
-                args.extend(["--" + key, point[prefix + key]])
+            args.extend(["--pci", device.pci, "--mac", device.mac, "--gateway", device.gateway,
+                         "--cores", cpu_list(device.cores)])
         if serving:
             return args
-        return [*args, "--connect", address, "--connections", str(point["connections"]),
-                "--in-flight", str(point["in_flight"]), "--payload", str(point["payload"]),
+        return [*args, "--connect", address, "--connections", str(point.load.connections),
+                "--in-flight", str(point.load.in_flight), "--payload", str(point.load.payload),
                 *grid.client_args(point)]
-    if mana_sha256 and point["backend"] in grid.RDMA_BACKENDS:
+    if mana_sha256 and point.flavor.backend in grid.RDMA_BACKENDS:
         args.extend(["--mana-rearm-fix", mana_sha256])
-    if point["backend"] == "libfabric":
-        args.extend(["--libfabric", "--device", point[f"{role}_device"]])
+    if point.flavor.backend == "libfabric":
+        args.extend(["--libfabric", "--device", point.server if serving else point.client])
     args.extend(["--bind" if serving else "--connect", address, *grid.endpoint_args(point)])
-    if point["workload"] != "echo":
+    if point.load.workload != "echo":
         args.extend(["--cert", "certs/cert.pem", "--key", "certs/key.pem"])
     if not serving:
         args.extend(grid.client_args(point))
@@ -130,7 +130,7 @@ def endpoint_args(point, role, address, mana_sha256, rust_log):
 
 def endpoint_command(point, role, address, mana_sha256, rust_log):
     args = endpoint_args(point, role, address, mana_sha256, rust_log)
-    if point["backend"] in grid.NIC_BACKENDS:
+    if point.flavor.backend in grid.NIC_BACKENDS:
         # Only the installed supervisor and endpoint run privileged, never inline
         # Python or a binary from the benchmark login's writable directory.
         return [*NIC_SUPERVISOR, *args]
@@ -150,12 +150,12 @@ def check_shutdown(log, fabric):
 def ansible_launcher(inventory, ip, mana_sha256, rust_log, rdma_ip=None):
     def measure(point, directory):
         address = endpoint_address(point, ip, rdma_ip)
-        fabric = point["backend"] == "libfabric"
-        nic = point["backend"] in grid.NIC_BACKENDS
+        fabric = point.flavor.backend == "libfabric"
+        nic = point.flavor.backend in grid.NIC_BACKENDS
         watchdog = client_budget(point) + SERVER_GRACE + (NIC_STARTUP + NIC_RECOVERY if nic else 20)
         extra = dict(bench_out=str(directory.resolve()), bench_server_timeout=watchdog, bench_fabric=fabric,
                      bench_ready_timeout=NIC_STARTUP if nic else 20,
-                     bench_ready=ready_message(address, point["backend"]),
+                     bench_ready=ready_message(address, point.flavor.backend),
                      bench_server=endpoint_command(point, "server", address, mana_sha256, rust_log),
                      bench_client=endpoint_command(point, "client", address, mana_sha256, rust_log))
         result = subprocess.run(["ansible-playbook", "-i", inventory, PLAYBOOKS / "bench_run.yml",
@@ -183,8 +183,8 @@ def launcher(inventory, mana_sha256=None, rust_log="info"):
 
     def measure(point, directory):
         address = endpoint_address(point, ip, server_host.get("rdma_ip"))
-        fabric = point.get("backend") == "libfabric"
-        nic = point["backend"] in grid.NIC_BACKENDS
+        fabric = point.flavor.backend == "libfabric"
+        nic = point.flavor.backend in grid.NIC_BACKENDS
         limit = client_budget(point)
 
         def command(role):
@@ -195,7 +195,7 @@ def launcher(inventory, mana_sha256=None, rust_log="info"):
                 [*server, command("server")], stdin=subprocess.PIPE, stdout=stderr, stderr=stderr) as proc:
             try:
                 deadline = time.monotonic() + (NIC_STARTUP if nic else 20)
-                ready = ready_message(address, point["backend"])
+                ready = ready_message(address, point.flavor.backend)
                 while ready not in log.read_text():
                     if proc.poll() is not None:
                         raise RuntimeError(f"server exited before listening ({proc.returncode})")

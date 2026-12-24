@@ -593,6 +593,11 @@ plans, including FD comparisons, two-stage sampling and kernel-client DPDK/XDP
 runs. Their original flavor names and completion modes are preserved. Do not
 resume those archives with the new matrix.
 
+Internally, the [planner](bench/grid.py) creates immutable [settings and
+benchmark points](bench/model.py). Discovery produces resolved copies with
+per-endpoint bindings. The models' `archive()` methods preserve the flat JSON
+fields used for reports and exact resume checks.
+
 ### Compare a collection with a baseline
 
 ```sh

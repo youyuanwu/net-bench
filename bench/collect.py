@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import shutil
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 import subprocess
@@ -15,6 +16,7 @@ import preflight
 import probe
 import report
 import ssh_runner
+from model import BenchmarkPoint, Nic, Settings
 
 ROOT = Path(__file__).resolve().parents[1]
 TARGET = ROOT / "build/target"
@@ -48,26 +50,28 @@ def save(path, data):
     path.write_text(json.dumps(data, indent=2, allow_nan=False) + "\n")
 
 
-def run(points, cfg, directory, measure):
+def run(points: list[BenchmarkPoint], cfg: Settings, directory: Path, measure):
     def sample(index, repeat):
         point = points[index]
+        record = point.archive()
         name = f"{index:05d}-{repeat}"
         dest = directory / "results" / f"{name}.json"
         if dest.exists():
-            report.read_sample(dest, point)
+            report.read_sample(dest, record)
             return
-        rate = f", target {point['target_rps']} req/s" if "target_rps" in point else ""
-        print(f"{name}: {point['flavor']} {point['workload']} {point['payload']} B, "
-              f"{point['connections']} connections, depth {point['in_flight']}{rate}", flush=True)
+        load = point.load
+        rate = f", target {load.target_rps} req/s" if load.target_rps is not None else ""
+        print(f"{name}: {point.flavor.name} {load.workload} {load.payload} B, "
+              f"{load.connections} connections, depth {load.in_flight}{rate}", flush=True)
         with tempfile.TemporaryDirectory(dir=directory) as tmp:
             work = Path(tmp)
             try:
                 counters = measure(point, work)
                 raw = work / "bench-client.json"
-                data = report.read_sample(raw, point, archived=False)
+                data = report.read_sample(raw, record, archived=False)
                 if counters:
                     data["rxe"] = counters
-                save(raw, {**data, **point})
+                save(raw, {**data, **record})
             except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
                 failed = directory / "failures" / f"{name}-{work.name}"
                 failed.mkdir(parents=True)
@@ -75,22 +79,42 @@ def run(points, cfg, directory, measure):
                     artifact.replace(failed / artifact.name)
                 raise RuntimeError(f"{name}: {exc}; see {failed}") from exc
             raw.replace(dest)
-            if cfg.get("save_logs", True):
+            if cfg.save_logs:
                 logs = directory / "logs" / name
                 logs.mkdir(parents=True, exist_ok=True)
                 for log in work.glob("*.log"):
                     log.replace(logs / log.name)
 
     for index in range(len(points)):
-        for repeat in range(1, cfg["repeats"] + 1):
+        for repeat in range(1, cfg.repeats + 1):
             sample(index, repeat)
 
 
-def prepare(args, settings, points):
+def resolve(point: BenchmarkPoint, hosts, devices) -> BenchmarkPoint:
+    family = point.flavor.backend
+    if family == "libfabric":
+        return replace(point, server=devices.get("server_device"), client=devices.get("client_device"))
+    if family not in grid.NIC_BACKENDS:
+        return point
+
+    def nic(host):
+        device = hosts[host][family]
+        workers = point.load.threads
+        return Nic(ip=device["ip"], peer=device["peer"], management_ip=device["management_ip"],
+                   gateway=device["gateway"], pci=device["pci"], mac=device["mac"], pmd=device["pmd"],
+                   cores=tuple(device["cpus"][:workers]) if family == "dpdk" else (),
+                   vf=device["vf"] if family == "xdp" else None,
+                   rss=json.dumps(device["rss"], sort_keys=True, separators=(",", ":"))
+                   if family == "xdp" and workers > 1 else None)
+
+    return replace(point, server=nic("vm1"), client=nic("vm2"))
+
+
+def prepare(args, settings: Settings, points: list[BenchmarkPoint]):
     families = sorted({grid.binary_family(p) for p in points})
-    rdma = any(p["backend"] in grid.RDMA_BACKENDS for p in points)
+    rdma = any(p.flavor.backend in grid.RDMA_BACKENDS for p in points)
     if args.local:
-        hosts = local.environment(args.device, settings["threads"], rdma)
+        hosts = local.environment(args.device, settings.threads, rdma)
         if rdma:
             hosts["limits"] = probe.discover(hosts["ip"], "libfabric" in families, hosts["device"])
         if "libfabric" in families:
@@ -99,44 +123,27 @@ def prepare(args, settings, points):
                 hosts["fi_info"] = subprocess.check_output(["fi_info", "--version"], text=True).strip()
     else:
         hosts = ssh_runner.discover(args.inventory, families, args.mana_rearm_fix, rdma)
-        for point in points:
-            family = grid.binary_family(point)
-            if family not in grid.NIC_BACKENDS:
-                continue
-            for role, host in (("server", "vm1"), ("client", "vm2")):
-                device = hosts[host][family]
-                prefix = ("" if role == "server" else "client_") + family + "_"
-                for key in ("pci", "mac", "pmd", "peer", "management_ip", "gateway", "ip"):
-                    point[prefix + key] = device[key]
-                if family == "dpdk":
-                    point[prefix + "cores"] = ",".join(map(str, device["cpus"][:point["threads"]]))
-                else:
-                    point[prefix + "vf"] = device["vf"]
-                    if point["threads"] > 1:
-                        point[prefix + "rss"] = json.dumps(device["rss"], sort_keys=True, separators=(",", ":"))
-        if "libfabric" in families:
-            devices = ssh_runner.devices(vars(args), hosts)
-            for point in points:
-                if point["backend"] == "libfabric":
-                    point.update(devices)
+        devices = ssh_runner.devices(vars(args), hosts) if "libfabric" in families else {}
+        points = [resolve(point, hosts, devices) for point in points]
     eligible, excluded = preflight.partition(points, hosts, args.local)
     return hosts, eligible, excluded
 
 
-def execute(args, settings, points):
+def execute(args, settings: Settings, points: list[BenchmarkPoint]):
     revisions = {"net-bench": revision(ROOT), "rdma-io": revision(ROOT / "rdma-io"),
                  "libfabric-io": revision(ROOT / "libfabric-io")}
     for backend in sorted(grid.NIC_BACKENDS):
-        if any(p["backend"] == backend for p in points):
+        if any(p.flavor.backend == backend for p in points):
             revisions[f"{backend}-net"] = revision(ROOT / f"{backend}-net")
     hosts, points, excluded = prepare(args, settings, points)
     if not args.local and hosts["vm1"].get("rdma_ip"):
-        settings["split_networks"] = True
+        settings = replace(settings, split_networks=True)
     for item in excluded:
-        print(report.exclusion(item), flush=True)
+        print(report.exclusion(item.archive()), flush=True)
     if args.local and points:
         hosts["sha256"] = build(sorted({grid.binary_family(p) for p in points}))
-    plan = dict(schema_version=2, settings=settings, points=points, exclusions=excluded, revisions=revisions)
+    plan = dict(schema_version=2, settings=settings.archive(), points=[p.archive() for p in points],
+                exclusions=[e.archive() for e in excluded], revisions=revisions)
     if args.resume:
         directory = args.resume.resolve()
         original = json.loads((directory / "environment.json").read_text())
@@ -152,13 +159,13 @@ def execute(args, settings, points):
         report.generate(directory)
         raise ValueError("all requested points excluded by hardware preflight")
     if args.local:
-        measure = local.launcher(TARGET / "release", hosts, settings["rust_log"])
+        measure = local.launcher(TARGET / "release", hosts, settings.rust_log)
     else:
         mana_sha256 = hosts["vm1"]["mana"]["sha256"] if args.mana_rearm_fix else None
-        if settings["runner"] == "ansible":
+        if settings.runner == "ansible":
             measure = ssh_runner.ansible_launcher(args.inventory, hosts["vm1"]["address"],
-                                                 mana_sha256, settings["rust_log"], hosts["vm1"].get("rdma_ip"))
+                                                 mana_sha256, settings.rust_log, hosts["vm1"].get("rdma_ip"))
         else:
-            measure = ssh_runner.launcher(args.inventory, mana_sha256, settings.get("rust_log", "info"))
+            measure = ssh_runner.launcher(args.inventory, mana_sha256, settings.rust_log if settings.rust_log is not None else "info")
     run(points, settings, directory, measure)
     report.generate(directory)

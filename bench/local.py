@@ -70,7 +70,7 @@ def launcher(binaries, env, rust_log):
         common = grid.endpoint_args(point)
         family = grid.binary_family(point)
         fabric = family == "libfabric"
-        tcp = point["backend"] == "tcp"
+        tcp = point.flavor.backend == "tcp"
         child_env = dict(os.environ, RUST_LOG=rust_log)
         if fabric:
             common.extend(["--device", env["device"]])
@@ -90,7 +90,7 @@ def launcher(binaries, env, rust_log):
         log = directory / "server.log"
         before = {} if tcp else counters(env["link"])
         with tempfile.TemporaryDirectory() as tls, log.open("w") as stderr:
-            if point["workload"] != "echo":
+            if point.load.workload != "echo":
                 cert, key = Path(tls) / "cert.pem", Path(tls) / "key.pem"
                 subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
                                 "-keyout", key, "-out", cert, "-days", "1", "-subj", "/CN=rdma-bench",
@@ -104,7 +104,7 @@ def launcher(binaries, env, rust_log):
                 with (directory / "bench-client.json").open("w") as output, (directory / "client.log").open("w") as errors:
                     subprocess.run([*command("client", "--connect", addr), *grid.client_args(point)],
                                    stdout=output, stderr=errors, check=True, env=child_env,
-                                   timeout=grid.client_timeout(point))
+                                   timeout=point.load.client_timeout)
                 if fabric:
                     server.wait(timeout=10)
                 elif server.poll() is not None:

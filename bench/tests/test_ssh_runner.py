@@ -1,4 +1,5 @@
 import hashlib
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -15,6 +16,7 @@ import cli
 import grid
 import report
 import ssh_runner
+from model import Nic
 
 
 class SSHRunnerTests(unittest.TestCase):
@@ -97,12 +99,11 @@ class SSHRunnerTests(unittest.TestCase):
     def test_dpdk_runs_the_installed_client_and_requires_its_hash(self):
         self.cfg, (self.point,) = grid.plan(cli.parser().parse_args(
             ["collect", "--profile", "smoke", "--flavor", "dpdk"]))
-        self.point.update(dpdk_ip="192.0.2.1", dpdk_gateway="192.0.2.254", dpdk_pmd="mlx5",
-                          dpdk_pci="c001:00:02.0", dpdk_mac="00:0d:3a:01:02:03", dpdk_cores="3",
-                          dpdk_peer="192.0.2.2", client_dpdk_peer="192.0.2.1", client_dpdk_ip="192.0.2.2",
-                          client_dpdk_gateway="192.0.2.254", client_dpdk_pmd="mlx5",
-                          client_dpdk_pci="c002:00:02.0", client_dpdk_mac="00:0d:3a:01:02:04",
-                          client_dpdk_cores="4")
+        server = Nic("192.0.2.1", "192.0.2.2", "10.0.1.4", "192.0.2.254", "c001:00:02.0",
+                     "00:0d:3a:01:02:03", "mlx5", cores=(3,))
+        client = replace(server, ip=server.peer, peer=server.ip, management_ip="10.0.1.5",
+                         pci="c002:00:02.0", mac="00:0d:3a:01:02:04", cores=(4,))
+        self.point = replace(self.point, server=server, client=client)
         supervisor = self.root / "bin/ssh_endpoint.py"
         supervisor.write_text(ssh_runner.SUPERVISOR)
         self.executable("server", """
@@ -126,7 +127,7 @@ class SSHRunnerTests(unittest.TestCase):
         self.assertEqual(flags["--cores"], "4")
         self.assertEqual(flags["--pci"], "c002:00:02.0")
         self.assertNotIn("--poll-mode", flags)
-        collect.save(self.root / "plan.json", dict(schema_version=2, settings=self.cfg, points=[self.point]))
+        collect.save(self.root / "plan.json", dict(schema_version=2, settings=self.cfg.archive(), points=[self.point.archive()]))
         env = {"vm1": {"sha256": {"dpdk-bench-server": "server"}},
                "vm2": {"sha256": {"rdma-bench-client": "wrong"}}}
         collect.save(self.root / "environment.json", env)
@@ -135,7 +136,9 @@ class SSHRunnerTests(unittest.TestCase):
 
     def test_dpdk_rejects_address_drift_before_launch(self):
         _, (point,) = grid.plan(cli.parser().parse_args(["run", "--flavor", "dpdk"]))
-        point["dpdk_ip"] = "192.0.2.2"
+        server = Nic("192.0.2.2", "192.0.2.1", "10.0.1.4", "192.0.2.254", "c001:00:02.0",
+                     "00:0d:3a:01:02:03", "mlx5", cores=(3,))
+        point = replace(point, server=server)
         with self.assertRaisesRegex(ValueError, "address changed"):
             self.measure(point, self.root)
         self.assertFalse((self.root / "server.args").exists())
@@ -144,18 +147,19 @@ class SSHRunnerTests(unittest.TestCase):
         _, (native,) = grid.plan(cli.parser().parse_args(
             ["collect", "--profile", "smoke", "--flavor", "xdp", "--rate", "500"]))
         address = "10.0.2.4:50051"
-        native.update(xdp_management_ip="10.0.1.4", xdp_ip="10.0.2.4", xdp_peer="10.0.2.5",
-                      xdp_mac="00:0d:3a:01:02:03", xdp_pci="7870:00:00.0", xdp_vf="ens1d1")
+        device = Nic("10.0.2.4", "10.0.2.5", "10.0.1.4", "10.0.2.1", "7870:00:00.0",
+                     "00:0d:3a:01:02:03", "mana", vf="ens1d1")
+        native = replace(native, server=device)
         server = ssh_runner.endpoint_command(native, "server", address, None, "info")
         self.assertIn("--xdp", server)
         self.assertEqual(server[-4:], ["--interface", "ens1d1", "--bind", address])
-        native.update(client_xdp_management_ip="10.0.1.5", client_xdp_ip="10.0.2.5", client_xdp_peer="10.0.2.4",
-                      client_xdp_mac="00:0d:3a:01:02:04", client_xdp_pci="7870:00:00.0", client_xdp_vf="ens2d1")
+        native = replace(native, client=replace(device, management_ip="10.0.1.5", ip=device.peer,
+                                               peer=device.ip, mac="00:0d:3a:01:02:04", vf="ens2d1"))
         client = ssh_runner.endpoint_command(native, "client", address, None, "info")
         self.assertEqual(client[:len(ssh_runner.NIC_SUPERVISOR)], ssh_runner.NIC_SUPERVISOR)
         self.assertIn("--interface ens2d1 --bind 10.0.2.5 --connect " + address, " ".join(client))
         self.assertEqual(client[-2:], ["--target-rps", "500"])
-        native["client_xdp_peer"] = "10.0.2.6"
+        native = replace(native, client=replace(native.client, peer="10.0.2.6"))
         with self.assertRaisesRegex(ValueError, "routes disagree"):
             ssh_runner.endpoint_command(native, "client", address, None, "info")
 
@@ -179,12 +183,10 @@ def xdp_handoff(*args):
 
     def test_mana_handoff_is_symmetric_and_separate_from_rdma_backport(self):
         _, (point,) = grid.plan(cli.parser().parse_args(["run", "--flavor", "dpdk"]))
-        point.update(dpdk_pmd="mana", dpdk_management_ip="10.0.1.4", dpdk_peer="10.0.2.5",
-                     dpdk_ip="10.0.2.4", dpdk_gateway="10.0.2.1", dpdk_mac="00:0d:3a:01:02:03",
-                     dpdk_pci="7870:00:00.0", dpdk_cores="0",
-                     client_dpdk_pmd="mana", client_dpdk_management_ip="10.0.1.5", client_dpdk_peer="10.0.2.4",
-                     client_dpdk_ip="10.0.2.5", client_dpdk_gateway="10.0.2.1", client_dpdk_mac="00:0d:3a:01:02:04",
-                     client_dpdk_pci="7870:00:00.0", client_dpdk_cores="1")
+        device = Nic("10.0.2.4", "10.0.2.5", "10.0.1.4", "10.0.2.1", "7870:00:00.0",
+                     "00:0d:3a:01:02:03", "mana", cores=(0,))
+        point = replace(point, server=device, client=replace(device, management_ip="10.0.1.5", ip=device.peer,
+                                                            peer=device.ip, mac="00:0d:3a:01:02:04", cores=(1,)))
         server, client = [ssh_runner.endpoint_args(point, role, "10.0.2.4:50051", "hash", "info")
                           for role in ("server", "client")]
         self.assertEqual(server[server.index("--dpdk"):server.index("--bind")],
@@ -239,7 +241,7 @@ def mana_handoff(*args):
                 (out / "server.log").write_text(marker)
                 (out / "client.log").write_text("debug")
                 collect.save(out / "bench-client.json", dict(
-                    self.point, payload_bytes=64, duration_secs=3, total_requests=30, throughput_rps=10,
+                    self.point.archive(), payload_bytes=64, duration_secs=3, total_requests=30, throughput_rps=10,
                     errors=0, latency_us=dict(p50=1, p99=2), cpu_us_per_op=10, peak_rss_kb=1024))
                 return subprocess.CompletedProcess(cmd, 0)
 
@@ -256,7 +258,7 @@ def mana_handoff(*args):
 
     def test_ansible_forwards_provider_devices_and_client_only_rate(self):
         _, (point,) = grid.plan(cli.parser().parse_args(["run", "--flavor", "fabric", "--rate", "100"]))
-        point.update(server_device="server0", client_device="client1")
+        point = replace(point, server="server0", client="client1")
         launch = ssh_runner.ansible_launcher("inventory", "192.0.2.2", "hash", "info,bench=debug",
                                              rdma_ip="192.0.2.1")
         with patch.object(subprocess, "run") as run:
@@ -276,7 +278,7 @@ def mana_handoff(*args):
     def libfabric_endpoints(self):
         self.cfg, (self.point,) = grid.plan(cli.parser().parse_args(
             ["collect", "--profile", "smoke", "--flavor", "fabric"]))
-        self.point.update(server_device="server0", client_device="client1")
+        self.point = replace(self.point, server="server0", client="client1")
         self.executable("server", """
             echo "$@" >server.args
             trap 'exit 9' TERM

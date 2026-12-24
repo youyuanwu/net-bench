@@ -1,5 +1,6 @@
 import contextlib
 import csv
+from dataclasses import replace
 import io
 import json
 import os
@@ -25,26 +26,38 @@ def plan(*args):
 
 
 class FlavorTests(unittest.TestCase):
+    def test_single_run_preserves_flat_archive_and_zero_warmup(self):
+        settings, (point,) = grid.plan(cli.parser().parse_args(
+            ["run", "--flavor", "rdma", "--warmup", "0", "--rate", "100"]))
+        self.assertEqual(settings.archive(), dict(
+            profile="single", runner="ansible", threads=1, payload=[64], connections=[1],
+            in_flight=[64], warmup=0, duration=3, repeats=1, rates=[100], rust_log="info", save_logs=False))
+        self.assertEqual(point.archive(), dict(
+            flavor="rdma", workload="echo", backend="rdma", transport="read-ring", threading="shared",
+            mode="stream-echo", threads=1, payload=64, connections=1, in_flight=64,
+            warmup=0, duration=3, target_rps=100, completion_mode="shared-fd", api_version="v3",
+            ring_max_msg=4096, ring_queue_depth=43))
+
     def test_profiles_compare_only_primary_flavors_at_matching_loads(self):
         for profile, count in (("smoke", 3), ("standard", 36)):
             settings, points = plan("--profile", profile, "--threads", "4")
             self.assertEqual(len(points), count)
-            self.assertEqual({p["threads"] for p in points}, {4})
+            self.assertEqual({p.load.threads for p in points}, {4})
             loads = {}
             for p in points:
-                load = (p["payload"], p["connections"], p["in_flight"])
-                loads.setdefault(load, []).append(p["flavor"])
+                load = (p.load.payload, p.load.connections, p.load.in_flight)
+                loads.setdefault(load, []).append(p.flavor.name)
             for flavors in loads.values():
                 self.assertEqual(flavors, ["tcp", "rdma", "fabric"])
             if profile == "standard":
-                self.assertEqual(settings["repeats"] * len(points), 108)
+                self.assertEqual(settings.repeats * len(points), 108)
 
     def test_experiments_are_opt_in_and_deduplicated(self):
         _, points = plan("--profile", "smoke", "--flavor", "fabric,rdma-credit,fabric",
                          "--connections", "4,4")
         shared, credit = points
-        self.assertEqual(shared["threading"], "shared")
-        self.assertEqual(credit["ring_queue_depth"], 7)
+        self.assertEqual(shared.flavor.threading, "shared")
+        self.assertEqual(credit.ring_queue_depth, 7)
 
     def test_stream_matrix_maps_to_explicit_completion_and_fixed_ring_sizes(self):
         for backend, modes in (("rdma", {"": "shared-fd", "-fd": "fd", "-busy": "busy-poll"}),
@@ -85,14 +98,14 @@ class FlavorTests(unittest.TestCase):
             self.assertEqual(args[args.index("--mode") + 1], "stream-echo")
             self.assertEqual(args[args.index("--transport") + 1], transport)
             self.assertEqual(args[args.index("--completion-mode") + 1], "busy-poll")
-            self.assertEqual(point["api_version"], "v3")
+            self.assertEqual(point.archive()["api_version"], "v3")
             for workload in ("grpc", "http1"):
                 with self.assertRaisesRegex(ValueError, "does not support"):
-                    plan("--workload", workload, "--flavor", point["flavor"])
+                    plan("--workload", workload, "--flavor", point.flavor.name)
 
     def test_default_tls_comparisons_and_http_depth(self):
         _, points = plan("--workload", "grpc,http1", "--connections", "1", "--payload", "64")
-        self.assertEqual([(p["mode"], p["in_flight"]) for p in points],
+        self.assertEqual([(p.mode, p.load.in_flight) for p in points],
                          [("tcp", 1), ("rh2", 1), ("tcp", 4), ("rh2", 4), ("tcp1", 1), ("rh1", 1)])
 
     def test_reject_incompatible_combinations_before_host_access(self):
@@ -129,9 +142,9 @@ class FlavorTests(unittest.TestCase):
                         cli.main(["collect", "--mana-rearm-fix", *options])
                 execute.assert_not_called()
                 cli.main(["collect", "--flavor", "fabric"])
-                self.assertNotIn("mana_rearm_fix", execute.call_args.args[1])
+                self.assertFalse(execute.call_args.args[1].mana_rearm_fix)
                 cli.main(["collect", "--flavor", "fabric", "--mana-rearm-fix"])
-                self.assertTrue(execute.call_args.args[1]["mana_rearm_fix"])
+                self.assertTrue(execute.call_args.args[1].mana_rearm_fix)
 
 
 class SingleRunTests(unittest.TestCase):
@@ -140,13 +153,13 @@ class SingleRunTests(unittest.TestCase):
             for options, runner in (([], "ansible"), (["--runner", "ssh"], "ssh"), (["--local"], "local")):
                 cli.main(["run", *options, "--rate", "1000", "--rust-log", "debug", "--save-logs"])
                 _, settings, (point,) = execute.call_args.args
-                self.assertEqual(settings["runner"], runner)
-                self.assertEqual(settings["rust_log"], "debug")
-                self.assertTrue(settings["save_logs"])
-                self.assertEqual(settings["repeats"], 1)
+                self.assertEqual(settings.runner, runner)
+                self.assertEqual(settings.rust_log, "debug")
+                self.assertTrue(settings.save_logs)
+                self.assertEqual(settings.repeats, 1)
                 self.assertEqual([point], plan("--profile", "smoke", "--flavor", "rdma", "--rate", "1000")[1])
             cli.main(["collect"])
-            self.assertEqual(execute.call_args.args[1]["runner"], "ssh")
+            self.assertEqual(execute.call_args.args[1].runner, "ssh")
 
     def test_single_load_rejects_sweeps_before_preflight(self):
         with patch.object(collect, "prepare") as prepare:
@@ -174,14 +187,14 @@ class OfferedRateTests(unittest.TestCase):
         _, points = plan("--profile", "smoke", "--workload", "echo,http1", "--flavor", "tcp,rdma",
                          "--connections", "4", "--rate", "500,1000,500")
         self.assertEqual(len(points), 8)
-        self.assertEqual([(p["workload"], p["in_flight"], p["target_rps"]) for p in points[::2]],
+        self.assertEqual([(p.load.workload, p.load.in_flight, p.load.target_rps) for p in points[::2]],
                          [("echo", 64, 500), ("echo", 64, 1000), ("http1", 1, 500), ("http1", 1, 1000)])
         for p in points:
             self.assertNotIn("--target-rps", grid.endpoint_args(p))
-            self.assertEqual(grid.client_args(p)[-2:], ["--target-rps", str(p["target_rps"])])
+            self.assertEqual(grid.client_args(p)[-2:], ["--target-rps", str(p.load.target_rps)])
         _, (fabric,) = plan("--profile", "smoke", "--flavor", "fabric", "--rate", "50", "--in-flight", "4")
-        self.assertEqual(fabric["in_flight"], 4)
-        self.assertIn("target=50", report.exclusion(dict(point=fabric, role="client",
+        self.assertEqual(fabric.load.in_flight, 4)
+        self.assertIn("target=50", report.exclusion(dict(point=fabric.archive(), role="client",
                                                         kind="capacity", reason="test")))
 
     def test_invalid_combinations_fail_before_discovery(self):
@@ -192,7 +205,7 @@ class OfferedRateTests(unittest.TestCase):
 
     def test_target_and_open_loop_metrics_are_required_before_archiving(self):
         _, (point,) = plan("--profile", "smoke", "--flavor", "tcp", "--rate", "100")
-        data = dict(point, payload_bytes=64, duration_secs=3, errors=0, total_requests=300,
+        data = dict(point.archive(), payload_bytes=64, duration_secs=3, errors=0, total_requests=300,
                     throughput_rps=100, cpu_seconds=0.3, cpu_us_per_op=1000, peak_rss_kb=1024,
                     latency_us=dict(p50=1, p99=2, p999=3))
         with tempfile.TemporaryDirectory() as tmp:
@@ -201,7 +214,7 @@ class OfferedRateTests(unittest.TestCase):
                                  ({"latency_us": dict(p50=1, p99=2)}, "p999")]:
                 collect.save(path, {**data, **changes})
                 with self.assertRaisesRegex(ValueError, key):
-                    report.read_sample(path, point, archived=False)
+                    report.read_sample(path, point.archive(), archived=False)
 
     def test_matched_cost_uses_only_in_range_repeats_including_boundaries(self):
         for rate, status in [(0.949, "unsustained"), (0.95, "matched"),
@@ -212,12 +225,12 @@ class OfferedRateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
             root = Path(tmp)
             (root / "results").mkdir()
-            collect.save(root / "plan.json", dict(settings=settings, points=[point], revisions={}))
+            collect.save(root / "plan.json", dict(settings=settings.archive(), points=[point.archive()], revisions={}))
 
             def render(rates):
                 for n, rate in enumerate(rates, 1):
                     collect.save(root / "results" / f"00000-{n}.json", dict(
-                        point, payload_bytes=64, duration_secs=3, errors=0, total_requests=rate * 3,
+                        point.archive(), payload_bytes=64, duration_secs=3, errors=0, total_requests=rate * 3,
                         throughput_rps=rate, cpu_seconds=0.3 * n, cpu_us_per_op=n * 10, peak_rss_kb=1024,
                         latency_us=dict(p50=1, p99=2, p999=n + 2)))
                 report.generate(root)
@@ -233,8 +246,8 @@ class OfferedRateTests(unittest.TestCase):
             self.assertEqual(row["matched_cores"], "")
             self.assertIn("unsustained | 1/3", text)
             self.assertIn("| n/a | n/a |", text)
-            settings["repeats"] = 2
-            collect.save(root / "plan.json", dict(settings=settings, points=[point], revisions={}))
+            settings = replace(settings, repeats=2)
+            collect.save(root / "plan.json", dict(settings=settings.archive(), points=[point.archive()], revisions={}))
             row, text = render([90, 110])
             self.assertEqual(row["rate_status"], "mixed misses")
             self.assertIn("| n/a | n/a |", text)
@@ -244,10 +257,10 @@ class OfferedRateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
             root = Path(tmp)
             (root / "results").mkdir()
-            collect.save(root / "plan.json", dict(settings=settings, points=points, revisions={}))
+            collect.save(root / "plan.json", dict(settings=settings.archive(), points=[p.archive() for p in points], revisions={}))
             for index, point in enumerate(points):
                 collect.save(root / "results" / f"{index:05d}-1.json", dict(
-                    point, payload_bytes=64, duration_secs=3, errors=0, total_requests=330,
+                    point.archive(), payload_bytes=64, duration_secs=3, errors=0, total_requests=330,
                     throughput_rps=110, cpu_seconds=0.3, cpu_us_per_op=10, peak_rss_kb=1024,
                     latency_us=dict(p50=1, p99=2, p999=3)))
             report.generate(root)
@@ -260,21 +273,22 @@ class OfferedRateTests(unittest.TestCase):
 class LegacyFdReportTests(unittest.TestCase):
     def test_legacy_deltas_compare_medians_not_individual_ratios(self):
         settings, points = plan("--profile", "smoke", "--flavor", "rdma-credit-fd,rdma-credit", "--repeats", "3")
-        settings["comparison"] = "fd-compare"
-        points[0]["flavor"], points[1]["flavor"] = "rdma-credit", "rdma-credit-shared-fd"
+        legacy = dict(settings.archive(), comparison="fd-compare")
+        points = [replace(p, flavor=replace(p.flavor, name=name))
+                  for p, name in zip(points, ("rdma-credit", "rdma-credit-shared-fd"))]
         calls = []
 
         def measure(point, work):
             rate, cost = [(100, 4), (50, 2), (110, 8), (120, 1), (150, 3), (300, 5)][len(calls)]
-            calls.append(point["completion_mode"])
+            calls.append(point.flavor.completion)
             collect.save(work / "bench-client.json", dict(
-                point, payload_bytes=64, duration_secs=3, total_requests=rate * 3, throughput_rps=rate,
+                point.archive(), payload_bytes=64, duration_secs=3, total_requests=rate * 3, throughput_rps=rate,
                 errors=0, latency_us=dict(p50=1, p99=2), cpu_us_per_op=cost, peak_rss_kb=1024))
 
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
             root = Path(tmp)
             (root / "results").mkdir()
-            collect.save(root / "plan.json", dict(settings=settings, points=points, revisions={}))
+            collect.save(root / "plan.json", dict(settings=legacy, points=[p.archive() for p in points], revisions={}))
             collect.run(points, settings, root, measure)
             self.assertEqual(calls, ["fd"] * 3 + ["shared-fd"] * 3)
             collect.run(points, settings, root, self.fail)
@@ -285,12 +299,13 @@ class LegacyFdReportTests(unittest.TestCase):
             self.assertEqual(fd["throughput_vs_fd_pct"], "")
             self.assertEqual(float(shared["throughput_vs_fd_pct"]), 50)
             self.assertEqual(float(shared["cpu_us_per_op_vs_fd_pct"]), -25)
-            collect.save(root / "plan.json", dict(settings=settings, points=points[:1], revisions={}))
+            collect.save(root / "plan.json", dict(settings=legacy, points=[points[0].archive()], revisions={}))
             with self.assertRaisesRegex(ValueError, "complete FD/SharedFd"):
                 report.generate(root)
 
     def test_mismatched_queue_settings_and_zero_cost_baseline(self):
         _, points = plan("--profile", "smoke", "--flavor", "rdma-fd,rdma")
+        points = [p.archive() for p in points]
         points[0]["flavor"], points[1]["flavor"] = "rdma", "rdma-shared-fd"
         rows = [dict(throughput_rps=100, cpu_us_per_op=0), dict(throughput_rps=90, cpu_us_per_op=2)]
         report.fd_metrics(points, rows)
@@ -316,11 +331,13 @@ class PreflightTests(unittest.TestCase):
         hosts = {"vm1": dict(cores=4, xdp=server), "vm2": dict(cores=4, xdp=client)}
         with patch.object(collect.ssh_runner, "discover", return_value=hosts):
             _, eligible, excluded = collect.prepare(args, settings, points)
-        self.assertEqual([p["flavor"] for p in eligible], ["tcp", "xdp", "tcp"])
-        self.assertEqual([e["kind"] for e in excluded], ["capacity"])
+        self.assertEqual([p.flavor.name for p in eligible], ["tcp", "xdp", "tcp"])
+        self.assertEqual([e.kind for e in excluded], ["capacity"])
         tcp, native, _ = eligible
-        self.assertNotIn("xdp_cores", tcp)
-        self.assertEqual(native["xdp_cores"], "3,2,1,0")
+        self.assertFalse(tcp.xdp_cores)
+        self.assertEqual(native.xdp_cores, (3, 2, 1, 0))
+        self.assertIsNone(points[1].client)
+        self.assertEqual(native.client.vf, client["vf"])
         for role, device in (("server", server), ("client", client)):
             cmd = collect.ssh_runner.endpoint_args(native, role, "10.0.2.4:50051", None, "info")
             self.assertEqual(cmd[cmd.index("--queues") + 1], "4")
@@ -328,7 +345,7 @@ class PreflightTests(unittest.TestCase):
             self.assertEqual(json.loads(cmd[cmd.index("--mana-rss") + 1]), device["rss"])
         with patch.dict(hosts["vm1"], cores=3):
             _, skipped = preflight.partition(eligible, hosts, False)
-            self.assertEqual([s["kind"] for s in skipped], ["capacity"])
+            self.assertEqual([s.kind for s in skipped], ["capacity"])
         for change in (dict(queues=2), dict(queues=4), dict(cpus=[0]),
                        dict(rss={**client["rss"], "rss-indirection-table": list(range(8)) * 3}),
                        dict(rss={**client["rss"], "rss-indirection-table": list(range(4))}),
@@ -337,8 +354,8 @@ class PreflightTests(unittest.TestCase):
                        dict(rss={**client["rss"], "rss-input-transformation": {"symmetric-xor": True}})):
             with self.subTest(change=change), patch.dict(client, change):
                 allowed, (skip,) = preflight.partition(eligible, hosts, False)
-                self.assertEqual(skip["role"], "client")
-                self.assertEqual([p["flavor"] for p in allowed], ["tcp", "tcp"])
+                self.assertEqual(skip.role, "client")
+                self.assertEqual([p.flavor.name for p in allowed], ["tcp", "tcp"])
 
     def test_xdp_roles_and_socket_budget_preserve_tcp_controls(self):
         args = cli.parser().parse_args(["collect", "--profile", "smoke", "--flavor", "tcp,xdp",
@@ -351,13 +368,13 @@ class PreflightTests(unittest.TestCase):
         with patch.object(collect.ssh_runner, "discover", return_value=hosts) as discover:
             _, eligible, excluded = collect.prepare(args, settings, points)
         discover.assert_called_once_with(args.inventory, ["rdma", "xdp"], False, False)
-        self.assertEqual([p["flavor"] for p in eligible], ["tcp", "xdp", "tcp"])
-        self.assertEqual([s["kind"] for s in excluded], ["capacity"])
-        self.assertEqual(eligible[1]["client_xdp_vf"], client["vf"])
+        self.assertEqual([p.flavor.name for p in eligible], ["tcp", "xdp", "tcp"])
+        self.assertEqual([s.kind for s in excluded], ["capacity"])
+        self.assertEqual(eligible[1].client.vf, client["vf"])
         with patch.dict(client, pmd="mlx5"):
             allowed, (skip,) = preflight.partition(eligible, hosts, False)
-            self.assertEqual(skip["role"], "client")
-            self.assertEqual([p["flavor"] for p in allowed], ["tcp", "tcp"])
+            self.assertEqual(skip.role, "client")
+            self.assertEqual([p.flavor.name for p in allowed], ["tcp", "tcp"])
 
     def test_dpdk_only_probes_data_nics_and_excludes_insufficient_server_capacity(self):
         args = cli.parser().parse_args(["collect", "--profile", "smoke", "--threads", "2",
@@ -373,12 +390,12 @@ class PreflightTests(unittest.TestCase):
             discover.assert_called_once_with(args.inventory, ["dpdk", "rdma"], False, False)
         self.assertFalse(excluded)
         tcp, dpdk = eligible
-        self.assertEqual(dpdk["dpdk_cores"], "1,4")
+        self.assertEqual(dpdk.server.cores, (1, 4))
         for change in (dict(queues=1), dict(cpus=[1]), dict(free_pages=511)):
             with self.subTest(change=change), patch.dict(device, change):
                 allowed, skips = preflight.partition(points, hosts, False)
                 self.assertEqual(allowed, [tcp])
-                self.assertEqual([s["role"] for s in skips], ["server"])
+                self.assertEqual([s.role for s in skips], ["server"])
 
     def test_dpdk_checks_client_resources_without_excluding_tcp(self):
         args = cli.parser().parse_args(["collect", "--profile", "smoke", "--flavor", "tcp,dpdk"])
@@ -392,11 +409,11 @@ class PreflightTests(unittest.TestCase):
         with patch.object(collect.ssh_runner, "discover", return_value=hosts) as discover:
             _, (control,), (excluded,) = collect.prepare(args, settings, points)
         discover.assert_called_once_with(args.inventory, ["dpdk", "rdma"], False, False)
-        self.assertEqual(control["flavor"], "tcp")
-        self.assertNotIn("client_dpdk_ip", control)
-        self.assertEqual(excluded["role"], "client")
-        self.assertIn("hugepages", excluded["reason"])
-        self.assertEqual(excluded["point"]["client_dpdk_cores"], "3")
+        self.assertEqual(control.flavor.name, "tcp")
+        self.assertIsNone(control.client)
+        self.assertEqual(excluded.role, "client")
+        self.assertIn("hugepages", excluded.reason)
+        self.assertEqual(excluded.point.client.cores, (3,))
 
     def test_mana_requires_qualified_multi_queue_client_and_keeps_tcp_controls(self):
         device = dict(interface="eth1", pmd="mana", version="25.11.3", cpus=[0, 1], queues=2,
@@ -409,11 +426,11 @@ class PreflightTests(unittest.TestCase):
             with self.subTest(change=change), patch.dict(client, change):
                 eligible, (skip,) = preflight.partition(points, hosts, False)
                 self.assertEqual(eligible, points[:1])
-                self.assertEqual(skip["role"], "client")
+                self.assertEqual(skip.role, "client")
         with patch.dict(device, version="25.11.2"):
             eligible, skipped = preflight.partition(points, hosts, False)
             self.assertEqual(eligible, points[:1])
-            self.assertEqual([s["role"] for s in skipped], ["server"])
+            self.assertEqual([s.role for s in skipped], ["server"])
 
     def test_mana_queue_counts_follow_endpoint_capacity(self):
         server = dict(interface="eth1", pmd="mana", version="25.11.3", cpus=list(range(8)), queues=8,
@@ -426,8 +443,8 @@ class PreflightTests(unittest.TestCase):
             with patch.dict(client, queues=2):
                 eligible, (skip,) = preflight.partition(points, hosts, False)
                 self.assertFalse(eligible)
-                self.assertEqual(skip["role"], "client")
-                self.assertIn(f"queues: need {threads}, limit 2", skip["reason"])
+                self.assertEqual(skip.role, "client")
+                self.assertIn(f"queues: need {threads}, limit 2", skip.reason)
         with self.assertRaisesRegex(ValueError, "power of two"):
             plan("--profile", "smoke", "--flavor", "dpdk", "--threads", "3")
 
@@ -456,11 +473,11 @@ class PreflightTests(unittest.TestCase):
         _, points = plan("--profile", "smoke", "--flavor", "rdma-fd,rdma,rdma-busy",
                          "--connections", "22,23,45,46")
         allowed, excluded = preflight.partition(points, self.hosts, False)
-        self.assertEqual([(e["point"]["flavor"], e["point"]["connections"]) for e in excluded],
+        self.assertEqual([(e.point.flavor.name, e.point.load.connections) for e in excluded],
                          [("rdma-busy", 23), ("rdma-busy", 45),
                           ("rdma", 46), ("rdma-busy", 46)])
         self.assertEqual(len(allowed), 8)
-        self.assertIn("need 2070, limit 2048", excluded[2]["reason"])
+        self.assertIn("need 2070, limit 2048", excluded[2].reason)
 
     def test_libfabric_read_ring_counts_registered_notification_sample_and_write_slots(self):
         info = dict(tx=128, rx=128, threading="FI_THREAD_SAFE", max_msg_size=65536, cq_data_size=4,
@@ -471,16 +488,15 @@ class PreflightTests(unittest.TestCase):
         for host in self.hosts.values():
             host["limits"]["devices"]["nic"]["fabric"] = info
         _, points = plan("--profile", "smoke", "--flavor", "fabric-busy", "--connections", "1,170,171,192")
-        for point in points:
-            point.update(server_device="nic", client_device="nic")
+        points = [replace(p, server="nic", client="nic") for p in points]
         allowed, excluded = preflight.partition(points, self.hosts, False)
         self.assertEqual(allowed, points[:2])
-        self.assertIn("max_mr: need 9216, limit 8192", excluded[-1]["reason"])
+        self.assertIn("max_mr: need 9216, limit 8192", excluded[-1].reason)
         client = self.hosts["vm2"]["limits"]
         client["memlock_bytes"] = 65536 + 8 + 44 + 4 + 4096
         self.assertEqual(preflight.partition(points[:1], self.hosts, False), (points[:1], []))
         client["memlock_bytes"] -= 1
-        self.assertIn("memlock", preflight.partition(points[:1], self.hosts, False)[1][0]["reason"])
+        self.assertIn("memlock", preflight.partition(points[:1], self.hosts, False)[1][0].reason)
         info["mr_mode"].remove("FI_MR_LOCAL")
         self.assertEqual(preflight.partition(points[:1], self.hosts, False), (points[:1], []))
 
@@ -490,24 +506,23 @@ class PreflightTests(unittest.TestCase):
         client["devices"]["nic"]["max_qp_wr"] = 10
         allowed, (skip,) = preflight.partition(points, self.hosts, False)
         self.assertEqual(allowed, [points[1]])
-        self.assertEqual(skip["role"], "client")
-        self.assertIn("max_qp_wr: need 11", skip["reason"])
+        self.assertEqual(skip.role, "client")
+        self.assertIn("max_qp_wr: need 11", skip.reason)
         client["devices"]["nic"]["max_qp_wr"] = 11
         client["memlock_bytes"] = 16 * 64
         self.assertEqual(preflight.partition(points, self.hosts, False), (points, []))
         client["memlock_bytes"] -= 1
-        self.assertIn("memlock", preflight.partition(points, self.hosts, False)[1][0]["reason"])
+        self.assertIn("memlock", preflight.partition(points, self.hosts, False)[1][0].reason)
 
     def test_local_device_is_shared_by_both_processes(self):
         _, points = plan("--profile", "smoke", "--flavor", "rdma-fd", "--connections", "128,129")
         allowed, (skip,) = preflight.partition(points, self.hosts["vm1"], True)
         self.assertEqual(allowed, points[:1])
-        self.assertIn("max_qp: need 258", skip["reason"])
+        self.assertIn("max_qp: need 258", skip.reason)
 
     def test_mana_backport_only_removes_the_fd_exclusion(self):
         _, points = plan("--profile", "smoke", "--flavor", "fabric-send,fabric-send-busy")
-        for point in points:
-            point.update(server_device="nic", client_device="nic")
+        points = [replace(p, server="nic", client="nic") for p in points]
         for host in self.hosts.values():
             host.update(rdma={"nic": dict(driver="mana")}, ibverbs_providers="61.0-2ubuntu3",
                         mana=dict(file="libmana-rdmav59.so"))
@@ -516,7 +531,7 @@ class PreflightTests(unittest.TestCase):
                 threading="FI_THREAD_SAFE", mr_mode=["FI_MR_LOCAL"])
         allowed, excluded = preflight.partition(points, self.hosts, False)
         self.assertEqual(allowed, points[1:])
-        self.assertEqual([e["kind"] for e in excluded], ["compatibility"])
+        self.assertEqual([e.kind for e in excluded], ["compatibility"])
         for host in self.hosts.values():
             host["mana"]["file"] = "libmana-2e9811b6-rdmav59.so"
         self.assertEqual(preflight.partition(points, self.hosts, False), (points, []))
@@ -543,15 +558,14 @@ class PreflightTests(unittest.TestCase):
 """)
         self.assertIn("FI_MR_LOCAL", info["mr_mode"])
         _, points = plan("--profile", "smoke", "--flavor", "fabric,fabric-credit")
-        for point in points:
-            point.update(server_device="nic", client_device="other")
+        points = [replace(p, server="nic", client="other") for p in points]
         server = self.hosts["vm1"]["limits"]["devices"]["nic"]
         server["fabric"] = info
         self.hosts["vm2"]["limits"]["devices"]["other"] = dict(server, fabric=dict(info, rx=44))
         allowed, (skip,) = preflight.partition(points, self.hosts, False)
         self.assertEqual(allowed, points[1:])
-        self.assertEqual(skip["role"], "client")
-        self.assertIn("need 45, limit 44", skip["reason"])
+        self.assertEqual(skip.role, "client")
+        self.assertIn("need 45, limit 44", skip.reason)
         info["cq_data_size"] = 2
         self.assertEqual(preflight.partition(points, self.hosts, False)[0], [])
 
@@ -584,15 +598,15 @@ class BaselineTests(unittest.TestCase):
         settings, points = plan("--profile", "smoke", "--local", "--flavor", "tcp",
                                 "--connections", ",".join(map(str, measurements)),
                                 "--repeats", str(len(next(iter(measurements.values())))), *options)
-        collect.save(root / "plan.json", dict(settings=settings, points=points, revisions={"net-bench": name}))
+        collect.save(root / "plan.json", dict(settings=settings.archive(), points=[p.archive() for p in points], revisions={"net-bench": name}))
         collect.save(root / "environment.json", dict(server_cpus=[1], client_cpus=[2], sha256={
             "rdma-bench-client": name, "rdma-bench-server": name}))
         rates = {count: iter(values) for count, values in measurements.items()}
 
         def measure(point, work):
-            rate = next(rates[point["connections"]])
+            rate = next(rates[point.load.connections])
             collect.save(work / "bench-client.json", dict(
-                point, payload_bytes=64, duration_secs=3, errors=0, total_requests=rate * 3,
+                point.archive(), payload_bytes=64, duration_secs=3, errors=0, total_requests=rate * 3,
                 throughput_rps=rate, latency_us=dict(p50=1, p99=rate, p999=rate),
                 cpu_seconds=0.003, cpu_us_per_op=1000 / rate, peak_rss_kb=1024))
 
@@ -681,12 +695,12 @@ class BaselineTests(unittest.TestCase):
             after = self.archive(backend + "-new", {1: [110]})
             settings, (point,) = plan("--profile", "smoke", "--flavor", backend)
             for root, client in ((before, "rdma"), (after, backend)):
-                config = dict(settings=settings, points=[point], revisions={})
+                config = dict(settings=settings.archive(), points=[point.archive()], revisions={})
                 if root == after:
                     config["schema_version"] = 2
                 collect.save(root / "plan.json", config)
                 path = root / "results/00000-1.json"
-                collect.save(path, {**json.loads(path.read_text()), **point})
+                collect.save(path, {**json.loads(path.read_text()), **point.archive()})
                 collect.save(root / "environment.json", {
                     "vm1": {"sha256": {f"{backend}-bench-server": "server"}},
                     "vm2": {"sha256": {f"{client}-bench-client": "client"}}})
@@ -726,14 +740,14 @@ class ArchiveTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
             root = Path(tmp)
             (root / "results").mkdir()
-            collect.save(root / "plan.json", dict(settings=settings, points=points, revisions={}))
+            collect.save(root / "plan.json", dict(settings=settings.archive(), points=[p.archive() for p in points], revisions={}))
             for index, point in enumerate(points):
                 base = (125, 200, 100, 50, 80, 125, 200, 250, 50, 80)[index]
                 for n, offset in enumerate((0, -10, 1000), 1):
-                    data = dict(point, payload_bytes=64, duration_secs=3, errors=0, total_requests=30,
+                    data = dict(point.archive(), payload_bytes=64, duration_secs=3, errors=0, total_requests=30,
                                 throughput_rps=base + offset, latency_us=dict(p50=2, p99=3, max=10 + n),
                                 cpu_us_per_op=4, peak_rss_kb=2048)
-                    if point["backend"] != "tcp":
+                    if point.flavor.backend != "tcp":
                         data["rxe"] = dict(rcvd_rnr_err=n, completer_retry_err=1, out_of_seq_request=0)
                     collect.save(root / "results" / f"{index:05d}-{n}.json", data)
             report.generate(root)
@@ -753,14 +767,14 @@ class ArchiveTests(unittest.TestCase):
     def test_regeneration_groups_matched_loads_and_rejects_mislabeled_results(self):
         settings, points = plan("--profile", "smoke", "--flavor", "fabric,fabric-busy",
                                 "--payload", "64,8192", "--repeats", "3")
-        settings["split_networks"] = True
+        settings = replace(settings, split_networks=True)
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
             directory = Path(tmp)
             (directory / "results").mkdir()
-            collect.save(directory / "plan.json", dict(settings=settings, points=points, revisions={}))
+            collect.save(directory / "plan.json", dict(settings=settings.archive(), points=[p.archive() for p in points], revisions={}))
             for index, point in enumerate(points):
                 for n, rate in enumerate((300, 10, 20), 1):
-                    data = dict(point, payload_bytes=point["payload"], duration_secs=point["duration"],
+                    data = dict(point.archive(), payload_bytes=point.load.payload, duration_secs=point.load.duration,
                                 total_requests=30, throughput_rps=rate + index, errors=0,
                                 latency_us=dict(p50=2, p99=3), cpu_us_per_op=4, peak_rss_kb=2048)
                     path = directory / "results" / f"{index:05d}-{n}.json"
@@ -787,8 +801,8 @@ class ArchiveTests(unittest.TestCase):
             (root / "results").mkdir()
 
             def measure(p, work):
-                collect.save(work / "bench-client.json", dict(p, threading="local", errors=0,
-                             payload_bytes=p["payload"], duration_secs=p["duration"]))
+                collect.save(work / "bench-client.json", dict(p.archive(), threading="local", errors=0,
+                             payload_bytes=p.load.payload, duration_secs=p.load.duration))
 
             with self.assertRaisesRegex(RuntimeError, "threading"):
                 collect.run([point], settings, root, measure)
