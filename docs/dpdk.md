@@ -7,23 +7,31 @@ client and server. Both are remote TCP echo workloads.
 
 ## DPDK client
 
-`dpdk-both` requires one busy-polling queue on each endpoint. Multiple TCP
-connections share the queue. For a multi-queue client, the return flow must
-reach the worker that opened the connection. The library's
-[active-open RSS policy](../dpdk-net/docs/Design/TcpActiveOpen.md) does not
-qualify NetVSC/MANA or mlx5 for this. Server-side flow distribution alone
-does not establish client-side reply placement.
+`dpdk-both` uses one busy-polling queue per endpoint by default. With
+`--threads 2`, the client requires the two-queue NetVSC/MANA profile.
+The [active-open RSS policy](../dpdk-net/docs/Design/TcpActiveOpen.md)
+selects a source port whose reverse TCP tuple maps to the worker that owns
+the socket. It checks the NetVSC and VF hash settings, MACs and queue counts
+and requires an alternating 128-entry NetVSC redirection table. Changed or
+unreadable configuration stops new connections rather than falling back.
+Multi-queue mlx5 clients are not qualified.
+
+For placement diagnostics, use `just bench run --flavor dpdk-both --threads 2
+--connections 16 --rate 800 --rust-log info,dpdk_net::device::dpdk_device=trace
+--save-logs`. Check `TCP wire ingress` entries in `client.log` against the
+reverse tuple, including SYN-ACKs and FINs. Per-packet tracing affects
+throughput; do not use these runs for performance comparisons.
 
 ## Azure MANA
 
-Use **`--threads 1`** with `dpdk` or `dpdk-both`. [Preflight](../bench/preflight.py)
+Use **`--threads 1`** or **`--threads 2`** with `dpdk` or `dpdk-both`. [Preflight](../bench/preflight.py)
 excludes unsupported configurations rather than substituting a different
 polling mode or worker count.
 
-- **Multiple queues:** The server selects the last RX queue to distribute
-  ARP replies on NetVSC/MANA. This does not change NIC steering. We observed
-  replies on queue 1 in two-queue tests on our VM pair, not a general steering
-  guarantee. Multi-queue runs remain disabled by preflight. See
+- **Two queues:** Use DPDK 25.11.3 on the build controller and both DPDK
+  hosts. Each endpoint selects the last RX queue to distribute ARP replies.
+  On the tested F2als_v7 pair, replies arrived on queue 1 and both queues
+  received TCP traffic. This is not a general NIC steering guarantee. See
   [youyuanwu/rust-dpdk-net#68](https://github.com/youyuanwu/rust-dpdk-net/issues/68).
 - **Interrupt and adaptive polling:** NetVSC 25.11 lacks the independent
   per-queue RX interrupts required by both modes.

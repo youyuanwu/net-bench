@@ -102,10 +102,10 @@ Both rsocket modes are echo-only and subject to the same MANA exclusions.
 
 For remote TCP echo with a DPDK server, select `dpdk` (busy polling),
 `dpdk-interrupt` or `dpdk-adaptive`. All three use the same kernel client as
-`tcp`. Use `dpdk-both` for busy-polling DPDK on both endpoints. It requires
-`--threads 1` even on multi-queue NICs. All DPDK flavors require
+`tcp`. Use `dpdk-both` for busy-polling DPDK on both endpoints. Its client
+supports one queue, or two with NetVSC/MANA on DPDK 25.11.3. All DPDK flavors require
 [dedicated data NICs](#azure-dpdk-host-preparation) and are opt-in.
-**On Azure MANA use `dpdk` or `dpdk-both` with `--threads 1`.**
+**On Azure MANA use `dpdk` or `dpdk-both` with `--threads 1` or `--threads 2`.**
 See [DPDK driver limitations](docs/dpdk.md).
 
 Libfabric verbs supports echo only:
@@ -494,6 +494,9 @@ just prepare-dpdk-both
 just deploy-dpdk-both
 just bench collect --profile smoke --threads 1 --flavor tcp,dpdk,dpdk-both \
     --connections 16 --in-flight 4 --duration 4 --repeats 3
+# Two queues on the qualified NetVSC/MANA pair:
+just bench collect --profile smoke --threads 2 --flavor tcp,dpdk,dpdk-both,rdma-busy \
+    --connections 16 --in-flight 4 --duration 4 --repeats 3 --mana-rearm-fix
 ```
 
 `just deploy-dpdk` installs the TCP control pair and places the DPDK server,
@@ -515,6 +518,10 @@ CPU and RSS metrics remain client-side. `dpdk-both` uses the shared stream
 echo client with TCP_NODELAY, including its timing, request pacing and
 histograms. It can batch writes differently from the kernel TCP load generator;
 compare completed requests, not just NIC packet counts.
+With two client workers, `--connections` and `--rate` remain totals, not
+per-worker settings. Workers share a measurement window, merge their latency
+histograms and sample process CPU and RSS once. `client.log` records the
+number of established connections on each client queue.
 
 At shutdown, `server.log` records `DPDK worker drained` with the queue ID,
 lcore ID and accepted TCP connection count for each worker, including idle

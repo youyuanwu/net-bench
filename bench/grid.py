@@ -139,7 +139,9 @@ def plan(args):
             flavor = FLAVORS[name]
             if not flavor.supports(workload):
                 raise ValueError(f"{name} does not support {workload}")
-            if (flavor.threading == "local" or name == "dpdk-both") and args.threads != 1:
+            if name == "dpdk-both" and args.threads > 2:
+                raise ValueError("dpdk-both supports at most two queues")
+            if flavor.threading == "local" and args.threads != 1:
                 raise ValueError(f"{name} requires --threads 1")
             if flavor.backend == "dpdk" and args.local:
                 raise ValueError(f"{name} requires two hosts with dedicated data NICs")
