@@ -267,7 +267,7 @@ Here handle and tasks are clones reserved for the factory. The supervisor retain
 > Shared Tokio scheduling and native SharedFd are different choices.
 
 Note:
-Remote echo collections default to all six paths. DPDK and XDP require dedicated data NICs on both hosts. Local collections default to the first four paths. On affected MANA hosts, rsocket needs both the CQ rearm backport and the patched librdmacm.
+The latency case uses the first four paths. The latency-busy case uses rdma-read-busy, fabric-read-busy, DPDK and XDP at the same load. Other echo cases default to the six paths in the table. Local runs omit DPDK and XDP. On affected MANA hosts, rsocket needs both the CQ rearm backport and the patched librdmacm.
 
 ---
 
@@ -325,10 +325,10 @@ just bench collect --profile smoke --preflight \
   --flavor tcp,rdma-read,fabric-read,rsocket
 ```
 
-> Check the exclusions. On affected MANA hosts, use `just deploy-mana-fix` and `--mana-rearm-fix` for libfabric FD and rsocket.
+> Check the exclusions. On affected MANA hosts, `just deploy` automatically stages and verifies the RDMA libraries.
 
 Note:
-Set AZURE_RESOURCE_GROUP first. Preparation and deployment change the guests. Use --dry-run for a fully offline plan. Only rsocket uses the private librdmacm. Never mix private and stock provider results.
+Set AZURE_RESOURCE_GROUP first. Preparation checks provider compatibility. Deployment builds the required libraries on the controller and verifies them on both hosts. Discovery only reads the deployment. Only rsocket uses the private librdmacm. Use --dry-run for a fully offline plan.
 
 ---
 
@@ -360,7 +360,7 @@ This is a timing illustration, not measured speedup. At saturation, total outsta
 > A fast TCP run at a different load is not a matched control.
 
 Note:
-Use `collect` for named echo cases or `sweep` for custom loads. The five default cases are unpaced. Run `efficiency` separately at one explicit rate. Compare medians at matching loads.
+Use `collect` for named echo cases or `sweep` for custom loads. Smoke runs both latency cases. Standard adds pipeline, concurrency, scaling and bandwidth. Run `efficiency` separately at one explicit rate. Compare medians at matching loads.
 
 ---
 

@@ -59,7 +59,7 @@ def main():
             _, management_ip, peer, *args = args
             handoff = dpdk_handoff.handoff(management_ip, peer, args)
             notice = termination_notice()
-    elif args[:1] == ["--mana-rearm-fix"]:
+    elif args[:1] == ["--mana-provider"]:
         _, expected, *args = args
         provider = Path.home() / "bin/libmana-2e9811b6-rdmav59.so"
         if hashlib.sha256(provider.read_bytes()).hexdigest() != expected:

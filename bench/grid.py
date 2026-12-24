@@ -3,12 +3,15 @@
 from dataclasses import replace
 from itertools import product
 
-from backends import BACKENDS
+from backends import BACKENDS, NIC_BACKENDS
 from backends.nic import parse_xdp_cores
 from model import BenchmarkPoint, Flavor, Load, Settings
 
-LOCAL_PRIMARY = ("tcp", "rdma-read", "fabric-read", "rsocket")
-PRIMARY = (*LOCAL_PRIMARY, "dpdk", "xdp")
+LATENCY_FLAVORS = {
+    "latency": ("tcp", "rdma-read", "fabric-read", "rsocket"),
+    "latency-busy": ("rdma-read-busy", "fabric-read-busy", "dpdk", "xdp"),
+}
+PRIMARY = (*LATENCY_FLAVORS["latency"], "dpdk", "xdp")
 FLAVORS = {f.name: f for f in (
     Flavor("tcp", "tcp", "tcp", None),
     Flavor("rsocket", "rsocket", "rsocket", "blocking", "blocking"),
@@ -33,6 +36,7 @@ FLAVORS = {f.name: f for f in (
 CASES = {
     # Payload bytes, connections, in-flight requests per connection.
     "latency": (64, 1, 1),
+    "latency-busy": (64, 1, 1),
     "pipeline": (64, 1, 32),
     "concurrency": (64, 16, 4),
     "scaling": (64, 64, 4),
@@ -40,27 +44,27 @@ CASES = {
     "efficiency": (64, 16, 4),
 }
 PROFILES = {
-    "smoke": dict(cases=("latency",), payload=(64,), connections=(1,), in_flight=(1,), warmup=1, duration=3, repeats=1),
+    "smoke": dict(cases=tuple(LATENCY_FLAVORS), payload=(64,), connections=(1,), in_flight=(1,),
+                  warmup=1, duration=3, repeats=1),
     "standard": dict(cases=tuple(name for name in CASES if name != "efficiency"),
                      payload=(64, 8192), connections=(1, 4, 16), in_flight=(1, 4),
                      warmup=2, duration=5, repeats=3),
 }
 
 
-def settings_for(args, flavors: list[Flavor]) -> Settings:
+def settings_for(args) -> Settings:
     single = args.command == "run"
     if single:
         for key in ("flavor", "workload", "payload", "connections", "in_flight", "rate"):
             if len(getattr(args, key) or []) > 1:
                 raise ValueError(f"run accepts one --{key.replace('_', '-')}; use sweep for multiple values")
-    cores = parse_xdp_cores(args.xdp_cores, args.threads, flavors)
     defaults = PROFILES[args.profile]
     settings = Settings(
         profile="single" if single else args.profile, runner="local" if args.local else "ssh",
         threads=args.threads,
         warmup=defaults["warmup"] if args.warmup is None else args.warmup,
         duration=args.duration or defaults["duration"], repeats=args.repeats or defaults["repeats"],
-        rates=tuple(args.rate or ()), xdp_cores=cores, mana_rearm_fix=args.mana_rearm_fix,
+        rates=tuple(args.rate or ()),
         rust_log=args.rust_log if single or args.local else "info", save_logs=not single or args.save_logs,
     )
     if args.command == "collect":
@@ -115,14 +119,34 @@ def loads(args, settings: Settings):
             yield Load(workload, settings.threads, size, count, depth, settings.warmup, settings.duration, rate)
 
 
+def flavors_for(args, settings: Settings, case: str | None) -> list[Flavor]:
+    if not args.flavor:
+        return [FLAVORS[name] for name in LATENCY_FLAVORS.get(case, PRIMARY)
+                if not args.local or FLAVORS[name].backend not in NIC_BACKENDS]
+
+    flavors = [FLAVORS[name] for name in args.flavor]
+    if case not in LATENCY_FLAVORS:
+        return flavors
+    selected = []
+    for flavor in flavors:
+        target = "latency-busy" if flavor.completion in ("busy", "busy-poll") else "latency"
+        if target not in settings.cases:
+            raise ValueError(f"{flavor.name} requires --case {target} instead of {case}")
+        if target == case:
+            selected.append(flavor)
+    return selected
+
+
 def plan(args) -> tuple[Settings, list[BenchmarkPoint]]:
-    names = args.flavor or (LOCAL_PRIMARY if args.local else PRIMARY)
-    flavors = [FLAVORS[name] for name in names]
-    settings = settings_for(args, flavors)
+    settings = settings_for(args)
+    by_case = {case: flavors_for(args, settings, case) for case in settings.cases or (None,)}
+    flavors = [flavor for group in by_case.values() for flavor in group]
+    settings = replace(settings, cases=tuple(case for case in settings.cases if by_case[case]),
+                       xdp_cores=parse_xdp_cores(args.xdp_cores, settings.threads, flavors))
     points = []
     for load in loads(args, settings):
         validate_rate(load)
-        for flavor in flavors:
+        for flavor in by_case[load.case]:
             backend = BACKENDS[flavor.backend]
             if not backend.supports(flavor, load.workload):
                 if args.flavor:

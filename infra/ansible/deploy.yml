@@ -13,34 +13,6 @@
       ansible.builtin.import_tasks: probe_nic.yml
       when: deploy_dpdk | default(false) | bool
 
-    - name: Stage the optional Ubuntu 26.04 MANA libraries outside system search paths
-      tags: [never, mana-fix]
-      block:
-        - name: Check the installed verbs, provider and RDMA-CM packages
-          ansible.builtin.command:
-            argv: [dpkg-query, -W, '-f=${Version}\n', libibverbs1, ibverbs-providers, librdmacm1t64]
-          register: verbs
-          changed_when: false
-          failed_when: verbs.rc != 0 or verbs.stdout_lines != ['61.0-2ubuntu3'] * 3
-
-        - name: Isolate librdmacm from the other endpoint libraries
-          ansible.builtin.file:
-            path: ~/bin/mana-rsocket
-            state: directory
-            mode: '0755'
-
-        - name: Copy the private provider alongside the benchmark binaries
-          ansible.builtin.copy:
-            src: "{{ playbook_dir }}/../../build/mana/libmana-2e9811b6-rdmav59.so"
-            dest: ~/bin/libmana-2e9811b6-rdmav59.so
-            mode: '0644'
-
-        - name: Copy the private rsocket library
-          ansible.builtin.copy:
-            src: "{{ playbook_dir }}/../../build/mana/librdmacm.so.1"
-            dest: ~/bin/mana-rsocket/librdmacm.so.1
-            mode: '0644'
-
     - name: Install runtime dependencies
       become: true
       ansible.builtin.apt:
@@ -73,6 +45,54 @@
         argv: ["~/bin/{{ item }}-bench-{{ endpoint }}", --help]
       loop: "{{ families }}"
       changed_when: false
+
+    - name: Detect provider requirements for the RDMA deployment
+      ansible.builtin.import_tasks: probe_mana.yml
+      when: "'libfabric' in families"
+      tags: [rdma-libraries]
+
+    - name: Deploy private compatibility libraries on affected MANA pairs
+      when: "'libfabric' in families and mana_required.stdout | bool and not ansible_check_mode"
+      tags: [rdma-libraries]
+      vars:
+        mana_build: "{{ playbook_dir }}/../../build/mana"
+      block:
+        - name: Build the matching library pair once on the controller
+          ansible.builtin.command:
+            argv: ["{{ ansible_playbook_python }}", "{{ playbook_dir }}/../build_mana.py"]
+          delegate_to: localhost
+          run_once: true
+
+        - name: Isolate librdmacm from the other endpoint libraries
+          ansible.builtin.file:
+            path: ~/bin/mana-rsocket
+            state: directory
+            mode: '0755'
+
+        - name: Stage the MANA provider and the rsocket-only library
+          ansible.builtin.copy:
+            src: "{{ mana_build }}/{{ item | basename }}"
+            dest: "~/bin/{{ item }}"
+            mode: '0644'
+          loop: [libmana-2e9811b6-rdmav59.so, mana-rsocket/librdmacm.so.1]
+
+        - name: Verify both library hashes and loadability before activation
+          ansible.builtin.command:
+            argv:
+              - python3
+              - -I
+              - '-'
+              - --verify-mana
+              - "{{ endpoint }}"
+              - "{{ lookup('ansible.builtin.file', mana_build + '/mana-libraries.json') | from_json | to_json }}"
+            stdin: "{{ lookup('ansible.builtin.file', playbook_dir + '/../../bench/host_probe.py') }}"
+          changed_when: false
+
+        - name: Activate the verified library pair for the benchmark login
+          ansible.builtin.copy:
+            src: "{{ mana_build }}/mana-libraries.json"
+            dest: ~/bin/mana-libraries.json
+            mode: '0644'
 
     - name: Install the privileged NIC endpoint and supervisor outside the login directory
       when: xdp_endpoint or deploy_dpdk | default(false) | bool

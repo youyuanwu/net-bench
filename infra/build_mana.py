@@ -1,6 +1,7 @@
 """Build the private Ubuntu 26.04 MANA CQ backport and rsocket-only librdmacm."""
 
 import hashlib
+import json
 from pathlib import Path
 import shutil
 import subprocess
@@ -47,11 +48,14 @@ def main():
         subprocess.run(["cmake", "--build", "out", "--target", "mana", "rdmacm", "-j", "2"],
                        cwd=work, check=True)
         OUTPUT.mkdir(parents=True, exist_ok=True)
-        for source, name in (("libmana-rdmav59.so", "libmana-2e9811b6-rdmav59.so"),
-                             ("librdmacm.so.1", "librdmacm.so.1")):
+        manifest = {"file": "libmana-2e9811b6-rdmav59.so"}
+        for source, name, key in (("libmana-rdmav59.so", manifest["file"], "sha256"),
+                                  ("librdmacm.so.1", "librdmacm.so.1", "rsocket_sha256")):
             target = OUTPUT / name
             shutil.copyfile(work / "out/lib" / source, target)
-            print(f"{target}: {hashlib.sha256(target.read_bytes()).hexdigest()}")
+            manifest[key] = hashlib.sha256(target.read_bytes()).hexdigest()
+            print(f"{target}: {manifest[key]}")
+        (OUTPUT / "mana-libraries.json").write_text(json.dumps(manifest, indent=2) + "\n")
 
 
 if __name__ == "__main__":

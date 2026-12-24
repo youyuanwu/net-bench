@@ -94,7 +94,8 @@ per connection. Select a subset with `--case`, in the order you want to run them
 
 | Case | Payload bytes | Connections | In-flight | What to compare |
 |---|---:|---:|---:|---|
-| `latency` | 64 | 1 | 1 | Round-trip latency without pipelining |
+| `latency` | 64 | 1 | 1 | Event-driven and blocking round-trip latency |
+| `latency-busy` | 64 | 1 | 1 | Busy-poll round-trip latency |
 | `pipeline` | 64 | 1 | 32 | Single-connection throughput |
 | `concurrency` | 64 | 16 | 4 | Throughput across connections |
 | `scaling` | 64 | 64 | 4 | Scaling from 16 to 64 connections at the same depth |
@@ -103,18 +104,29 @@ per connection. Select a subset with `--case`, in the order you want to run them
 
 | Profile | Default `collect` cases | Warmup + measured | Repeats | Remote points / samples |
 |---|---|---|---:|---:|
-| `smoke` | `latency` | 1 + 3 s | 1 | 6 / 6 |
-| `standard` (default) | Five unpaced cases | 2 + 5 s | 3 | 30 / 90 |
+| `smoke` | `latency`, `latency-busy` | 1 + 3 s | 1 | 8 / 8 |
+| `standard` (default) | Six unpaced cases | 2 + 5 s | 3 | 32 / 96 |
 
 `--case` replaces the profile's case list without changing timing or repeats.
-For example, to try two cases locally with smoke timing:
+Both profiles split the same single-request load by polling mode:
+
+| Case | Default remote flavors |
+|---|---|
+| `latency` | `tcp`, `rdma-read`, `fabric-read`, `rsocket` |
+| `latency-busy` | `rdma-read-busy`, `fabric-read-busy`, `dpdk`, `xdp` |
+
+When both cases are selected, each explicit `--flavor` runs only in the
+matching latency case. Empty groups are omitted. Selecting just one latency
+case rejects mismatched flavors before discovery.
 
 ```sh
 just bench collect --local --flavor tcp --profile smoke --case latency,pipeline
+just bench collect --case latency-busy --dry-run
+just bench collect --case latency,latency-busy --flavor rdma-read,rdma-read-busy
 ```
 
 Both endpoints always use the same backend. Echo is the default workload.
-Remote `collect` and `sweep` use these six flavors by default for echo:
+The other named cases and remote echo `sweep` use these six default flavors:
 
 | Flavor | Path | Workloads |
 |---|---|---|
@@ -125,17 +137,17 @@ Remote `collect` and `sweep` use these six flavors by default for echo:
 | `dpdk` | DPDK TCP, busy polling | echo |
 | `xdp` | AF_XDP TCP, busy polling | echo |
 
-**Remote defaults require dedicated data NICs on both hosts.** Prepare and
-deploy all six backends before running them. For a single-NIC RDMA pair,
-use `--flavor tcp,rdma-read,fabric-read,rsocket`. These four are also the defaults
-with `--local` (20 points / 60 samples for standard `collect`).
+**DPDK and XDP require dedicated data NICs on both hosts.** For a single-NIC
+RDMA pair, use `--flavor tcp,rdma-read,fabric-read,rsocket`. Local defaults
+omit DPDK and XDP, leaving `rdma-read-busy` and `fabric-read-busy` for
+`latency-busy` (6 local points for smoke, 22 points / 66 samples for standard).
 
 `rsocket` uses the experimental [rdma-io-rsocket](rdma-io/rdma-io-rsocket)
 adapter, not the native v3 streams. Use a recent librdmacm for multiple
-connections. On MANA with `ibverbs-providers` `61.0-2ubuntu3`, preflight
-excludes stock rsocket because of [inline and control write failures](https://github.com/youyuanwu/rust-rdma-io/issues/116).
-Use the [paired MANA fixes](#azure-mana-smoke-checks) to run it. The CQ
-rearm backport alone is insufficient.
+connections. On affected MANA hosts, `just deploy` automatically installs
+the [paired compatibility libraries](#azure-mana-smoke-checks) needed for
+rsocket. The CQ rearm backport alone does not resolve [inline and control
+write failures](https://github.com/youyuanwu/rust-rdma-io/issues/116).
 
 Select other polling modes and transports explicitly:
 
@@ -483,10 +495,10 @@ just bench run --flavor xdp
 just bench collect --profile smoke --flavor tcp,xdp --case concurrency --threads 1
 just bench sweep --profile smoke --flavor xdp \
     --connections 16,64,120 --in-flight 4 --threads 2 --xdp-cores 0,1 --preflight
-# On a prepared combined pair with DPDK, RDMA and the MANA backport deployed:
+# On a prepared combined pair with DPDK, XDP and RDMA deployed:
 just bench sweep --profile smoke --flavor dpdk,xdp,rdma-read-busy,rdma-credit-busy,rdma-read-fd,rdma-credit-fd \
     --threads 2 --xdp-cores 0,1 --connections 16,64,120 --payload 64 --in-flight 4 \
-    --warmup 1 --duration 4 --repeats 3 --mana-rearm-fix
+    --warmup 1 --duration 4 --repeats 3
 ```
 
 Each XDP worker owns one RX/TX queue. By default Linux schedules the workers.
@@ -560,7 +572,7 @@ just bench collect --profile smoke --threads 1 --flavor tcp,dpdk \
     --case concurrency --duration 4 --repeats 3
 # Two queues on the qualified NetVSC/MANA pair:
 just bench collect --profile smoke --threads 2 --flavor tcp,dpdk,rdma-read-busy \
-    --case concurrency --duration 4 --repeats 3 --mana-rearm-fix
+    --case concurrency --duration 4 --repeats 3
 ```
 
 `just deploy-dpdk` installs the TCP control pair and places the DPDK endpoint,
@@ -594,24 +606,10 @@ local to each queue.
 
 ### Azure MANA smoke checks
 
-The pinned [libfabric-io](libfabric-io/README.md) supports preposted RC
-ring notifications on libfabric 2.1. On Ubuntu 26.04 with
-`ibverbs-providers 61.0-2ubuntu3`, a separate MANA CQ rearm bug can stall
-libfabric FD polling. Start with these system-provider checks after
-`just deploy`. Use the verbs domain reported by `fi_info -p verbs -t FI_EP_MSG`
-on each VM if selecting domains explicitly. On this provider version,
-preflight excludes libfabric FD without the backport.
-This is a compatibility exclusion, not a queue limit.
-
-```sh
-just bench sweep --profile smoke --workload grpc,http1 \
-    --flavor tcp,rdma-read,rdma-send,rdma-credit,rdma-read-fd --payload 64,8192
-just bench sweep --profile smoke --payload 64,8192 \
-    --flavor tcp,rdma-read,rdma-send,rdma-credit,rdma-read-fd,rdma-read-busy,fabric-read-busy,fabric-send-busy \
-    --server-device roceP30832p0s0 --client-device roceP30832p0s0
-```
-
-For FD and rsocket comparisons, `just deploy-mana-fix` builds and stages:
+`just prepare-rdma` checks both hosts for MANA and the affected Ubuntu
+26.04 `ibverbs-providers` version `61.0-2ubuntu3`. `just deploy` repeats
+that check. Only affected pairs require the following private libraries,
+built once on the controller and verified on both hosts during deployment:
 
 - A private MANA provider with the [upstream CQ rearm fix](https://github.com/linux-rdma/rdma-core/commit/2e9811b6e7feaa33db8b65ca652a6cbccbe7ce11).
 - A [patched librdmacm](infra/mana_rsocket.patch) for rsocket only. It
@@ -621,30 +619,38 @@ For FD and rsocket comparisons, `just deploy-mana-fix` builds and stages:
 The controller needs a compatible Ubuntu build environment (`build-essential`,
 `cmake`, `dpkg-dev`, `patch`, `pkg-config`, `libnl-3-dev`, `libnl-route-3-dev`,
 `libudev-dev` and `python3-dev`). The build verifies the Ubuntu source and
-upstream patch checksums. Both VMs must have `libibverbs1`, `ibverbs-providers`
-and `librdmacm1t64` version `61.0-2ubuntu3` and `ibv_devices`. Run `just deploy`
-first if the deployed endpoint binaries predate rsocket support.
+upstream patch checksums. Both affected VMs must have `libibverbs1`,
+`ibverbs-providers` and `librdmacm1t64` version `61.0-2ubuntu3` and `ibv_devices`.
+Other RDMA deployments use system libraries. `just deploy-dpdk` and
+`just deploy-xdp` do not stage RDMA libraries.
+
+If upgrading from the previous separate backport deployment, run `just deploy`
+once to activate the verified pair. There is no benchmark flag to pass.
+For a single-NIC RDMA pair:
 
 ```sh
-just deploy-mana-fix
-just bench collect --profile smoke --flavor rsocket --mana-rearm-fix
-just bench sweep --profile smoke --payload 64,8192 --mana-rearm-fix \
-    --flavor fabric-read,fabric-send,fabric-credit \
-    --server-device roceP30832p0s0 --client-device roceP30832p0s0
+just prepare-rdma
+just deploy
+just bench collect --profile smoke --flavor rdma-read,fabric-read,rsocket --preflight
+just bench collect --profile smoke --flavor rdma-read,fabric-read,rsocket
+just bench sweep --profile smoke --workload grpc,http1 \
+    --flavor tcp,rdma-read,rdma-send,rdma-credit,rdma-read-fd --payload 64,8192
+just bench sweep --profile smoke --payload 64,8192 --flavor fabric-read,fabric-send,fabric-credit
 ```
 
-Staging leaves system packages untouched. `--mana-rearm-fix` selects the
-private provider in `~/bin` for native RDMA, libfabric and rsocket. Only
+The private libraries do not replace system packages. Deployment records
+the verified hashes in `~/bin/mana-libraries.json`. The benchmark selects
+the private provider for native RDMA, libfabric and rsocket on MANA. Only
 rsocket endpoints also use `~/bin/mana-rsocket/librdmacm.so.1`. Keep this
 directory free of other libraries and leave `/usr/local/etc/rdma/rsocket/inline_default`
 unset or zero.
 
-For rsocket, discovery checks both private libraries on both hosts against
-the controller's `build/mana/` copies. Keep those files after deployment.
-The supervisor checks hashes again before launch. Missing or mismatched
-fixes fail the requested patched run rather than falling back to stock.
-The environment archive records the hashes and reports identify patched
-runs. Repeat the flag on resume.
+Discovery is read-only and does not need the controller's build directory.
+Without a deployment manifest on either affected host, preflight excludes
+libfabric FD and rsocket. An inconsistent deployment or a changed library
+fails verification. The supervisor rechecks the selected hashes before launch.
+The plan records the resolved provider per point, the environment archive
+records library hashes, and reports distinguish private from stock runs.
 
 ## Results
 

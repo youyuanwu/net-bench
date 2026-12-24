@@ -17,15 +17,19 @@ def facts(raw: dict) -> HostFacts:
 
 
 def partition(points: list[BenchmarkPoint], hosts: dict, local: bool, server_device: str | None = None,
-              client_device: str | None = None, mana_fix: bool = False) -> tuple[list[BenchmarkPoint], list[Exclusion]]:
+              client_device: str | None = None) -> tuple[list[BenchmarkPoint], list[Exclusion]]:
     server = facts(hosts if local else hosts["vm1"])
     client = server if local else facts(hosts["vm2"])
     allowed, excluded = [], []
     for point in points:
         backend = adapter(point)
         if not local:
-            point = replace(point, server=backend.bind(point, server, "server", server_device, mana_fix),
-                            client=backend.bind(point, client, "client", client_device, mana_fix))
+            point = replace(point, server=backend.bind(point, server, "server", server_device),
+                            client=backend.bind(point, client, "client", client_device))
+            provider = backend.provider(point, server, "server")
+            if provider != backend.provider(point, client, "client"):
+                raise ValueError(f"{point.flavor.name}: RDMA libraries differ between hosts; run just deploy")
+            point = replace(point, mana=provider)
         for role, host in (("server", server), ("client", client)):
             problem = backend.check(point, host, role, local)
             if problem:

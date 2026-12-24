@@ -53,12 +53,12 @@ class SSHRunnerTests(unittest.TestCase):
             exit "$client_rc"
         """)
 
-    def launcher(self, mana=None, rust_log="info"):
+    def launcher(self, rust_log="info"):
         # Run the real endpoint supervisors locally, without Ansible, network or RDMA.
         with patch.object(ssh_runner, "ssh_command", return_value=["sh", "-c"]), \
                 patch.object(subprocess, "run") as query:
             query.return_value.stdout = self.inventory
-            return ssh_runner.launcher("inventory", mana, rust_log)
+            return ssh_runner.launcher("inventory", rust_log)
 
     def executable(self, role, script, prefix="rdma"):
         binary = self.root / "bin" / f"{prefix}-bench-{role}"
@@ -103,7 +103,7 @@ class SSHRunnerTests(unittest.TestCase):
         self.run_point()
         self.assertIn("--connect 192.0.2.1:50051", (self.root / "client.args").read_text())
         _, points = grid.plan(cli.parser().parse_args(
-            ["collect", "--profile", "smoke", "--flavor", "tcp,dpdk,rdma-read,fabric-read,rsocket"]))
+            ["sweep", "--profile", "smoke", "--flavor", "tcp,dpdk,rdma-read,fabric-read,rsocket"]))
         self.assertEqual([ssh_runner.endpoint_address(p, "192.0.2.2", "192.0.2.1") for p in points],
                          ["192.0.2.2:50051"] * 2 + ["192.0.2.1:50051"] * 3)
 
@@ -169,18 +169,18 @@ class SSHRunnerTests(unittest.TestCase):
         device = Nic("10.0.2.4", "10.0.2.5", "10.0.1.4", "10.0.2.1", "7870:00:00.0",
                      "00:0d:3a:01:02:03", "mana", vf="ens1d1")
         native = replace(native, server=device)
-        server = ssh_runner.endpoint_command(native, "server", address, None, "info")
+        server = ssh_runner.endpoint_command(native, "server", address, "info")
         self.assertIn("--xdp", server)
         self.assertEqual(server[-4:], ["--interface", "ens1d1", "--bind", address])
         native = replace(native, client=replace(device, management_ip="10.0.1.5", ip=device.peer,
                                                peer=device.ip, mac="00:0d:3a:01:02:04", vf="ens2d1"))
-        client = ssh_runner.endpoint_command(native, "client", address, None, "info")
+        client = ssh_runner.endpoint_command(native, "client", address, "info")
         self.assertEqual(client[:len(ssh_runner.NIC_SUPERVISOR)], ssh_runner.NIC_SUPERVISOR)
         self.assertIn("--interface ens2d1 --bind 10.0.2.5 --connect " + address, " ".join(client))
         self.assertEqual(client[-2:], ["--target-rps", "500"])
         native = replace(native, client=replace(native.client, peer="10.0.2.6"))
         with self.assertRaisesRegex(ValueError, "routes disagree"):
-            ssh_runner.endpoint_command(native, "client", address, None, "info")
+            ssh_runner.endpoint_command(native, "client", address, "info")
 
     def test_xdp_supervisor_passes_resized_rss_to_the_binary(self):
         supervisor = self.root / "bin/ssh_endpoint.py"
@@ -206,13 +206,13 @@ def handoff(*args):
                      "00:0d:3a:01:02:03", "mana", cores=(0,))
         point = replace(point, server=device, client=replace(device, management_ip="10.0.1.5", ip=device.peer,
                                                             peer=device.ip, mac="00:0d:3a:01:02:04", cores=(1,)))
-        server, client = [ssh_runner.endpoint_args(point, role, "10.0.2.4:50051", ManaFix("hash"), "info")
+        server, client = [ssh_runner.endpoint_args(point, role, "10.0.2.4:50051", "info")
                           for role in ("server", "client")]
         self.assertEqual(server[server.index("--dpdk"):server.index("--bind")],
                          ["--dpdk", "--mana-handoff", "10.0.1.4", "10.0.2.5"])
         self.assertEqual(client[client.index("--dpdk"):client.index("--bind")],
                          ["--dpdk", "--mana-handoff", "10.0.1.5", "10.0.2.4"])
-        self.assertNotIn("--mana-rearm-fix", server + client)
+        self.assertNotIn("--mana-provider", server + client)
 
         # The server must outlive client startup, measurement and NIC restoration.
         cleanup = 15 + 7 + 2 * 5 + 12 + 3
@@ -263,14 +263,14 @@ def handoff(*args):
 
     def test_debug_run_forwards_provider_devices_and_client_only_rate(self):
         _, (point,) = grid.plan(cli.parser().parse_args(["run", "--flavor", "fabric-read", "--rate", "100"]))
-        point = replace(point, server="server0", client="client1")
+        point = replace(point, server="server0", client="client1", mana=ManaFix("hash", "unused"))
         address = ssh_runner.endpoint_address(point, "192.0.2.2", "192.0.2.1")
         for role, device in (("server", "server0"), ("client", "client1")):
-            args = ssh_runner.endpoint_args(point, role, address, ManaFix("hash"), "info,bench=debug")
+            args = ssh_runner.endpoint_args(point, role, address, "info,bench=debug")
             self.assertIn("192.0.2.1:50051", args)
             self.assertEqual(args[args.index("--device") + 1], device)
             self.assertEqual(args[args.index("--rust-log") + 1], "info,bench=debug")
-            self.assertEqual(args[args.index("--mana-rearm-fix") + 1], "hash")
+            self.assertEqual(args[args.index("--mana-provider") + 1], "hash")
             if role == "server":
                 self.assertNotIn("--target-rps", args)
             else:
@@ -328,11 +328,11 @@ def handoff(*args):
         self.libfabric_endpoints()
         driver = self.root / "bin/libmana-2e9811b6"
         Path(f"{driver}-rdmav59.so").write_bytes(b"backport")
-        selected = self.launcher(ManaFix(hashlib.sha256(b"backport").hexdigest(), "unused"))
+        selected = replace(self.point, mana=ManaFix(hashlib.sha256(b"backport").hexdigest(), "unused"))
         with patch.dict(os.environ, RDMAV_DRIVERS="", LD_LIBRARY_PATH="", server_rc="0", client_rc="0"):
-            for measure, expected in ((self.measure, ""), (selected, str(driver))):
+            for point, expected in ((self.point, ""), (selected, str(driver))):
                 (self.root / "client.args").unlink(missing_ok=True)
-                measure(self.point, self.root)
+                self.measure(point, self.root)
                 for role in ("server", "client"):
                     self.assertEqual((self.root / f"{role}.driver").read_text().strip(), expected)
                     self.assertEqual((self.root / f"{role}.libs").read_text().strip(), "")
@@ -344,24 +344,10 @@ def handoff(*args):
                 echo '{"event":"ready","backend":"tcp","address":"192.0.2.1:50051"}'
                 while true; do sleep 0.02; done
             """)
-            selected(tcp, self.root)
+            self.measure(tcp, self.root)
             for role in ("server", "client"):
                 self.assertEqual((self.root / f"{role}.driver").read_text().strip(), "")
                 self.assertEqual((self.root / f"{role}.libs").read_text().strip(), "")
-
-    def test_mana_rsocket_requires_controller_build_hashes_even_if_hosts_match(self):
-        directory = self.root / "build/mana"
-        directory.mkdir(parents=True)
-        (directory / "libmana-2e9811b6-rdmav59.so").write_bytes(b"backport")
-        (directory / "librdmacm.so.1").write_bytes(b"patched")
-        info = dict(sha256=hashlib.sha256(b"backport").hexdigest(),
-                    rsocket_sha256=hashlib.sha256(b"patched").hexdigest())
-        hosts = {name: dict(mana=info) for name in ("vm1", "vm2")}
-        with patch.object(ssh_runner, "ROOT", self.root):
-            ssh_runner.verify_rsocket_libraries(hosts)
-            for key in ("sha256", "rsocket_sha256"):
-                with patch.dict(info, {key: "unexpected"}), self.assertRaisesRegex(ValueError, "controller build"):
-                    ssh_runner.verify_rsocket_libraries(hosts)
 
     def test_private_librdmacm_is_rsocket_only_and_rechecked_at_launch(self):
         (self.root / "bin/libmana-2e9811b6-rdmav59.so").write_bytes(b"backport")
@@ -370,12 +356,12 @@ def handoff(*args):
         library = directory / "librdmacm.so.1"
         library.write_bytes(b"patched")
         fix = ManaFix(hashlib.sha256(b"backport").hexdigest(), hashlib.sha256(b"patched").hexdigest())
-        self.measure = self.launcher(fix)
         with patch.dict(os.environ, LD_LIBRARY_PATH="", server_rc="0", client_rc="0"):
-            self.measure(self.point, self.root)
+            self.measure(replace(self.point, mana=fix), self.root)
             for role in ("server", "client"):
                 self.assertEqual((self.root / f"{role}.libs").read_text().strip(), "")
             _, (self.point,) = grid.plan(cli.parser().parse_args(["run", "--flavor", "rsocket"]))
+            self.point = replace(self.point, mana=fix)
             self.executable("server", """
                 trap 'echo "{\\"event\\":\\"shutdown\\",\\"status\\":\\"ok\\"}"; exit 0' TERM
                 echo '{"event":"ready","backend":"rsocket","address":"192.0.2.1:50051"}'
@@ -392,7 +378,7 @@ def handoff(*args):
     def test_changed_mana_provider_fails_before_server_launch(self):
         self.libfabric_endpoints()
         (self.root / "bin/libmana-2e9811b6-rdmav59.so").write_bytes(b"changed")
-        self.measure = self.launcher(ManaFix(hashlib.sha256(b"original").hexdigest()))
+        self.point = replace(self.point, mana=ManaFix(hashlib.sha256(b"original").hexdigest(), "unused"))
         with self.assertRaisesRegex(RuntimeError, "before listening"):
             self.run_point()
         self.assertFalse((self.root / "server.args").exists())

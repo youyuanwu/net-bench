@@ -4,7 +4,7 @@ from dataclasses import replace
 import json
 
 import nic_probe
-from model import (BenchmarkPoint, EndpointSpec, Flavor, HostFacts, Load, ManaFix, Nic, NicFacts,
+from model import (BenchmarkPoint, EndpointSpec, Flavor, HostFacts, Load, Nic, NicFacts,
                    Problem, Role, Settings, cpu_list)
 from .base import Backend, client_args, load_args, server_address
 
@@ -44,7 +44,7 @@ class NicBackend(Backend):
     def device_args(self, point: BenchmarkPoint, device: Nic, bind: str) -> tuple[list[str], list[str]]:
         raise NotImplementedError
 
-    def endpoint(self, point: BenchmarkPoint, role: Role, address: str, *, mana: ManaFix | None = None,
+    def endpoint(self, point: BenchmarkPoint, role: Role, address: str, *,
                  local_device: str | None = None, cert_dir: str = "certs") -> EndpointSpec:
         server, device = point.nic("server"), point.nic(role)
         if address != server_address(server.ip):
@@ -65,7 +65,7 @@ class Dpdk(NicBackend):
             raise ValueError("dpdk requires --threads to be a power of two")
         return super().plan(flavor, load, settings)
 
-    def bind(self, point, host: HostFacts, role, device, mana_fix) -> Nic:
+    def bind(self, point, host: HostFacts, role, device) -> Nic:
         if not host.dpdk:
             raise ValueError(f"missing {role} DPDK facts")
         return replace(host.dpdk.binding, cores=host.dpdk.cpus[:point.load.threads])
@@ -97,7 +97,7 @@ class Xdp(NicBackend):
     def plan(self, flavor: Flavor, load: Load, settings: Settings) -> BenchmarkPoint:
         return replace(super().plan(flavor, load, settings), xdp_cores=settings.xdp_cores)
 
-    def bind(self, point, host: HostFacts, role, device, mana_fix) -> Nic:
+    def bind(self, point, host: HostFacts, role, device) -> Nic:
         if not host.xdp:
             raise ValueError(f"missing {role} XDP facts")
         nic = host.xdp.binding

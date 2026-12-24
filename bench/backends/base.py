@@ -34,8 +34,10 @@ class Backend:
     def plan(self, flavor: Flavor, load: Load, settings: Settings) -> BenchmarkPoint:
         return BenchmarkPoint(load, flavor, TCP_MODES[load.workload])
 
-    def bind(self, point: BenchmarkPoint, host: HostFacts, role: Role,
-             device: str | None, mana_fix: bool) -> Nic | str | None:
+    def bind(self, point: BenchmarkPoint, host: HostFacts, role: Role, device: str | None) -> Nic | str | None:
+        return None
+
+    def provider(self, point: BenchmarkPoint, host: HostFacts, role: Role) -> ManaFix | None:
         return None
 
     def check(self, point: BenchmarkPoint, host: HostFacts, role: Role, local: bool) -> Problem | None:
@@ -44,10 +46,10 @@ class Backend:
     def local_env(self, facts: dict) -> dict[str, str]:
         return {}
 
-    def endpoint(self, point: BenchmarkPoint, role: Role, address: str, *, mana: ManaFix | None = None,
+    def endpoint(self, point: BenchmarkPoint, role: Role, address: str, *,
                  local_device: str | None = None, cert_dir: str = "certs") -> EndpointSpec:
         load, flavor = point.load, point.flavor
-        supervisor = ("--mana-rearm-fix", mana.provider_sha256) if mana and self.uses_rdma else ()
+        supervisor = ("--mana-provider", point.mana.provider_sha256) if point.mana and self.uses_rdma else ()
         args = ["--bind" if role == "server" else "--connect", address,
                 "--mode", point.mode, "--transport", flavor.transport]
         if flavor.completion:

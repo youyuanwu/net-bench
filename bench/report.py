@@ -7,6 +7,7 @@ import statistics
 from collections import defaultdict
 
 from backends import BACKENDS, NIC_BACKENDS, RDMA_BACKENDS
+from host_probe import MANA_PROVIDER
 from local import RXE_COUNTERS
 
 LOAD = ("workload", "payload", "connections", "in_flight", "threads", "flavor")
@@ -262,6 +263,11 @@ def archived_family(plan, point, role):
     return BACKENDS[point["backend"]].family
 
 
+def private_mana(plan):
+    # Older archives recorded an explicit flag instead of resolved provider metadata.
+    return plan["settings"].get("mana_rearm_fix", False) or any("mana_provider" in p for p in plan["points"])
+
+
 def comparison_input(directory):
     plan, rows = summarize(directory, compare_rates=True)
     settings = plan["settings"]
@@ -282,9 +288,11 @@ def comparison_input(directory):
             digest = host["sha256"].pop(binary, None)
             if family in families and not digest:
                 raise ValueError(f"{directory}: missing hash for {binary}")
-    context = (runner, settings.get("mana_rearm_fix", False), settings.get("rust_log", "info"), env)
+    context = (runner, private_mana(plan), settings.get("rust_log", "info"), env)
     indexed = {}
     for point, row in zip(plan["points"], rows, strict=True):
+        if settings.get("mana_rearm_fix") and point["backend"] in RDMA_BACKENDS:
+            point = dict(point, mana_provider=MANA_PROVIDER)
         # A named case and an identical custom sweep measure the same load.
         identity = tuple(sorted((k, v) for k, v in point.items() if k != "case"))
         key = archived_family(plan, point, "client"), identity
@@ -324,7 +332,7 @@ def compare(directory, baseline):
     for label, path, archive in (("Baseline", baseline, previous), ("Current", directory, plan)):
         revisions = ", ".join(f"{k} `{v}`" for k, v in archive["revisions"].items())
         lines.append(f"- {label}: `{path.name}`, {archive['settings']['repeats']} repeat(s). {revisions}")
-    if plan["settings"].get("mana_rearm_fix"):
+    if private_mana(plan):
         lines.append("- Both collections used the private MANA CQ rearm backport (`2e9811b6`).")
         if any(p["backend"] == "rsocket" for p in plan["points"]):
             lines.append("- Both collections used the private librdmacm for rsocket only.")
@@ -391,7 +399,7 @@ def generate(directory):
     if settings.get("split_networks"):
         lines.extend(["", "The server inventory specifies different addresses for RDMA transports "
                       "(`rdma_ip`) versus TCP, DPDK and XDP (`data_ip`)."])
-    if settings.get("mana_rearm_fix") and any(p["backend"] in RDMA_BACKENDS for p in points):
+    if private_mana(plan) and any(p["backend"] in RDMA_BACKENDS for p in points):
         lines.extend(["", "RDMA endpoints used the private MANA CQ rearm backport "
                       "(`2e9811b6`), not the system provider."])
         if any(p["backend"] == "rsocket" for p in points):

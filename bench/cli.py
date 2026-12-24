@@ -35,7 +35,9 @@ def load_options(p, *, single=False, named=False):
     p.add_argument("--flavor", type=axis(grid.FLAVORS), default=["rdma-read"] if single else None,
                    help=("one of: " if single else "comma-separated: ") + ", ".join(grid.FLAVORS))
     if named:
-        p.add_argument("--case", type=axis(grid.CASES), help="comma-separated echo cases: " + ", ".join(grid.CASES))
+        p.add_argument("--case", type=axis(grid.CASES),
+                       help="comma-separated echo cases: " + ", ".join(grid.CASES) +
+                            ". Busy-poll flavors use latency-busy instead of latency.")
         p.add_argument("--rate", type=number, action="append", help="one total req/s target for --case efficiency only")
     else:
         p.add_argument("--workload", type=axis(STREAM_MODES), default=["echo"], help="echo, grpc, http1")
@@ -59,8 +61,6 @@ def load_options(p, *, single=False, named=False):
     p.add_argument("--inventory", type=Path)
     p.add_argument("--server-device", help="remote server libfabric domain")
     p.add_argument("--client-device", help="remote client libfabric domain")
-    p.add_argument("--mana-rearm-fix", action="store_true",
-                   help="use the private MANA CQ backport and, for rsocket only, patched librdmacm")
     p.add_argument("--output", type=Path, default=collect.ROOT / "build/bench")
 
 
@@ -98,9 +98,6 @@ def main(argv=None):
             report.generate(args.directory)
     else:
         settings, points = grid.plan(args)
-        if args.mana_rearm_fix:
-            if args.local or not any(adapter(p).uses_rdma for p in points):
-                raise ValueError("--mana-rearm-fix requires an SSH RDMA flavor")
         if args.local and (args.inventory or args.server_device or args.client_device):
             raise ValueError("inventory and server/client devices are SSH options")
         if args.device and (not args.local or not any(adapter(p).uses_rdma for p in points)):
@@ -116,12 +113,8 @@ def main(argv=None):
                 print(report.exclusion(item.archive()))
             print(f"{len(excluded)} excluded points")
         if args.dry_run or args.preflight:
-            if args.mana_rearm_fix:
-                print("MANA: private CQ rearm backport (2e9811b6) for RDMA endpoints")
-                if any(p.flavor.backend == "rsocket" for p in points):
-                    print("MANA: private librdmacm for rsocket only (zero inline and initialized control writes)")
             fields = ("flavor", "workload", "case", "payload", "connections", "in_flight", "threads", "target_rps",
-                      "completion_mode", "poll_mode", "dpdk_cores", "client_dpdk_cores", "xdp_mode",
+                      "completion_mode", "mana_provider", "poll_mode", "dpdk_cores", "client_dpdk_cores", "xdp_mode",
                       "xdp_io", "xdp_cores", "xdp_vf", "client_xdp_vf")
             for point in points:
                 p = point.archive()

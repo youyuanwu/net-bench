@@ -97,6 +97,6 @@ def discover(address, fabric, device=None):
 
 
 if __name__ == "__main__":
-    if os.environ["BENCH_MANA_FIX"] == "1":
+    if os.environ.get("BENCH_VERBS_PROVIDER") == "libmana-2e9811b6-rdmav59.so":
         os.environ["RDMAV_DRIVERS"] = os.path.expanduser("~/bin/libmana-2e9811b6")
     print(json.dumps(discover(sys.argv[1], "libfabric" in sys.argv[2].split(","))))

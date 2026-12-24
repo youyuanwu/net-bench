@@ -59,49 +59,43 @@ def data_nics(families, path, cpus, physical, pages):
     return facts
 
 
-def mana_provider(devices, fix):
-    mana = [name for name, dev in devices.items() if dev["driver"] == "mana"]
-    if not mana:
-        if fix:
-            raise ValueError("--mana-rearm-fix requires a MANA device")
+MANA_VERSION = "61.0-2ubuntu3"
+MANA_PROVIDER = "libmana-2e9811b6-rdmav59.so"
+
+
+def mana_packages(devices):
+    if not any(dev["driver"] == "mana" for dev in devices.values()) or not shutil.which("dpkg-query"):
         return {}
-    if not fix and (os.getenv("RDMAV_DRIVERS") or os.getenv("IBV_DRIVERS")):
-        raise ValueError("Unexpected verbs driver override in MANA host environment")
-
-    facts = {}
-    if shutil.which("dpkg-query"):
-        versions = subprocess.check_output(
-            ["dpkg-query", "-W", "-f=${Version}\\n", "ibverbs-providers", "libibverbs1"],
-            text=True).splitlines()
-        facts["ibverbs_providers"], facts["libibverbs"] = versions
-    if fix:
-        if (facts.get("ibverbs_providers"), facts.get("libibverbs")) != ("61.0-2ubuntu3",) * 2:
-            raise ValueError("--mana-rearm-fix requires Ubuntu rdma-core 61.0-2ubuntu3")
-        path = Path.home() / "bin/libmana-2e9811b6-rdmav59.so"
-        if not path.is_file():
-            raise ValueError("Missing MANA backport; run just deploy-mana-fix")
-        # libibverbs may warn and fall back to the system driver on a load failure.
-        probe = subprocess.run(["ibv_devices"], capture_output=True, text=True, check=True,
-                               env=dict(os.environ, RDMAV_DRIVERS=str(path).removesuffix("-rdmav59.so")))
-        if "couldn't load driver" in probe.stderr or not any(n in probe.stdout for n in mana):
-            raise ValueError("MANA backport failed to load: " + probe.stderr)
-        drivers = [path]
-    else:
-        drivers = list(Path("/usr/lib").glob("*/libibverbs/libmana-rdmav*.so"))
-    if len(drivers) == 1:
-        path = drivers[0]
-        facts["mana"] = dict(file=path.name, sha256=digest(path))
-    return facts
+    provider, verbs = subprocess.check_output(
+        ["dpkg-query", "-W", "-f=${Version}\\n", "ibverbs-providers", "libibverbs1"], text=True).splitlines()
+    return dict(ibverbs_providers=provider, libibverbs=verbs)
 
 
-def rsocket_library(role):
+def needs_mana_libraries(packages):
+    if packages.get("ibverbs_providers") != MANA_VERSION:
+        return False
     version = subprocess.check_output(["dpkg-query", "-W", "-f=${Version}", "librdmacm1t64"], text=True)
-    if version != "61.0-2ubuntu3":
-        raise ValueError("MANA rsocket requires Ubuntu librdmacm1t64 61.0-2ubuntu3")
+    if version != MANA_VERSION or packages["libibverbs"] != MANA_VERSION:
+        raise ValueError(f"MANA requires matching Ubuntu rdma-core packages at {MANA_VERSION}")
+    return True
+
+
+def verify_mana_libraries(devices, role, expected):
+    provider = Path.home() / "bin" / MANA_PROVIDER
     directory = Path.home() / "bin/mana-rsocket"
     library = directory / "librdmacm.so.1"
-    if not library.is_file() or library.is_symlink() or list(directory.iterdir()) != [library]:
-        raise ValueError("Expected only the private librdmacm.so.1 in ~/bin/mana-rsocket; run just deploy-mana-fix")
+    if (not provider.is_file() or provider.is_symlink() or not library.is_file()
+            or library.is_symlink() or list(directory.iterdir()) != [library]):
+        raise ValueError("Incomplete MANA library deployment; run just deploy")
+    actual = dict(file=provider.name, sha256=digest(provider), rsocket_sha256=digest(library))
+    if actual != expected:
+        raise ValueError("MANA libraries differ from the deployment manifest; run just deploy")
+    # libibverbs can warn and fall back to the system driver on a load failure.
+    probe = subprocess.run(["ibv_devices"], capture_output=True, text=True, check=True,
+                           env=dict(os.environ, RDMAV_DRIVERS=str(provider).removesuffix("-rdmav59.so")))
+    if "couldn't load driver" in probe.stderr or not any(
+            name in probe.stdout for name, dev in devices.items() if dev["driver"] == "mana"):
+        raise ValueError("MANA backport failed to load: " + probe.stderr)
     inline = Path("/usr/local/etc/rdma/rsocket/inline_default")
     if inline.exists() and inline.read_text().strip() != "0":
         raise ValueError(f"MANA rsocket requires zero inline; check {inline}")
@@ -111,7 +105,23 @@ def rsocket_library(role):
         raise ValueError(f"{binary} cannot load the private MANA rsocket library")
     if "rsocket" not in subprocess.check_output([binary, "--help"], text=True):
         raise ValueError(f"{binary} lacks rsocket support; run just deploy")
-    return digest(library)
+    return actual
+
+
+def mana_provider(devices, role):
+    if not any(dev["driver"] == "mana" for dev in devices.values()):
+        return {}
+    if os.getenv("RDMAV_DRIVERS") or os.getenv("IBV_DRIVERS"):
+        raise ValueError("Unexpected verbs driver override in MANA host environment")
+    facts = mana_packages(devices)
+    manifest = Path.home() / "bin/mana-libraries.json"
+    if manifest.is_file() and needs_mana_libraries(facts):
+        facts["mana"] = verify_mana_libraries(devices, role, json.loads(manifest.read_text()))
+    else:
+        drivers = list(Path("/usr/lib").glob("*/libibverbs/libmana-rdmav*.so"))
+        if len(drivers) == 1:
+            facts["mana"] = dict(file=drivers[0].name, sha256=digest(drivers[0]))
+    return facts
 
 
 def discover(env):
@@ -133,9 +143,8 @@ def discover(env):
         directory = Path("/usr/local/libexec/net-bench") if family in ("dpdk", "xdp") else Path.home() / "bin"
         binary = directory / f"{family}-bench-{role}"
         facts["sha256"][binary.name] = digest(binary)
-    facts.update(mana_provider(devices, env["BENCH_MANA_FIX"] == "1"))
-    if env.get("BENCH_MANA_RSOCKET") == "1":
-        facts["mana"]["rsocket_sha256"] = rsocket_library(role)
+    if env["BENCH_RDMA"] == "1":
+        facts.update(mana_provider(devices, role))
     if "libfabric" in families:
         if env["LIBFABRIC_DEVICE"]:
             facts["libfabric_device"] = env["LIBFABRIC_DEVICE"]
@@ -149,6 +158,11 @@ def discover(env):
 
 if __name__ == "__main__":
     try:
-        print(json.dumps(discover(os.environ)))
+        if sys.argv[1:] == ["--mana-required"]:
+            print(json.dumps(needs_mana_libraries(mana_packages(rdma_devices()))))
+        elif sys.argv[1:2] == ["--verify-mana"]:
+            print(json.dumps(verify_mana_libraries(rdma_devices(), sys.argv[2], json.loads(sys.argv[3]))))
+        else:
+            print(json.dumps(discover(os.environ)))
     except (KeyError, ValueError, OSError, subprocess.SubprocessError) as exc:
         sys.exit(f"error: {exc}")

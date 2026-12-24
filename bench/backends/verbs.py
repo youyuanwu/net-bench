@@ -5,6 +5,7 @@ import os
 import shutil
 import subprocess
 
+from host_probe import MANA_VERSION
 from model import (BenchmarkPoint, DeviceLimits, EndpointSpec, FabricInfo, Flavor,
                    HostFacts, Load, ManaFix, Problem, Role, Settings)
 from .base import Backend, STREAM_MODES
@@ -22,6 +23,10 @@ class Verbs(Backend):
 
     def device(self, point: BenchmarkPoint, host: HostFacts, role: Role, local: bool) -> str | None:
         return host.device
+
+    def provider(self, point: BenchmarkPoint, host: HostFacts, role: Role) -> ManaFix | None:
+        device = self.device(point, host, role, False)
+        return host.mana if device and host.drivers.get(device) == "mana" else None
 
     def requirements(self, point, host, role, local, caps, checks):
         raise NotImplementedError
@@ -54,26 +59,19 @@ class Verbs(Backend):
 class Rsocket(Verbs):
     family = "rdma"
 
-    def bind(self, point, host: HostFacts, role: Role, device, mana_fix) -> None:
-        if mana_fix and host.device and host.drivers.get(host.device) != "mana":
-            raise ValueError(f"{role}: --mana-rearm-fix requires a MANA rsocket device")
-
     def requirements(self, point, host, role, local, caps, checks):
         if (host.device and host.drivers.get(host.device) == "mana"
-                and host.ibverbs_providers == "61.0-2ubuntu3"
-                and not (host.mana_file == "libmana-2e9811b6-rdmav59.so" and host.mana_rsocket_sha256)):
+                and host.ibverbs_providers == MANA_VERSION and not point.mana):
             return ("compatibility", "MANA rsocket inline and control writes (youyuanwu/rust-rdma-io#116); "
-                    "run just deploy-mana-fix and use --mana-rearm-fix"), []
+                    "run just deploy"), []
         return None, []
 
-    def endpoint(self, point: BenchmarkPoint, role: Role, address: str, *, mana: ManaFix | None = None,
+    def endpoint(self, point: BenchmarkPoint, role: Role, address: str, *,
                  local_device: str | None = None, cert_dir: str = "certs") -> EndpointSpec:
-        spec = super().endpoint(point, role, address, mana=mana)
-        if not mana:
+        spec = super().endpoint(point, role, address)
+        if not point.mana:
             return spec
-        if not mana.rsocket_sha256:
-            raise ValueError("Missing verified MANA rsocket library")
-        return replace(spec, supervisor_args=(*spec.supervisor_args, "--mana-rsocket", mana.rsocket_sha256))
+        return replace(spec, supervisor_args=(*spec.supervisor_args, "--mana-rsocket", point.mana.rsocket_sha256))
 
 
 def read_limits(caps: DeviceLimits, checks, role: Role, transport: str):
@@ -141,7 +139,7 @@ class Libfabric(Verbs):
     def local_env(self, facts: dict) -> dict[str, str]:
         return {"FI_MR_CACHE_MONITOR": facts["mr_cache_monitor"]}
 
-    def bind(self, point, host: HostFacts, role: Role, device, mana_fix) -> str | None:
+    def bind(self, point, host: HostFacts, role: Role, device) -> str | None:
         selected = device or host.libfabric_device or host.device
         if not selected and not host.devices:
             return None
@@ -149,8 +147,6 @@ class Libfabric(Verbs):
         if not isinstance(selected, str) or not selected.strip():
             raise ValueError(f"set --{role}-device or {name}'s libfabric_device; "
                              f"detected devices: {sorted(host.drivers)}")
-        if mana_fix and host.drivers.get(selected) != "mana":
-            raise ValueError(f"{name}: --mana-rearm-fix requires a MANA domain, got {selected}")
         return selected
 
     def device(self, point: BenchmarkPoint, host: HostFacts, role: Role, local: bool) -> str | None:
@@ -162,9 +158,9 @@ class Libfabric(Verbs):
     def requirements(self, point: BenchmarkPoint, host: HostFacts, role: Role, local: bool,
                      caps: DeviceLimits, checks):
         device = self.device(point, host, role, local)
-        if (device and host.drivers.get(device) == "mana" and host.ibverbs_providers == "61.0-2ubuntu3"
-                and point.flavor.completion == "fd" and host.mana_file != "libmana-2e9811b6-rdmav59.so"):
-            return ("compatibility", "MANA idle CQ rearm (youyuanwu/rust-libfabric-io#3); see --mana-rearm-fix"), []
+        if (device and host.drivers.get(device) == "mana" and host.ibverbs_providers == MANA_VERSION
+                and point.flavor.completion == "fd" and not point.mana):
+            return ("compatibility", "MANA idle CQ rearm (youyuanwu/rust-libfabric-io#3); run just deploy"), []
         info = caps.fabric
         if not info:
             return ("provider", "no verbs FI_EP_MSG provider"), []
@@ -193,9 +189,9 @@ class Libfabric(Verbs):
             regions = [FRAME] * (2 * min(depth, 8))
         return None, regions
 
-    def endpoint(self, point: BenchmarkPoint, role: Role, address: str, *, mana: ManaFix | None = None,
+    def endpoint(self, point: BenchmarkPoint, role: Role, address: str, *,
                  local_device: str | None = None, cert_dir: str = "certs") -> EndpointSpec:
-        spec = super().endpoint(point, role, address, mana=mana)
+        spec = super().endpoint(point, role, address)
         device = local_device or (point.server if role == "server" else point.client)
         if not isinstance(device, str) or not device:
             raise ValueError(f"missing {role} libfabric domain")
