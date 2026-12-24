@@ -115,7 +115,7 @@ class SSHRunnerTests(unittest.TestCase):
                    "cpu_us_per_op":10,"peak_rss_kb":1024}'
         """)
         self.measure = self.launcher("not-for-dpdk")
-        with patch.object(ssh_runner, "DPDK_SUPERVISOR", [sys.executable, "-I", str(supervisor)]):
+        with patch.object(ssh_runner, "NIC_SUPERVISOR", [sys.executable, "-I", str(supervisor)]):
             self.run_point()
         server = (self.root / "server.args").read_text()
         client = (self.root / "client.args").read_text()
@@ -159,7 +159,7 @@ class SSHRunnerTests(unittest.TestCase):
                    "total_requests":30,"errors":0,"throughput_rps":10,"latency_us":{"p50":1,"p99":2},
                    "cpu_us_per_op":10,"peak_rss_kb":1024}'
         """, "dpdk")
-        with patch.object(ssh_runner, "DPDK_SUPERVISOR", [sys.executable, "-I", str(supervisor)]):
+        with patch.object(ssh_runner, "NIC_SUPERVISOR", [sys.executable, "-I", str(supervisor)]):
             self.run_point()
         args = (self.root / "client.args").read_text().split()
         flags = dict(zip(args[::2], args[1::2], strict=True))
@@ -181,6 +181,28 @@ class SSHRunnerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "address changed"):
             self.measure(point, self.root)
         self.assertFalse((self.root / "server.args").exists())
+
+    def test_xdp_supervises_only_native_roles_and_rejects_route_drift(self):
+        _, (kernel, native) = grid.plan(cli.parser().parse_args(
+            ["collect", "--profile", "smoke", "--flavor", "xdp,xdp-both", "--rate", "500"]))
+        address = "10.0.2.4:50051"
+        for point, peer in ((kernel, "kernel"), (native, "xdp")):
+            point.update(xdp_management_ip="10.0.1.4", xdp_ip="10.0.2.4", xdp_peer="10.0.2.5",
+                         xdp_mac="00:0d:3a:01:02:03", xdp_pci="7870:00:00.0", xdp_vf="ens1d1")
+            server = ssh_runner.endpoint_command(point, "server", address, None, "info")
+            self.assertIn("--xdp", server)
+            self.assertEqual(server[-6:], ["--interface", "ens1d1", "--bind", address, "--client", peer])
+        client = ssh_runner.endpoint_command(kernel, "client", address, None, "info")
+        self.assertEqual(client[:2], ["python3", "-c"])
+        native.update(client_xdp_management_ip="10.0.1.5", client_xdp_ip="10.0.2.5", client_xdp_peer="10.0.2.4",
+                      client_xdp_mac="00:0d:3a:01:02:04", client_xdp_pci="7870:00:00.0", client_xdp_vf="ens2d1")
+        client = ssh_runner.endpoint_command(native, "client", address, None, "info")
+        self.assertEqual(client[:len(ssh_runner.NIC_SUPERVISOR)], ssh_runner.NIC_SUPERVISOR)
+        self.assertIn("--interface ens2d1 --bind 10.0.2.5 --connect " + address, " ".join(client))
+        self.assertEqual(client[-2:], ["--target-rps", "500"])
+        native["client_xdp_peer"] = "10.0.2.6"
+        with self.assertRaisesRegex(ValueError, "routes disagree"):
+            ssh_runner.endpoint_command(native, "client", address, None, "info")
 
     def test_mana_handoff_is_server_only_and_separate_from_rdma_backport(self):
         _, (point,) = grid.plan(cli.parser().parse_args(["run", "--flavor", "dpdk"]))

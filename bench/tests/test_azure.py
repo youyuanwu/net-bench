@@ -128,6 +128,40 @@ class DpdkProbeTests(unittest.TestCase):
         self.assertEqual(link.call_args_list, [call("eth1", "down"), call("ens1d1", "down"),
                                                call("eth1", "up"), call("ens1d1", "up")])
 
+    def test_xdp_restores_address_and_channels_even_on_failed_start(self):
+        device = dict(interface="eth1", vf="ens1d1", queues=2)
+        address = dict(local="10.0.2.4", metric=200, broadcast="10.0.2.255")
+        args = ["--interface", "ens1d1", "--bind", "10.0.2.4:50051"]
+        with patch.object(dpdk_probe, "dedicated_mana", return_value=nullcontext(device)), \
+                patch.object(dpdk_probe, "probe", return_value=device), \
+                patch.object(dpdk_probe, "xdp_state", return_value=(address, {"rss-indirection-table": [0, 1]})), \
+                patch.object(dpdk_probe, "xdp_rss", return_value={"rss-indirection-table": [0, 0]}), \
+                patch.object(dpdk_probe.subprocess, "check_output", return_value="[]"), \
+                patch.object(dpdk_probe.subprocess, "run") as run:
+            with self.assertRaisesRegex(OSError, "startup"), \
+                    dpdk_probe.xdp_handoff("10.0.1.4", "10.0.2.5", "mac", "pci", args):
+                raise OSError("startup failed")
+        self.assertEqual([c.args[0] for c in run.call_args_list], [
+            ["ethtool", "-X", "ens1d1", "equal", "1"],
+            ["ethtool", "-L", "ens1d1", "combined", "1"],
+            ["ip", "addr", "del", "10.0.2.4/24", "dev", "eth1"],
+            ["ip", "addr", "replace", "10.0.2.4/24", "dev", "eth1", "broadcast", "10.0.2.255", "metric", "200"],
+            ["ethtool", "-L", "ens1d1", "combined", "2"],
+            ["ethtool", "-X", "ens1d1", "default"],
+        ])
+
+    def test_xdp_refuses_existing_program_before_touching_the_vf(self):
+        device = dict(interface="eth1", vf="ens1d1", queues=2)
+        args = ["--interface", "ens1d1", "--bind", "10.0.2.4:50051"]
+        with patch.object(dpdk_probe, "dedicated_mana", return_value=nullcontext(device)), \
+                patch.object(dpdk_probe.subprocess, "check_output", side_effect=[
+                    '[{"mtu":1500,"flags":["UP"]}]', '[{"xdp":{"prog_id":123}}]']), \
+                patch.object(dpdk_probe.subprocess, "run") as run:
+            with self.assertRaisesRegex(ValueError, "XDP program"), \
+                    dpdk_probe.xdp_handoff("10.0.1.4", "10.0.2.5", "mac", "pci", args):
+                self.fail("started XDP over an existing attachment")
+            run.assert_not_called()
+
     def test_requires_distinct_interfaces_and_data_route(self):
         management_ip, data_ip = "10.0.1.4", "10.0.2.5"
         mac = "00:0d:3a:01:02:03"

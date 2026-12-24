@@ -5,7 +5,9 @@
   any_errors_fatal: true
   vars:
     endpoint: "{{ 'server' if inventory_hostname == 'vm1' else 'client' }}"
-    families: "{{ ['rdma'] if deploy_dpdk | default(false) | bool else ['rdma', 'libfabric'] }}"
+    xdp_endpoint: "{{ deploy_xdp | default(false) | bool }}"
+    nic_family: "{{ 'xdp' if xdp_endpoint else 'dpdk' }}"
+    families: "{{ ['rdma'] if xdp_endpoint or deploy_dpdk | default(false) | bool else ['rdma', 'libfabric'] }}"
   tasks:
     - name: Require dedicated data NICs before DPDK deployment
       ansible.builtin.import_tasks: probe_dpdk.yml
@@ -31,10 +33,15 @@
       become: true
       ansible.builtin.apt:
         name: "{{ ['ibverbs-providers', 'ibverbs-utils', 'iproute2', 'librdmacm1', 'openssl']
-                  + (['libfabric1', 'libfabric-bin'] if 'libfabric' in families else []) }}"
+                  + (['libfabric1', 'libfabric-bin'] if 'libfabric' in families else [])
+                  + (['ethtool', 'libelf1t64', 'zlib1g'] if xdp_endpoint else []) }}"
         state: present
         update_cache: true
         cache_valid_time: 3600
+
+    - name: Check XDP interfaces with the installed ethtool
+      ansible.builtin.import_tasks: probe_dpdk.yml
+      when: xdp_endpoint
 
     - name: Create endpoint directories
       ansible.builtin.file:
@@ -55,15 +62,14 @@
       loop: "{{ families }}"
       changed_when: false
 
-    - name: Install the privileged DPDK endpoint and supervisor outside the login directory
-      when:
-        - deploy_dpdk | default(false) | bool
-        - inventory_hostname == 'vm1' or dpdk_client | default(false) | bool
+    - name: Install the privileged NIC endpoint and supervisor outside the login directory
+      when: xdp_endpoint or (deploy_dpdk | default(false) | bool and
+            (inventory_hostname == 'vm1' or dpdk_client | default(false) | bool))
       become: true
       vars:
         libexec: /usr/local/libexec/net-bench
       block:
-        - name: Create root-owned DPDK directory
+        - name: Create root-owned endpoint directory
           ansible.builtin.file:
             path: "{{ libexec }}"
             state: directory
@@ -79,13 +85,13 @@
             group: root
             mode: '0755'
           loop:
-            - "build/target/release/dpdk-bench-{{ endpoint }}"
+            - "build/target/release/{{ nic_family }}-bench-{{ endpoint }}"
             - bench/ssh_endpoint.py
             - bench/dpdk_probe.py
 
-        - name: Check that the DPDK binary loads without opening a device
+        - name: Check that the NIC binary loads without opening a device
           ansible.builtin.command:
-            argv: ["{{ libexec }}/dpdk-bench-{{ endpoint }}", --help]
+            argv: ["{{ libexec }}/{{ nic_family }}-bench-{{ endpoint }}", --help]
           changed_when: false
 
     - name: Create the benchmark certificate and keep its private key on the server

@@ -3,9 +3,11 @@
   hosts: vm1:vm2
   gather_facts: false
   tasks:
-    - name: Validate the DPDK network
+    - name: Validate the dedicated data network
       ansible.builtin.import_tasks: probe_dpdk.yml
-      when: "'dpdk' in bench_families"
+      vars:
+        xdp_endpoint: "{{ 'xdp' in (bench_families if inventory_hostname == 'vm1' else bench_client_families) }}"
+      when: "'dpdk' in bench_families or 'xdp' in bench_families"
 
     - name: Read topology, available memory and RDMA drivers
       ansible.builtin.command:
@@ -44,8 +46,12 @@
                 facts["rdma_ip"] = os.environ["BENCH_RDMA_IP"]
             families = os.environ["BENCH_FAMILIES"].split(",")
             role = os.environ["BENCH_ROLE"]
-            if os.environ["BENCH_DPDK_PATH"]:
-                facts["dpdk"] = json.loads(os.environ["BENCH_DPDK_PATH"])
+            if os.environ["BENCH_DATA_PATH"]:
+                path = json.loads(os.environ["BENCH_DATA_PATH"])
+                if "xdp" in families:
+                    facts["xdp"] = path.copy()
+                if os.environ["BENCH_DPDK"] == "1":
+                    facts["dpdk"] = path
                 if "dpdk" in families:
                     pages = Path("/sys/kernel/mm/hugepages/hugepages-2048kB/free_hugepages")
                     version = subprocess.check_output(["pkg-config", "--modversion", "libdpdk"], text=True).strip()
@@ -55,7 +61,7 @@
                                          required_pages=int(os.environ["BENCH_DPDK_PAGES"]),
                                          free_pages=int(pages.read_text()))
             for family in families:
-                directory = Path("/usr/local/libexec/net-bench") if family == "dpdk" else Path.home() / "bin"
+                directory = Path("/usr/local/libexec/net-bench") if family in ("dpdk", "xdp") else Path.home() / "bin"
                 binary = directory / f"{family}-bench-{role}"
                 facts["sha256"][binary.name] = hashlib.sha256(binary.read_bytes()).hexdigest()
             fix = os.environ["BENCH_MANA_FIX"] == "1"
@@ -96,7 +102,8 @@
             print(json.dumps(facts))
       environment:
         BENCH_FAMILIES: "{{ (bench_families if inventory_hostname == 'vm1' else bench_client_families) | join(',') }}"
-        BENCH_DPDK_PATH: "{{ dpdk_path.stdout | default('') }}"
+        BENCH_DATA_PATH: "{{ dpdk_path.stdout | default('') }}"
+        BENCH_DPDK: "{{ ('dpdk' in bench_families) | ternary('1', '0') }}"
         BENCH_DPDK_PAGES: "{{ dpdk_hugepages | default(1024) }}"
         BENCH_ROLE: "{{ 'server' if inventory_hostname == 'vm1' else 'client' }}"
         BENCH_ADDRESS: "{{ data_ip | default(rdma_ip | default(ansible_host)) }}"

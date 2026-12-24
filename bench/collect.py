@@ -21,7 +21,7 @@ TARGET = ROOT / "build/target"
 
 
 def build(families):
-    for repo in (ROOT / "rdma-io", ROOT / "libfabric-io", ROOT / "dpdk-net"):
+    for repo in (ROOT / "rdma-io", ROOT / "libfabric-io", ROOT / "dpdk-net", ROOT / "xdp-net"):
         if not (repo / "Cargo.toml").is_file():
             raise ValueError(f"missing {repo.name}; run git submodule update --init --recursive")
     hashes = {}
@@ -118,15 +118,19 @@ def prepare(args, settings, points):
     else:
         client_families = sorted({grid.binary_family(p, "client") for p in points})
         hosts = ssh_runner.discover(args.inventory, families, client_families, args.mana_rearm_fix, rdma)
-        if "dpdk" in families:
-            for point in points:
-                for role, host, prefix in (("server", "vm1", "dpdk_"), ("client", "vm2", "client_dpdk_")):
-                    if grid.binary_family(point, role) != "dpdk":
-                        continue
-                    device = hosts[host]["dpdk"]
-                    for key in ("pci", "mac", "pmd", "peer", "management_ip", "gateway", "ip"):
-                        point[prefix + key] = device[key]
+        for point in points:
+            for role, host in (("server", "vm1"), ("client", "vm2")):
+                family = grid.binary_family(point, role)
+                if family not in grid.NIC_BACKENDS:
+                    continue
+                device = hosts[host][family]
+                prefix = ("" if role == "server" else "client_") + family + "_"
+                for key in ("pci", "mac", "pmd", "peer", "management_ip", "gateway", "ip"):
+                    point[prefix + key] = device[key]
+                if family == "dpdk":
                     point[prefix + "cores"] = ",".join(map(str, device["cpus"][:point["threads"]]))
+                else:
+                    point[prefix + "vf"] = device["vf"]
         if "libfabric" in families:
             devices = ssh_runner.devices(vars(args), hosts)
             for point in points:
@@ -139,8 +143,9 @@ def prepare(args, settings, points):
 def execute(args, settings, points):
     revisions = {"net-bench": revision(ROOT), "rdma-io": revision(ROOT / "rdma-io"),
                  "libfabric-io": revision(ROOT / "libfabric-io")}
-    if any(p["backend"] == "dpdk" for p in points):
-        revisions["dpdk-net"] = revision(ROOT / "dpdk-net")
+    for backend in sorted(grid.NIC_BACKENDS):
+        if any(p["backend"] == backend for p in points):
+            revisions[f"{backend}-net"] = revision(ROOT / f"{backend}-net")
     hosts, points, excluded = prepare(args, settings, points)
     if not args.local and hosts["vm1"].get("rdma_ip"):
         settings["split_networks"] = True

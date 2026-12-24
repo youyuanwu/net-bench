@@ -32,7 +32,7 @@ def termination_notice():
 
 def check_interrupted(fd):
     if fd is not None and select.select([fd], [], [], 0)[0]:
-        sys.exit("DPDK supervisor interrupted")
+        sys.exit("NIC supervisor interrupted")
 
 
 def main():
@@ -40,15 +40,20 @@ def main():
     rust_log = "info"
     if args[:1] == ["--rust-log"]:
         _, rust_log, *args = args
-    dpdk = args[:1] == ["--dpdk"]
+    nic = args[:1] in (["--dpdk"], ["--xdp"])
     handoff = nullcontext()
     notice = nullcontext()
-    if dpdk:
+    if nic:
+        family = args.pop(0)[2:]
         if role not in ("server", "client") or sys.argv[0] == "-c":
-            sys.exit("DPDK requires the installed endpoint supervisor")
-        args.pop(0)
-        if args[:1] == ["--mana-handoff"]:
-            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            sys.exit(f"{family.upper()} requires the installed endpoint supervisor")
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        if family == "xdp":
+            from dpdk_probe import xdp_handoff
+            management_ip, peer, mac, pci, *args = args
+            handoff = xdp_handoff(management_ip, peer, mac, pci, args)
+            notice = termination_notice()
+        elif args[:1] == ["--mana-handoff"]:
             from dpdk_probe import mana_handoff
             _, management_ip, peer, *args = args
             handoff = mana_handoff(management_ip, peer, args)
@@ -60,7 +65,7 @@ def main():
             sys.exit("MANA provider changed after discovery")
         # libibverbs appends its own private ABI suffix to absolute driver names.
         os.environ["RDMAV_DRIVERS"] = str(provider).removesuffix("-rdmav59.so")
-    fabric = not dpdk and args[:1] == ["--libfabric"]
+    fabric = not nic and args[:1] == ["--libfabric"]
     if fabric:
         args.pop(0)
         os.environ.setdefault("FI_MR_CACHE_MONITOR", "disabled")
@@ -73,8 +78,8 @@ def main():
     resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
     os.environ.update(RUST_LOG=rust_log, RUST_BACKTRACE="1")
     os.chdir(Path.home())
-    if dpdk:
-        cmd = [Path(__file__).with_name(f"dpdk-bench-{role}"), *args]
+    if nic:
+        cmd = [Path(__file__).with_name(f"{family}-bench-{role}"), *args]
     else:
         prefix = "libfabric-bench" if fabric else "rdma-bench"
         cmd = [f"bin/{prefix}-{role}", *args]
@@ -83,12 +88,12 @@ def main():
             check_interrupted(interrupted)
             if guid:
                 cmd.extend(["--vmbus", guid])
-            status = supervise(cmd, role, timeout, dpdk, fabric, interrupted)
+            status = supervise(cmd, role, timeout, nic, fabric, interrupted)
         check_interrupted(interrupted)
     sys.exit(status)
 
 
-def supervise(cmd, role, timeout, dpdk, fabric, interrupted=None):
+def supervise(cmd, role, timeout, nic, fabric, interrupted=None):
     with subprocess.Popen(cmd, stdin=subprocess.DEVNULL) as child:
         try:
             # Wait for child exit or controller EOF without polling during measurement.
@@ -98,7 +103,7 @@ def supervise(cmd, role, timeout, dpdk, fabric, interrupted=None):
                     sources.append(interrupted)
                 readable, _, _ = select.select(sources, [], [], timeout)
             if interrupted in readable:
-                sys.exit("DPDK supervisor interrupted")
+                sys.exit("NIC supervisor interrupted")
             if not readable:
                 sys.exit(f"{role} timed out")
             # Libfabric servers exit after their fixed connection cohort drains.
@@ -115,7 +120,7 @@ def supervise(cmd, role, timeout, dpdk, fabric, interrupted=None):
             if child.poll() is None:
                 child.terminate()
                 try:
-                    child.wait(timeout=15 if dpdk else 10)
+                    child.wait(timeout=15 if nic else 10)
                 except subprocess.TimeoutExpired:
                     child.kill()
                     sys.exit(f"{role} shutdown timed out")

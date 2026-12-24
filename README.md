@@ -3,7 +3,7 @@
 Compare network transports under the same load. Pick a **flavor** rather than
 combining backend, provider, polling and threading flags. The collector owns
 planning, execution and reports. The [Rust workspace](Cargo.toml) owns all
-three endpoint pairs.
+four endpoint pairs.
 
 See [benchmark results and methodology](docs/bench/README.md) for the
 historical Azure MANA and local RXE studies, how to read their tables,
@@ -28,7 +28,8 @@ just bench report build/bench/<collection>
 
 Without `just`, use `python3 bench/cli.py` in place of `just bench`.
 `just build` builds the RDMA and libfabric pairs under `build/target/release`
-from the root [Cargo.lock](Cargo.lock). `just build-dpdk` builds the DPDK pair.
+from the root [Cargo.lock](Cargo.lock). `just build-dpdk` and `just build-xdp`
+build the DPDK and AF_XDP pairs respectively.
 Local collection builds only the required pairs.
 `just test` runs the offline tests, including SSH supervisor process tests.
 
@@ -38,13 +39,12 @@ Local builds with rustup and CI use the Rust version pinned in
 [rust-toolchain.toml](rust-toolchain.toml).
 
 [CI](.github/workflows/ci.yml) builds the entire workspace in release mode on
-Ubuntu 26.04, runs Clippy with warnings denied, and runs the DPDK virtual-ring
-echo tests and a one-second TCP loopback smoke test. These tests require no
+Ubuntu 26.04, runs Clippy with warnings denied, and runs shared echo, DPDK
+virtual-ring and XDP tests plus a one-second TCP loopback smoke test. These tests require no
 physical NIC or hugepages.
 
-Run `just init` to initialize all three submodules for Cargo dependency
-resolution. Full workspace builds and tests require the [DPDK SDK](#dpdk-tcp-echo).
-Without it, build the RDMA or libfabric package individually.
+Run `just init` to initialize all submodules. Full workspace builds and tests
+require the [DPDK SDK](#dpdk-tcp-echo) and [XDP build tools](#xdp-tcp-echo).
 For benchmark measurements, build one package at a time to avoid enabling the
 other backend's dependency features. Only the selected backend needs its native
 development libraries.
@@ -53,6 +53,7 @@ development libraries.
 cargo build --locked --release -j 2 -p rdma-io-bench
 cargo build --locked --release -j 2 -p libfabric-io-bench
 cargo build --locked --release -j 2 -p dpdk-net-bench
+cargo build --locked --release -j 2 -p xdp-net-bench
 cargo test --locked --release -j 2 --workspace
 ```
 
@@ -62,6 +63,8 @@ cargo test --locked --release -j 2 --workspace
   for verbs echo. It owns the LocalSet and shared Tokio driver lifetimes.
 - [dpdk-bench](crates/dpdk-bench) builds `dpdk-bench-{client,server}` for
   raw TCP echo. Use either the kernel or the DPDK client with the same server.
+- [xdp-bench](crates/xdp-bench) builds `xdp-bench-{client,server}` for
+  AF_XDP TCP echo with a kernel or XDP client.
 - [bench-common](crates/bench-common) shares the stream echo loop, request
   schedule, histogram, client CPU/RSS sampler and measurement fields.
 
@@ -108,6 +111,9 @@ clients require NetVSC/MANA on DPDK 25.11.3. All DPDK flavors require
 On Azure MANA use `dpdk` or `dpdk-both` with a power-of-two `--threads` count.
 Only one and two queues have been verified on hardware.
 See [DPDK driver limitations](docs/dpdk.md).
+
+For [remote AF_XDP TCP echo](#xdp-tcp-echo), use `xdp` for a kernel TCP
+client or `xdp-both` for XDP on both hosts. Both require `--threads 1`.
 
 Libfabric verbs supports echo only:
 
@@ -283,7 +289,7 @@ Collections apply the same checks automatically. The planner checks both
 endpoints for active devices, QP and CQ capacity, READ support, registered
 memory and memlock limits, and requested libfabric capabilities. Local
 endpoints share NIC resources but have separate process memlock limits.
-TCP and DPDK plans do not probe RDMA limits unless an RDMA flavor is also
+TCP, DPDK and XDP plans do not probe RDMA limits unless an RDMA flavor is also
 selected. For DPDK, discovery verifies both data routes and each DPDK endpoint's
 VF, DPDK version and hugepage mount. Insufficient queues, physical cores or free
 hugepages exclude DPDK points without dropping matching TCP controls.
@@ -340,7 +346,7 @@ direct SSH supervisors cancel on stdin EOF.
 Without `--local`, collection uses prepared Linux hosts `vm1` (server) and
 `vm2` (client). Provide an Ansible inventory, noninteractive OpenSSH,
 Python 3.10+ and Linux `pidfd_open` on the hosts. The controller needs
-`ansible-core`. Set `ansible_host` for SSH, `data_ip` for TCP and DPDK,
+`ansible-core`. Set `ansible_host` for SSH, `data_ip` for TCP, DPDK and XDP,
 and `rdma_ip` for RDMA, libfabric and rsocket. With just one private address
 all flavors use it; with neither the runner uses `ansible_host`. Allow
 port 50051 between the hosts. Reports distinguish different server addresses,
@@ -375,7 +381,7 @@ change the profile of an existing deployment.
 |---|---:|---|---|
 | `rdma` | 1 | Primary private IP | Primary NIC |
 | `dpdk` | 2 | Private secondary NIC | Disabled |
-| `combined` | 2 | Primary private IP for RDMA; secondary for TCP/DPDK | Primary NIC |
+| `combined` | 2 | Primary private IP for RDMA; secondary for TCP/DPDK/XDP | Primary NIC |
 
 Both dual-NIC profiles require VM sizes supporting two accelerated NICs.
 `combined` also requires Guest RDMA support. The primary NIC carries SSH on
@@ -467,6 +473,39 @@ and leaves kernel drivers bound. `just prepare-dpdk` prepares only `vm1`;
 gets DPDK 25.11 and a reservation of 1024 free 2 MiB hugepages by default
 (2 GiB **per VM**; set `dpdk_hugepages` in inventory to adjust). Rerun after
 reboot. Preparation does not start a poll mode driver.
+
+### XDP TCP echo
+
+Use a dedicated Azure MANA pair with a `dpdk` or `combined` inventory.
+No DPDK preparation, hugepages or driver rebinding is required. On the Linux
+controller install `build-essential`, `pkg-config`, `clang`, `libclang-dev`,
+`m4`, `libelf-dev`, `zlib1g-dev` and the [RDMA build dependencies](rdma-io/README.md)
+for the kernel TCP controls. Deployment installs the controller-built
+XDP binaries and supervisor in `/usr/local/libexec/net-bench`. Both hosts
+need noninteractive sudo for the installed supervisor.
+
+```sh
+just deploy-xdp
+just bench collect --profile smoke --flavor tcp,xdp,xdp-both --preflight
+just bench run --flavor xdp
+just bench collect --profile smoke --flavor tcp,xdp,xdp-both \
+    --connections 16 --in-flight 4 --threads 1
+```
+
+The [XDP stack](xdp-net/README.md) uses native driver attachment (no generic
+fallback), AF_XDP **copy mode**, busy polling and 64 KiB TCP buffers.
+`xdp-both` shares the DPDK client's measurement and pacing code. The server
+reserves eight of the reactor's 128 sockets for listeners, so preflight
+excludes loads above 120 connections. Multi-queue XDP is not yet qualified.
+
+**The secondary NIC is unavailable to Linux during each XDP sample.** Use a
+dedicated, up, MTU 1500 NetVSC/MANA pair with a single permanent IPv4 `/24`
+on the synthetic interface, default round-robin VF RSS and no XDP program.
+The supervisor checks the management and data routes, MAC, PCI and VF identity
+under the same lock as DPDK. It limits the data VF to one combined channel
+because MANA can reset RSS on native attachment, then removes the data address
+from Linux. On exit it restores the address, channel count and RSS, checks the
+peer route and verifies XDP detached. A failed restoration invalidates the run.
 
 ### DPDK TCP echo
 
