@@ -44,6 +44,13 @@ def fabric_problem(point, info):
 
 
 def endpoint_problem(point, host, client, local):
+    if point["backend"] == "xdp":
+        # xdp-net reserves a replacement listener before returning each accepted socket.
+        if not client and point["connections"] > 128 - 8:
+            return "capacity", "XDP supports 120 connections per queue (128 sockets minus 8 listeners)"
+        if (not client or grid.binary_family(point, "client") == "xdp") and host["xdp"]["pmd"] != "mana":
+            return "compatibility", "Native XDP currently requires a dedicated MANA VF"
+        return None
     if point["backend"] == "dpdk":
         if client and grid.binary_family(point, "client") != "dpdk":
             return None

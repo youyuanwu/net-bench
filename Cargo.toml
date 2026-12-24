@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/bench-common", "crates/rdma-bench", "crates/libfabric-bench", "crates/dpdk-bench"]
+members = ["crates/bench-common", "crates/rdma-bench", "crates/libfabric-bench", "crates/dpdk-bench", "crates/xdp-bench"]
 exclude = ["rdma-io", "libfabric-io", "dpdk-net", "xdp-net"]
 
 [workspace.package]
@@ -10,6 +10,7 @@ repository = "https://github.com/youyuanwu/net-bench"
 publish = false
 
 [workspace.dependencies]
+anyhow = "1"
 bench-common = { path = "crates/bench-common" }
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
@@ -39,3 +40,4 @@ tonic-prost-build = "0.14"
 tonic-tls = { version = "0.7", features = ["openssl"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+xdp-net = { path = "xdp-net/crates/xdp-net", features = ["tokio"] }

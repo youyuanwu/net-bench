@@ -19,8 +19,11 @@ class Flavor:
 
 PRIMARY = ("tcp", "rdma", "fabric", "rsocket")
 RDMA_BACKENDS = {"rdma", "libfabric", "rsocket"}
+NIC_BACKENDS = {"dpdk", "xdp"}
 FLAVORS = {
     "tcp": Flavor("tcp", "tcp", None),
+    "xdp": Flavor("xdp", "tcp", "busy", "local"),
+    "xdp-both": Flavor("xdp", "tcp", "busy", "local"),
     "dpdk": Flavor("dpdk", "tcp", "busy", "lcore"),
     "dpdk-both": Flavor("dpdk", "tcp", "busy", "lcore"),
     "dpdk-interrupt": Flavor("dpdk", "tcp", "interrupt", "lcore"),
@@ -143,7 +146,7 @@ def plan(args):
                 raise ValueError("dpdk-both requires --threads to be a power of two")
             if flavor.threading == "local" and args.threads != 1:
                 raise ValueError(f"{name} requires --threads 1")
-            if flavor.backend == "dpdk" and args.local:
+            if flavor.backend in NIC_BACKENDS and args.local:
                 raise ValueError(f"{name} requires two hosts with dedicated data NICs")
             modes = TCP_MODES if flavor.transport == "tcp" else STREAM_MODES
             point = dict(flavor=name, workload=workload, backend=flavor.backend,
@@ -153,8 +156,10 @@ def plan(args):
                          warmup=settings["warmup"], duration=settings["duration"])
             if rate is not None:
                 point["target_rps"] = rate
-            if flavor.backend == "dpdk":
+            if flavor.backend in NIC_BACKENDS:
                 point["poll_mode"] = flavor.completion
+                if flavor.backend == "xdp":
+                    point.update(xdp_mode="native", xdp_io="copy")
             elif flavor.completion:
                 point["completion_mode"] = flavor.completion
             if flavor.backend == "rdma":
@@ -241,7 +246,7 @@ def client_timeout(point):
 
 
 def binary_family(point, role="server"):
-    if point["backend"] == "dpdk" and (role == "server" or point["flavor"] == "dpdk-both"):
-        return "dpdk"
+    if point["backend"] in NIC_BACKENDS and (role == "server" or point["flavor"].endswith("-both")):
+        return point["backend"]
     # TCP and rsocket use the native benchmark crate, not the RDMA stream API.
     return "libfabric" if point["backend"] == "libfabric" else "rdma"

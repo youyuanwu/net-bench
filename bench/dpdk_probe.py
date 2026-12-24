@@ -58,8 +58,10 @@ def probe(mode, management_ip, data_ip, data_mac, peer):
     name = data_interface(interfaces, route, management_ip, data_ip, data_mac)
     facts = dict(interface=name, ip=data_ip, mac=data_mac, gateway=str(network[1]),
                  management_ip=management_ip, peer=peer)
-    if mode == "device":
+    if mode in ("device", "xdp"):
         facts.update(dpdk_device(Path("/sys/class/net") / name))
+        if mode == "xdp" and facts["pmd"] == "mana":
+            xdp_state(facts)
     elif mode != "route":
         raise ValueError(f"unexpected DPDK probe mode: {mode}")
     return facts
@@ -120,16 +122,12 @@ def netvsc_channel(interface):
 
 
 @contextmanager
-def mana_handoff(management_ip, peer, args):
-    options = dict(zip(args[::2], args[1::2], strict=True))
-    data_ip = options["--bind"].split(":")[0]
-    if "--connect" in options and options["--connect"].split(":")[0] != peer:
-        raise ValueError("DPDK client destination does not match the verified peer")
+def dedicated_mana(management_ip, peer, data_ip, mac, pci):
     with open("/run/net-bench-mana.lock", "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        device = probe("device", management_ip, data_ip, options["--mac"], peer)
+        device = probe("device", management_ip, data_ip, mac, peer)
         interface, vf = device["interface"], device["vf"]
-        if device["pmd"] != "mana" or device["pci"] != options["--pci"] or interface == vf:
+        if device["pmd"] != "mana" or device["pci"] != pci or interface == vf:
             raise ValueError("expected a matching MANA VF under the dedicated data NIC")
         defaults = json.loads(subprocess.check_output(["ip", "-j", "-4", "route", "show", "default"], timeout=5))
         if not defaults or any(r.get("dev") in (interface, vf) for r in defaults):
@@ -137,6 +135,17 @@ def mana_handoff(management_ip, peer, args):
         for name in (interface, vf):
             if not int((Path("/sys/class/net") / name / "flags").read_text(), 16) & 1:
                 raise ValueError(f"{name} is not administratively up")
+        yield device
+
+
+@contextmanager
+def mana_handoff(management_ip, peer, args):
+    options = dict(zip(args[::2], args[1::2], strict=True))
+    data_ip = options["--bind"].split(":")[0]
+    if "--connect" in options and options["--connect"].split(":")[0] != peer:
+        raise ValueError("DPDK client destination does not match the verified peer")
+    with dedicated_mana(management_ip, peer, data_ip, options["--mac"], options["--pci"]) as device:
+        interface, vf = device["interface"], device["vf"]
         # MANA shares a PCI function between ports. Release only the data
         # vPort, never unbind the PCI driver or touch the management link.
         try:
@@ -146,6 +155,76 @@ def mana_handoff(management_ip, peer, args):
                 yield guid
         finally:
             restore(interface, vf, peer, data_ip)
+
+
+def xdp_rss(vf):
+    rss, = json.loads(subprocess.check_output(["ethtool", "-j", "-x", vf], timeout=5))
+    return rss
+
+
+def xdp_state(device):
+    interface, vf = device["interface"], device["vf"]
+    for name in (interface, vf):
+        info, = json.loads(subprocess.check_output(["ip", "-j", "-d", "link", "show", "dev", name], timeout=5))
+        if "xdp" in info or info["mtu"] != 1500 or "UP" not in info["flags"]:
+            raise ValueError(f"{name}: require an up, MTU 1500 interface without an XDP program")
+        if name == vf and info.get("master") != interface:
+            raise ValueError(f"{vf}: expected a VF of {interface}")
+    addresses = json.loads(subprocess.check_output(["ip", "-j", "-4", "addr", "show"], timeout=5))
+    ips = [a for nic in addresses if nic["ifname"] in (interface, vf) for a in nic["addr_info"]]
+    if (len(ips) != 1 or ips[0]["local"] != device["ip"] or ips[0]["prefixlen"] != 24
+            or ips[0]["valid_life_time"] != 0xffffffff or ips[0]["preferred_life_time"] != 0xffffffff
+            or ips[0].get("label") != interface or ips[0].get("noprefixroute")):
+        raise ValueError(f"{interface}: expected one permanent data IPv4 /24")
+    rss = xdp_rss(vf)
+    table = rss["rss-indirection-table"]
+    if not table or any(q != i % device["queues"] for i, q in enumerate(table)):
+        raise ValueError(f"{vf}: cannot safely restore non-round-robin RSS")
+    return ips[0], rss
+
+
+@contextmanager
+def xdp_handoff(management_ip, peer, mac, pci, args):
+    options = dict(zip(args[::2], args[1::2], strict=True))
+    data_ip = options["--bind"].split(":")[0]
+    if "--connect" in options and options["--connect"].split(":")[0] != peer:
+        raise ValueError("XDP client destination does not match the verified peer")
+    with dedicated_mana(management_ip, peer, data_ip, mac, pci) as device:
+        interface, vf = device["interface"], device["vf"]
+        if options["--interface"] != vf:
+            raise ValueError("XDP VF changed after discovery")
+        address, rss = xdp_state(device)
+        cidr = f"{data_ip}/24"
+        restore_ip = ["ip", "addr", "replace", cidr, "dev", interface]
+        for key in ("broadcast", "metric"):
+            if key in address:
+                restore_ip.extend([key, str(address[key])])
+        # MANA resets its RSS table on native XDP attachment. Limit the
+        # dedicated VF's channels instead of programming a temporary table.
+        try:
+            if device["queues"] > 1:
+                # Linux rejects shrinking below a configured RSS table's highest queue.
+                subprocess.run(["ethtool", "-X", vf, "equal", "1"], check=True, timeout=5)
+                subprocess.run(["ethtool", "-L", vf, "combined", "1"], check=True, timeout=10)
+                if set(xdp_rss(vf)["rss-indirection-table"]) != {0}:
+                    raise RuntimeError(f"{vf}: failed to limit RSS to queue zero")
+            try:
+                subprocess.run(["ip", "addr", "del", cidr, "dev", interface], check=True, timeout=5)
+                if json.loads(subprocess.check_output(["ip", "-j", "-4", "addr", "show", "to",
+                                                       f"{data_ip}/32"], timeout=5)):
+                    raise RuntimeError(f"{data_ip} is still owned by Linux")
+                yield
+            finally:
+                subprocess.run(restore_ip, check=True, timeout=5)
+        finally:
+            if device["queues"] > 1:
+                try:
+                    subprocess.run(["ethtool", "-L", vf, "combined", str(device["queues"])], check=True, timeout=10)
+                finally:
+                    subprocess.run(["ethtool", "-X", vf, "default"], check=True, timeout=5)
+            recovered = probe("device", management_ip, data_ip, mac, peer)
+            if recovered != device or xdp_state(recovered) != (address, rss):
+                raise RuntimeError(f"{interface}: XDP data path was not restored")
 
 
 if __name__ == "__main__":

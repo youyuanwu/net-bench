@@ -110,6 +110,9 @@ class FlavorTests(unittest.TestCase):
                             ["--workload", "http1", "--flavor", "dpdk"],
                             ["--flavor", "dpdk-both", "--threads", "3"],
                             ["--flavor", "dpdk-both", "--local"],
+                            ["--flavor", "xdp", "--local"],
+                            ["--flavor", "xdp-both", "--threads", "2"],
+                            ["--flavor", "xdp", "--workload", "http1"],
                             ["--local", "--flavor", "dpdk-interrupt"],
                             ["--mana-rearm-fix", "--flavor", "tcp,dpdk"],
                             ["--workload", "http1", "--flavor", "rdma-busy"],
@@ -384,6 +387,26 @@ class TwoStageTests(unittest.TestCase):
 
 
 class PreflightTests(unittest.TestCase):
+    def test_xdp_roles_and_socket_budget_preserve_tcp_controls(self):
+        args = cli.parser().parse_args(["collect", "--profile", "smoke", "--flavor", "tcp,xdp,xdp-both",
+                                        "--connections", "120,121"])
+        settings, points = grid.plan(args)
+        server = dict(vf="ens1d1", pci="7870:00:00.0", ip="10.0.2.4", mac="00:0d:3a:01:02:03",
+                      gateway="10.0.2.1", management_ip="10.0.1.4", peer="10.0.2.5", pmd="mana")
+        client = dict(server, vf="ens2d1", ip=server["peer"], peer=server["ip"], management_ip="10.0.1.5")
+        hosts = {"vm1": {"xdp": server}, "vm2": {"xdp": client}}
+        with patch.object(collect.ssh_runner, "discover", return_value=hosts) as discover:
+            _, eligible, excluded = collect.prepare(args, settings, points)
+        discover.assert_called_once_with(args.inventory, ["rdma", "xdp"], ["rdma", "xdp"], False, False)
+        self.assertEqual([p["flavor"] for p in eligible], ["tcp", "xdp", "xdp-both", "tcp"])
+        self.assertEqual([s["kind"] for s in excluded], ["capacity", "capacity"])
+        self.assertNotIn("client_xdp_vf", eligible[1])
+        self.assertEqual(eligible[2]["client_xdp_vf"], client["vf"])
+        with patch.dict(client, pmd="mlx5"):
+            allowed, (skip,) = preflight.partition(eligible, hosts, False)
+            self.assertEqual(skip["role"], "client")
+            self.assertEqual([p["flavor"] for p in allowed], ["tcp", "xdp", "tcp"])
+
     def test_dpdk_only_probes_data_nics_and_excludes_insufficient_server_capacity(self):
         args = cli.parser().parse_args(["collect", "--profile", "smoke", "--threads", "2",
                                         "--flavor", "tcp,dpdk,dpdk-interrupt,dpdk-adaptive"])

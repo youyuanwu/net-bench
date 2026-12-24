@@ -25,8 +25,8 @@ def read_sample(path, point, *, archived=True):
                     target_rps=point.get("target_rps"))
     if archived:
         expected.update(point)
-    elif point["flavor"] == "dpdk-both":
-        expected["flavor"] = "dpdk-both"
+    elif point["flavor"] in ("dpdk-both", "xdp-both"):
+        expected["flavor"] = point["flavor"]
     elif point["backend"] == "libfabric":
         expected.update(backend="libfabric", threading=point["threading"])
     for key in ("backend", "threading", "provider", "flavor", "workload"):
@@ -230,7 +230,7 @@ def comparison_input(directory):
         host = env if runner == "local" else env.get(name)
         if not isinstance(host, dict) or not isinstance(host.get("sha256"), dict):
             raise ValueError(f"{directory}: missing {role} environment or hashes")
-        for family in ("rdma", "libfabric", "dpdk"):
+        for family in ("rdma", "libfabric", "dpdk", "xdp"):
             binary = f"{family}-bench-{role}"
             digest = host["sha256"].pop(binary, None)
             if family in families and not digest:
@@ -324,9 +324,12 @@ def generate(directory):
     if any(p["backend"] == "dpdk" for p in points):
         lines.extend(["", "DPDK flavors use a DPDK TCP server. `dpdk-both` also uses DPDK on the client; "
                       "other DPDK flavors use the kernel TCP client. Each DPDK worker owns one hardware queue."])
+    if any(p["backend"] == "xdp" for p in points):
+        lines.extend(["", "XDP uses native attachment, AF_XDP copy mode and one busy-polling queue. "
+                      "`xdp` uses the kernel TCP client; `xdp-both` uses AF_XDP on both hosts."])
     if settings.get("split_networks"):
         lines.extend(["", "The server inventory specifies different addresses for RDMA, libfabric "
-                      "and rsocket (`rdma_ip`) versus TCP and DPDK (`data_ip`)."])
+                      "and rsocket (`rdma_ip`) versus TCP, DPDK and XDP (`data_ip`)."])
     if settings.get("mana_rearm_fix") and any(p["backend"] in grid.RDMA_BACKENDS for p in points):
         lines.extend(["", "RDMA endpoints used the private MANA CQ rearm backport "
                       "(`2e9811b6`), not the system provider."])

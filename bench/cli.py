@@ -116,7 +116,7 @@ def main(argv=None):
             if args.mana_rearm_fix:
                 print("MANA: private CQ rearm backport (2e9811b6) for RDMA endpoints")
             fields = ("flavor", "workload", "payload", "connections", "in_flight", "threads", "target_rps",
-                      "poll_mode", "dpdk_cores", "client_dpdk_cores")
+                      "poll_mode", "dpdk_cores", "client_dpdk_cores", "xdp_mode", "xdp_io", "xdp_vf", "client_xdp_vf")
             if args.native_ring_sizing == "adaptive":
                 fields += ("ring_max_msg", "ring_queue_depth")
             for p in points:

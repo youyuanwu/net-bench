@@ -1,29 +1,16 @@
-use bench_common::echo::{merge_connections, stream_client_conn};
-use bench_common::load::per_conn_rate;
-use bench_common::{Measurement, histogram, spawn_resource_sampler};
-use clap::{Parser, ValueEnum};
+use bench_common::echo::client::{Group, Load, Report, Sample};
+use clap::Parser;
 use dpdk_net::api::Errno;
 use dpdk_net::api::rte::eth::{EthDev, RSS_KEY_40, rss_hf};
 use dpdk_net::runtime::{ReactorHandle, RssProfile, RssSnapshot};
 use dpdk_net::socket::TcpStream;
 use dpdk_net_bench::{DeviceArgs, check_vf};
 use dpdk_net_util::{ArpQueue, DpdkApp};
-use hdrhistogram::Histogram;
-use serde::Serialize;
 use std::ffi::CStr;
-use std::net::{Ipv4Addr, SocketAddrV4};
-use std::num::{NonZeroU64, NonZeroUsize};
-use std::sync::{Arc, OnceLock, mpsc};
-use std::time::{Duration, Instant};
-use tokio::sync::Barrier;
-use tokio::task::JoinSet;
+use std::net::Ipv4Addr;
+use std::sync::{Arc, mpsc};
+use std::time::Duration;
 use tokio_util::compat::FuturesAsyncReadCompatExt;
-
-#[derive(Clone, Copy, ValueEnum)]
-enum Report {
-    Text,
-    Json,
-}
 
 #[derive(Parser)]
 #[command(about = "DPDK TCP echo client for a dedicated Azure data NIC")]
@@ -39,65 +26,9 @@ struct Args {
     report: Report,
 }
 
-#[derive(clap::Args)]
-struct Load {
-    #[arg(long)]
-    connect: SocketAddrV4,
-    #[arg(long)]
-    connections: NonZeroUsize,
-    #[arg(long)]
-    in_flight: NonZeroUsize,
-    #[arg(long)]
-    payload: NonZeroUsize,
-    #[arg(long)]
-    warmup: u64,
-    #[arg(long)]
-    duration: NonZeroU64,
-    #[arg(long)]
-    target_rps: Option<NonZeroU64>,
-}
-
-#[derive(Serialize)]
-struct ResultRow {
-    mode: &'static str,
-    transport: &'static str,
-    flavor: &'static str,
-    connections: usize,
-    threads: usize,
-    in_flight: usize,
-    #[serde(flatten)]
-    measurement: Measurement,
-}
-
-struct Group {
-    load: Load,
-    workers: usize,
-    ready: Barrier,
-    start: OnceLock<Instant>,
-}
-
-impl Group {
-    fn new(load: Load, workers: usize) -> Self {
-        Self {
-            load,
-            workers,
-            ready: Barrier::new(workers),
-            start: OnceLock::new(),
-        }
-    }
-}
-
-struct Sample {
-    hist: Histogram<u64>,
-    resources: Option<(f64, u64)>,
-}
-
 async fn measure(handle: &ReactorHandle, group: &Group, queue: u16) -> dpdk_net::Result<Sample> {
     let load = &group.load;
-    let connections = load.connections.get();
-    let depth = load.in_flight.get();
-    let count =
-        connections / group.workers + usize::from(usize::from(queue) < connections % group.workers);
+    let count = group.connections(queue.into());
     let mut streams = Vec::with_capacity(count);
     for _ in 0..count {
         let stream = TcpStream::connect(
@@ -114,64 +45,8 @@ async fn measure(handle: &ReactorHandle, group: &Group, queue: u16) -> dpdk_net:
         stream.set_nodelay(true)?;
         streams.push(stream.compat());
     }
-    let payload: Arc<[u8]> = vec![b'x'; load.payload.get()].into();
-    let target = load.target_rps.map(NonZeroU64::get);
-    let rate = per_conn_rate(target, connections);
     eprintln!("DPDK client ready: queue_id={queue} connections={count}");
-    group.ready.wait().await;
-    let start = *group
-        .start
-        .get_or_init(|| Instant::now() + Duration::from_secs(load.warmup));
-    let end = start + Duration::from_secs(load.duration.get());
-    // The sampler measures the entire process, not the calling worker.
-    let sampler = (queue == 0).then(|| spawn_resource_sampler(start, end));
-    let mut tasks = JoinSet::new();
-    for stream in streams {
-        tasks.spawn_local(stream_client_conn(
-            stream,
-            payload.clone(),
-            depth,
-            start,
-            end,
-            rate,
-        ));
-    }
-    let hist = merge_connections(tasks).await?;
-    let resources = match sampler {
-        Some(sampler) => Some(sampler.await??),
-        None => None,
-    };
-    group.ready.wait().await;
-    Ok(Sample { hist, resources })
-}
-
-fn combine(group: &Group, samples: mpsc::Receiver<Sample>) -> dpdk_net::Result<ResultRow> {
-    let load = &group.load;
-    let mut hist = histogram();
-    let mut resources = None;
-    for _ in 0..group.workers {
-        let sample = samples.recv()?;
-        hist.add(&sample.hist)?;
-        if sample.resources.is_some() {
-            resources = sample.resources;
-        }
-    }
-    Ok(ResultRow {
-        mode: "echo",
-        transport: "tcp",
-        flavor: "dpdk-both",
-        connections: load.connections.get(),
-        threads: group.workers,
-        in_flight: load.in_flight.get(),
-        measurement: Measurement::from_histogram(
-            &hist,
-            load.duration.get(),
-            load.payload.get(),
-            0,
-            load.target_rps.map(NonZeroU64::get),
-            resources.ok_or("Missing client resource sample")?,
-        ),
-    })
+    Ok(group.measure(queue.into(), streams).await?)
 }
 
 fn validate_netvsc_rss(rss: &RssSnapshot) -> dpdk_net::api::Result<()> {
@@ -253,11 +128,7 @@ fn main() -> dpdk_net::Result<()> {
             send.send(sample).expect("client collector dropped");
         }
     });
-    let row = combine(&group, receive)?;
-    match args.report {
-        Report::Text => row.measurement.print_text(),
-        Report::Json => println!("{}", serde_json::to_string(&row)?),
-    }
+    group.combine("dpdk-both", receive)?.print(args.report)?;
     Ok(())
 }
 
@@ -292,35 +163,6 @@ fn netvsc_requires_round_robin_tcp_rss_across_all_queues() {
     wrong.flags |= rss_hf::NONFRAG_IPV4_UDP;
     assert!(validate_netvsc_rss(&wrong).is_err());
     assert!(validate_netvsc_rss(&RssSnapshot { queues: 4, ..rss }).is_err());
-}
-
-#[test]
-fn merges_queue_histograms_with_one_process_sample() -> dpdk_net::Result<()> {
-    let group = Group::new(
-        Load {
-            connect: "192.0.2.4:50051".parse()?,
-            connections: 3.try_into()?,
-            in_flight: 4.try_into()?,
-            payload: 64.try_into()?,
-            warmup: 0,
-            duration: 2.try_into()?,
-            target_rps: None,
-        },
-        2,
-    );
-    let (send, receive) = mpsc::channel();
-    for (latency, count, resources) in [(800, 1, None), (100, 9, Some((3.5, 2048)))] {
-        let mut hist = histogram();
-        hist.record_n(latency, count)?;
-        send.send(Sample { hist, resources })?;
-    }
-    drop(send);
-    let row = serde_json::to_value(combine(&group, receive)?)?;
-    assert_eq!(row["throughput_rps"], 5.0);
-    assert_eq!(row["latency_us"]["p50"], 100.0);
-    assert_eq!(row["latency_us"]["p99"], 800.0);
-    assert_eq!(row["cpu_seconds"], 3.5);
-    Ok(())
 }
 
 #[test]
@@ -382,7 +224,7 @@ fn ring_client_measures_pipelined_echo() -> dpdk_net::Result<()> {
                 send.send(sample).unwrap();
             }
         });
-    let row = combine(&group, receive)?;
+    let row = group.combine("dpdk-both", receive)?;
     assert!(row.measurement.total_requests > 0);
     assert_eq!(row.measurement.errors, 0);
     Ok(())

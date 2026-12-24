@@ -61,6 +61,13 @@ build:
 build-dpdk:
     cargo build --locked --release --target-dir build/target -p dpdk-net-bench
 
+build-xdp:
+    cargo build --locked --release --target-dir build/target -p xdp-net-bench
+
+deploy-xdp: build-xdp
+    cargo build --locked --release --target-dir build/target -p rdma-io-bench
+    ANSIBLE_HOST_PATTERN_MISMATCH=error ansible-playbook -i {{quote(inventory)}} infra/ansible/deploy.yml -e deploy_xdp=true
+
 test-dpdk:
     cargo test --locked --release -p dpdk-net-bench
 
