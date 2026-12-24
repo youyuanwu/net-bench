@@ -44,8 +44,8 @@ def main():
     handoff = nullcontext()
     notice = nullcontext()
     if dpdk:
-        if role != "server" or sys.argv[0] == "-c":
-            sys.exit("DPDK requires the installed server supervisor")
+        if role not in ("server", "client") or sys.argv[0] == "-c":
+            sys.exit("DPDK requires the installed endpoint supervisor")
         args.pop(0)
         if args[:1] == ["--mana-handoff"]:
             sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -74,7 +74,7 @@ def main():
     os.environ.update(RUST_LOG=rust_log, RUST_BACKTRACE="1")
     os.chdir(Path.home())
     if dpdk:
-        cmd = [Path(__file__).with_name("dpdk-bench-server"), *args]
+        cmd = [Path(__file__).with_name(f"dpdk-bench-{role}"), *args]
     else:
         prefix = "libfabric-bench" if fabric else "rdma-bench"
         cmd = [f"bin/{prefix}-{role}", *args]
@@ -106,7 +106,7 @@ def supervise(cmd, role, timeout, dpdk, fabric, interrupted=None):
             if role == "client" or fabric:
                 if sys.stdin in readable:
                     sys.exit(f"{role} controller disconnected")
-                sys.exit(child.wait())
+                return child.wait()
             if child.poll() is not None:
                 sys.exit(f"server exited early ({child.returncode})")
             if sys.stdin.readline() != "stop\n":

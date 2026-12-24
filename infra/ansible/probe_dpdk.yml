@@ -8,13 +8,13 @@
       - dpdk_hugepages | default(1024) | int > 0
     fail_msg: Use a dpdk or combined inventory and a positive 2 MiB page count
 
-- name: Verify both data routes and identify the server VF without rebinding it
+- name: Verify both data routes and identify DPDK VFs without rebinding them
   ansible.builtin.command:
     argv:
       - python3
       - -c
       - "{{ lookup('ansible.builtin.file', playbook_dir + '/../../bench/dpdk_probe.py') }}"
-      - "{{ inventory_hostname }}"
+      - "{{ 'device' if inventory_hostname == 'vm1' or dpdk_client | default(false) | bool else 'route' }}"
       - "{{ management_ip }}"
       - "{{ data_ip }}"
       - "{{ data_mac }}"

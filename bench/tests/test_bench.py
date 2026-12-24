@@ -108,6 +108,8 @@ class FlavorTests(unittest.TestCase):
         with patch.object(collect, "execute") as execute:
             for options in (["--workload", "grpc", "--flavor", "fabric"],
                             ["--workload", "http1", "--flavor", "dpdk"],
+                            ["--flavor", "dpdk-both", "--threads", "2"],
+                            ["--flavor", "dpdk-both", "--local"],
                             ["--local", "--flavor", "dpdk-interrupt"],
                             ["--mana-rearm-fix", "--flavor", "tcp,dpdk"],
                             ["--workload", "http1", "--flavor", "rdma-busy"],
@@ -392,7 +394,7 @@ class PreflightTests(unittest.TestCase):
         hosts = {"vm1": {"dpdk": device}, "vm2": {}}
         with patch.object(collect.ssh_runner, "discover", return_value=hosts) as discover:
             _, eligible, excluded = collect.prepare(args, settings, points)
-            discover.assert_called_once_with(args.inventory, ["dpdk", "rdma"], False, False)
+            discover.assert_called_once_with(args.inventory, ["dpdk", "rdma"], ["rdma"], False, False)
         self.assertFalse(excluded)
         tcp, *dpdk = eligible
         self.assertEqual([p["poll_mode"] for p in dpdk], ["busy", "interrupt", "adaptive"])
@@ -404,6 +406,24 @@ class PreflightTests(unittest.TestCase):
                 allowed, skips = preflight.partition(points, hosts, False)
                 self.assertEqual(allowed, [tcp])
                 self.assertEqual([s["role"] for s in skips], ["server"] * 3)
+
+    def test_dpdk_both_checks_client_resources_without_excluding_kernel_client(self):
+        args = cli.parser().parse_args(["collect", "--profile", "smoke", "--flavor", "dpdk,dpdk-both"])
+        settings, points = grid.plan(args)
+        server = dict(interface="eth1", pci="0000:00:02.0", ip="10.0.2.4", mac="00:0d:3a:01:02:03",
+                      gateway="10.0.2.1", cpus=[1], queues=1, required_pages=512, free_pages=512,
+                      management_ip="10.0.1.4", peer="10.0.2.5", pmd="mana")
+        client = dict(server, ip=server["peer"], peer=server["ip"], mac="00:0d:3a:01:02:04",
+                      management_ip="10.0.1.5", cpus=[3], free_pages=0)
+        hosts = {"vm1": {"dpdk": server}, "vm2": {"dpdk": client}}
+        with patch.object(collect.ssh_runner, "discover", return_value=hosts) as discover:
+            _, (control,), (excluded,) = collect.prepare(args, settings, points)
+        discover.assert_called_once_with(args.inventory, ["dpdk"], ["dpdk", "rdma"], False, False)
+        self.assertEqual(control["flavor"], "dpdk")
+        self.assertNotIn("client_dpdk_ip", control)
+        self.assertEqual(excluded["role"], "client")
+        self.assertIn("hugepages", excluded["reason"])
+        self.assertEqual(excluded["point"]["client_dpdk_cores"], "3")
 
     def test_mana_allows_only_single_queue_busy_dpdk_and_keeps_tcp_controls(self):
         device = dict(interface="eth1", pmd="mana", cpus=[0, 1], queues=2,

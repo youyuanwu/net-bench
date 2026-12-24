@@ -22,6 +22,7 @@ RDMA_BACKENDS = {"rdma", "libfabric", "rsocket"}
 FLAVORS = {
     "tcp": Flavor("tcp", "tcp", None),
     "dpdk": Flavor("dpdk", "tcp", "busy", "lcore"),
+    "dpdk-both": Flavor("dpdk", "tcp", "busy", "lcore"),
     "dpdk-interrupt": Flavor("dpdk", "tcp", "interrupt", "lcore"),
     "dpdk-adaptive": Flavor("dpdk", "tcp", "adaptive", "lcore"),
     "rdma": Flavor("rdma", "read-ring"),
@@ -138,7 +139,7 @@ def plan(args):
             flavor = FLAVORS[name]
             if not flavor.supports(workload):
                 raise ValueError(f"{name} does not support {workload}")
-            if flavor.threading == "local" and args.threads != 1:
+            if (flavor.threading == "local" or name == "dpdk-both") and args.threads != 1:
                 raise ValueError(f"{name} requires --threads 1")
             if flavor.backend == "dpdk" and args.local:
                 raise ValueError(f"{name} requires two hosts with dedicated data NICs")
@@ -238,7 +239,7 @@ def client_timeout(point):
 
 
 def binary_family(point, role="server"):
-    if point["backend"] == "dpdk" and role == "server":
+    if point["backend"] == "dpdk" and (role == "server" or point["flavor"] == "dpdk-both"):
         return "dpdk"
     # TCP and rsocket use the native benchmark crate, not the RDMA stream API.
     return "libfabric" if point["backend"] == "libfabric" else "rdma"

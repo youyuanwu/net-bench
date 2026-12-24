@@ -30,7 +30,7 @@ def data_interface(interfaces, route, management_ip, data_ip, data_mac):
     return data["ifname"]
 
 
-def server_device(interface):
+def dpdk_device(interface):
     # Azure's synthetic netvsc NIC exposes the accelerated VF as a lower device.
     lowers = list(interface.glob("lower_*"))
     if len(lowers) > 1:
@@ -49,7 +49,7 @@ def server_device(interface):
     return dict(vf=vf.name, pci=device.name, driver=driver, pmd=pmd, queues=queues)
 
 
-def probe(role, management_ip, data_ip, data_mac, peer):
+def probe(mode, management_ip, data_ip, data_mac, peer):
     network = IPv4Network(f"{data_ip}/24", strict=False)
     if IPv4Address(peer) not in network or peer == data_ip:
         raise ValueError(f"expected a distinct peer on the DPDK data subnet {network}")
@@ -58,8 +58,10 @@ def probe(role, management_ip, data_ip, data_mac, peer):
     name = data_interface(interfaces, route, management_ip, data_ip, data_mac)
     facts = dict(interface=name, ip=data_ip, mac=data_mac, gateway=str(network[1]),
                  management_ip=management_ip, peer=peer)
-    if role == "vm1":
-        facts.update(server_device(Path("/sys/class/net") / name))
+    if mode == "device":
+        facts.update(dpdk_device(Path("/sys/class/net") / name))
+    elif mode != "route":
+        raise ValueError(f"unexpected DPDK probe mode: {mode}")
     return facts
 
 
@@ -121,9 +123,11 @@ def netvsc_channel(interface):
 def mana_handoff(management_ip, peer, args):
     options = dict(zip(args[::2], args[1::2], strict=True))
     data_ip = options["--bind"].split(":")[0]
+    if "--connect" in options and options["--connect"].split(":")[0] != peer:
+        raise ValueError("DPDK client destination does not match the verified peer")
     with open("/run/net-bench-mana.lock", "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        device = probe("vm1", management_ip, data_ip, options["--mac"], peer)
+        device = probe("device", management_ip, data_ip, options["--mac"], peer)
         interface, vf = device["interface"], device["vf"]
         if device["pmd"] != "mana" or device["pci"] != options["--pci"] or interface == vf:
             raise ValueError("expected a matching MANA VF under the dedicated data NIC")

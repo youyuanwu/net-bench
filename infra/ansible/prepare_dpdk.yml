@@ -1,5 +1,5 @@
 ---
-- name: Validate dedicated Azure data NICs and prepare the DPDK server
+- name: Validate dedicated Azure data NICs and prepare DPDK endpoints
   hosts: vm1:vm2
   gather_facts: false
   any_errors_fatal: true
@@ -14,8 +14,8 @@
       ansible.builtin.debug:
         msg: "{{ dpdk_path.stdout | from_json }}"
 
-    - name: Prepare vm1 only; vm2 runs the kernel TCP client
-      when: inventory_hostname == 'vm1'
+    - name: Prepare the server and optionally the DPDK client
+      when: inventory_hostname == 'vm1' or dpdk_client | default(false) | bool
       become: true
       block:
         - name: Install Ubuntu DPDK and accelerated networking providers

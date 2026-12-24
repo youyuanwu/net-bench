@@ -2,27 +2,37 @@
 
 For [Azure host preparation](../README.md#azure-dpdk-host-preparation) and
 [deployment and collection](../README.md#dpdk-tcp-echo), see the README.
-Only the server uses DPDK. The client uses kernel TCP for both the `tcp`
-control and DPDK samples.
+`dpdk` uses a kernel TCP client and a DPDK server. `dpdk-both` uses a DPDK
+client and server. Both are remote TCP echo workloads.
+
+## DPDK client
+
+`dpdk-both` requires one busy-polling queue on each endpoint. Multiple TCP
+connections share the queue. For a multi-queue client, the return flow must
+reach the worker that opened the connection. The library's
+[active-open RSS policy](../dpdk-net/docs/Design/TcpActiveOpen.md) does not
+qualify NetVSC/MANA or mlx5 for this. Server-side flow distribution alone
+does not establish client-side reply placement.
 
 ## Azure MANA
 
-Use **`--flavor dpdk --threads 1`**. [Preflight](../bench/preflight.py)
+Use **`--threads 1`** with `dpdk` or `dpdk-both`. [Preflight](../bench/preflight.py)
 excludes unsupported configurations rather than substituting a different
 polling mode or worker count.
 
 - **Multiple queues:** The server selects the last RX queue to distribute
   ARP replies on NetVSC/MANA. This does not change NIC steering. We observed
-  ARP on queue 1 with two queues, but have not verified that replies consistently
-  reach the last queue. Multi-queue runs remain disabled pending validation. See
+  replies on queue 1 in two-queue tests on our VM pair, not a general steering
+  guarantee. Multi-queue runs remain disabled by preflight. See
   [youyuanwu/rust-dpdk-net#68](https://github.com/youyuanwu/rust-dpdk-net/issues/68).
 - **Interrupt and adaptive polling:** NetVSC 25.11 lacks the independent
   per-queue RX interrupts required by both modes.
 
 ### NIC handoff and recovery
 
-**Use a dedicated VM pair.** Linux must release the server's secondary data
-port for DPDK. Other Linux applications cannot use it during the sample.
+**Use a dedicated VM pair.** Linux must release the secondary data port for
+each DPDK endpoint (`vm1` only for `dpdk`, both hosts for `dpdk-both`).
+Other Linux applications cannot use that interface during the sample.
 Management and data ports can share a PCI function, so the shared MANA PCI
 driver stays bound throughout.
 
@@ -32,12 +42,13 @@ driver stays bound throughout.
 2. It brings down the data interface and its virtual function (VF), then
    temporarily assigns only the data interface's Hyper-V channel to
    `uio_hv_generic`. NetVSC steers traffic to the MAC-selected MANA VF.
-   The [server](../crates/dpdk-bench/src/server.rs) requires nonzero VF RX
-   and TX counters before accepting a run.
+   Each [DPDK endpoint](../crates/dpdk-bench/src/lib.rs) requires nonzero
+   VF RX and TX counters before accepting a run.
 3. On exit the supervisor restores `hv_netvsc`, brings both links up and
    checks the data route before the next sample. It defers termination
-   signals during cleanup. The Ansible watchdog reserves a minute each for
-   DPDK startup and recovery in addition to the server deadline.
+   signals during cleanup. The server deadline includes the DPDK client's
+   startup and recovery when applicable. The Ansible watchdog additionally
+   reserves a minute each for server startup and recovery.
 
 A forced kill, host failure or stalled driver can still prevent restoration.
 After a hard interruption, verify the data interface, `hv_netvsc` binding

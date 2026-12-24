@@ -55,8 +55,10 @@
       loop: "{{ families }}"
       changed_when: false
 
-    - name: Install the privileged DPDK server and supervisor outside the login directory
-      when: deploy_dpdk | default(false) | bool and inventory_hostname == 'vm1'
+    - name: Install the privileged DPDK endpoint and supervisor outside the login directory
+      when:
+        - deploy_dpdk | default(false) | bool
+        - inventory_hostname == 'vm1' or dpdk_client | default(false) | bool
       become: true
       vars:
         libexec: /usr/local/libexec/net-bench
@@ -69,18 +71,21 @@
             group: root
             mode: '0755'
 
-        - name: Install the controller-built server and supervisor
+        - name: Install the controller-built endpoint and supervisor
           ansible.builtin.copy:
             src: "{{ playbook_dir }}/../../{{ item }}"
             dest: "{{ libexec }}/{{ item | basename }}"
             owner: root
             group: root
             mode: '0755'
-          loop: [build/target/release/dpdk-bench-server, bench/ssh_endpoint.py, bench/dpdk_probe.py]
+          loop:
+            - "build/target/release/dpdk-bench-{{ endpoint }}"
+            - bench/ssh_endpoint.py
+            - bench/dpdk_probe.py
 
         - name: Check that the DPDK binary loads without opening a device
           ansible.builtin.command:
-            argv: ["{{ libexec }}/dpdk-bench-server", --help]
+            argv: ["{{ libexec }}/dpdk-bench-{{ endpoint }}", --help]
           changed_when: false
 
     - name: Create the benchmark certificate and keep its private key on the server

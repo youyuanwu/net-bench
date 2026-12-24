@@ -45,7 +45,7 @@ def fabric_problem(point, info):
 
 def endpoint_problem(point, host, client, local):
     if point["backend"] == "dpdk":
-        if client:
+        if client and grid.binary_family(point, "client") != "dpdk":
             return None
         device = host["dpdk"]
         if device["pmd"] == "mana":

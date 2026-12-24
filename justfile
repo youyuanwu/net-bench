@@ -46,6 +46,9 @@ inventory-refresh profile="rdma":
 prepare-dpdk:
     ANSIBLE_HOST_PATTERN_MISMATCH=error ansible-playbook -i {{quote(inventory)}} infra/ansible/prepare_dpdk.yml
 
+prepare-dpdk-both:
+    ANSIBLE_HOST_PATTERN_MISMATCH=error ansible-playbook -i {{quote(inventory)}} infra/ansible/prepare_dpdk.yml -e dpdk_client=true
+
 prepare-rdma:
     ANSIBLE_HOST_PATTERN_MISMATCH=error ansible-playbook -i {{quote(inventory)}} infra/ansible/prepare_rdma.yml
 
@@ -64,9 +67,13 @@ test-dpdk:
 deploy: build
     ansible-playbook -i {{quote(inventory)}} infra/ansible/deploy.yml
 
-deploy-dpdk: build-dpdk
+deploy-dpdk: (_deploy-dpdk "false")
+
+deploy-dpdk-both: (_deploy-dpdk "true")
+
+_deploy-dpdk client: build-dpdk
     cargo build --locked --release --target-dir build/target -p rdma-io-bench
-    ANSIBLE_HOST_PATTERN_MISMATCH=error ansible-playbook -i {{quote(inventory)}} infra/ansible/deploy.yml -e deploy_dpdk=true
+    ANSIBLE_HOST_PATTERN_MISMATCH=error ansible-playbook -i {{quote(inventory)}} infra/ansible/deploy.yml -e deploy_dpdk=true -e dpdk_client={{quote(client)}}
 
 deploy-mana-fix:
     python3 infra/build_mana.py
