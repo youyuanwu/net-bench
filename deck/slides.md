@@ -267,7 +267,7 @@ Here handle and tasks are clones reserved for the factory. The supervisor retain
 > Shared Tokio scheduling and native SharedFd are different choices.
 
 Note:
-The latency case uses the first four paths plus dpdk-adaptive and xdp-adaptive. After eight idle turns, DPDK arms RX interrupts and XDP waits for socket readiness. The latency-busy case uses rdma-read-busy, fabric-read-busy, rsocket-busy, DPDK and XDP at the same load. Other echo cases default to the six paths in the table. Local runs omit DPDK and XDP. On affected MANA hosts, both rsocket modes need the CQ rearm backport and the patched librdmacm.
+The latency case uses the first four paths plus dpdk-adaptive and xdp-adaptive. After eight idle turns, DPDK arms RX interrupts and XDP waits for socket readiness. The latency-busy case uses rdma-read-busy, fabric-read-busy, rsocket-busy, DPDK and XDP at the same load. Efficiency and echo sweeps default to the six paths in the table. Local runs omit DPDK and XDP. On affected MANA hosts, both rsocket modes need the CQ rearm backport and the patched librdmacm.
 
 ---
 
@@ -360,7 +360,7 @@ This is a timing illustration, not measured speedup. At saturation, total outsta
 > A fast TCP run at a different load is not a matched control.
 
 Note:
-Use `collect` for named echo cases or `sweep` for custom loads. Smoke runs both latency cases. Standard adds pipeline, concurrency, scaling and bandwidth. Run `efficiency` separately at one explicit rate. Compare medians at matching loads. Use `peak` to search for each flavor's best load instead; only fresh confirmation runs count toward the ranking.
+Use `collect` for named echo cases or `sweep` for custom loads. Both profiles run the two latency cases by default: smoke runs each flavor once, standard three times. Run `efficiency` separately at one explicit rate. Compare medians at matching loads. Use `peak` to search for each flavor's best load instead; only fresh confirmation runs count toward the ranking.
 
 ---
 

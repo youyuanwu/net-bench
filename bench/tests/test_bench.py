@@ -41,24 +41,17 @@ class FlavorTests(unittest.TestCase):
             ring_max_msg=4096, ring_queue_depth=43))
 
     def test_collect_matches_named_echo_cases_across_flavors(self):
-        settings, points = grid.plan(cli.parser().parse_args(["collect"]))
-        expected = {"latency": (64, 1, 1), "latency-busy": (64, 1, 1),
-                    "pipeline": (64, 1, 32), "concurrency": (64, 16, 4),
-                    "scaling": (64, 64, 4), "bandwidth": (65536, 4, 4)}
-        regular = ("tcp", "rdma-read", "fabric-read", "rsocket")
+        regular = ("tcp", "rdma-read", "fabric-read", "rsocket", "dpdk-adaptive", "xdp-adaptive")
         busy = ("rdma-read-busy", "fabric-read-busy", "rsocket-busy", "dpdk", "xdp")
-        latency = {"latency": (*regular, "dpdk-adaptive", "xdp-adaptive"), "latency-busy": busy}
-        self.assertEqual(settings.archive()["cases"], list(expected))
-        self.assertEqual(len(points) * settings.repeats, 105)
-        self.assertEqual([(p.load.case, p.flavor.name, p.load.payload, p.load.connections, p.load.in_flight)
-                          for p in points],
-                         [(name, flavor, *load) for name, load in expected.items()
-                          for flavor in latency.get(name, (*regular, "dpdk", "xdp"))])
-        self.assertTrue(all(p.load.workload == "echo" and p.load.target_rps is None for p in points))
-        smoke, samples = grid.plan(cli.parser().parse_args(["collect", "--profile", "smoke"]))
-        self.assertEqual([(p.load.case, p.flavor.name) for p in samples],
-                         [(case, flavor) for case, group in latency.items() for flavor in group])
-        self.assertEqual(smoke.repeats, 1)
+        latency = {"latency": regular, "latency-busy": busy}
+        for options, timing in (([], (2, 5, 3)), (["--profile", "smoke"], (1, 3, 1))):
+            settings, points = grid.plan(cli.parser().parse_args(["collect", *options]))
+            self.assertEqual(settings.archive()["cases"], list(latency))
+            self.assertEqual((settings.warmup, settings.duration, settings.repeats), timing)
+            self.assertEqual([(p.load.case, p.flavor.name, p.load.payload, p.load.connections, p.load.in_flight)
+                              for p in points],
+                             [(case, flavor, 64, 1, 1) for case, group in latency.items() for flavor in group])
+            self.assertTrue(all(p.load.workload == "echo" and p.load.target_rps is None for p in points))
 
     def test_local_defaults_omit_remote_only_flavors(self):
         regular = ["tcp", "rdma-read", "fabric-read", "rsocket"]
@@ -96,10 +89,10 @@ class FlavorTests(unittest.TestCase):
 
     def test_collect_selection_overrides_smoke_case_but_not_timing(self):
         settings, points = grid.plan(cli.parser().parse_args(
-            ["collect", "--profile", "smoke", "--case", "bandwidth,pipeline,bandwidth",
-             "--flavor", ",".join(grid.FLAVORS)]))
+            ["collect", "--profile", "smoke", "--case", "efficiency,efficiency",
+             "--rate", "10000", "--flavor", ",".join(grid.FLAVORS)]))
         self.assertEqual([(p.archive()["case"], p.flavor.name) for p in points],
-                         [(name, flavor) for name in ("bandwidth", "pipeline") for flavor in grid.FLAVORS])
+                         [("efficiency", flavor) for flavor in grid.FLAVORS])
         self.assertEqual((settings.warmup, settings.duration, settings.repeats), (1, 3, 1))
         with contextlib.redirect_stdout(io.StringIO()) as output:
             cli.main(["collect", "--profile", "smoke", "--flavor", "tcp", "--dry-run"])
@@ -159,6 +152,7 @@ class FlavorTests(unittest.TestCase):
         options = [("--flavor", name) for name in ("fabric-local", "dpdk-both",
                                                      "xdp-both", "dpdk-interrupt",
                                                      "rdma", "rdma-fd", "rdma-busy", "fabric", "fabric-busy")]
+        options += [("--case", name) for name in ("pipeline", "concurrency", "scaling", "bandwidth")]
         options += [("--comparison", "fd-compare"), ("--sampling", "two-stage"),
                     ("--native-ring-sizing", "adaptive"), ("--profile", "full"), ("--mana-rearm-fix",)]
         with contextlib.redirect_stderr(io.StringIO()), patch.object(collect, "execute") as execute:
@@ -783,20 +777,21 @@ class PreflightTests(unittest.TestCase):
         self.assertEqual(preflight.partition(points, self.hosts, False)[0], [])
 
     def test_all_excluded_never_launches_and_preserves_report(self):
+        self.hosts["vm1"]["limits"]["devices"]["nic"]["max_cqe"] = 512
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()), \
                 patch.object(collect, "revision", return_value="test"), \
                 patch.object(collect.ssh_runner, "discover", return_value=self.hosts), \
                 patch.object(collect.ssh_runner, "launcher") as launch:
             with self.assertRaisesRegex(ValueError, "all requested points excluded"):
                 cli.main(["collect", "--output", tmp, "--profile", "smoke",
-                          "--flavor", "rdma-read", "--case", "scaling"])
+                          "--flavor", "rdma-read", "--case", "efficiency", "--rate", "10000"])
             launch.assert_not_called()
             directory, = Path(tmp).iterdir()
             archive = json.loads((directory / "plan.json").read_text())
             self.assertEqual(archive["points"], [])
-            self.assertEqual(archive["exclusions"][0]["point"]["connections"], 64)
-            self.assertIn("echo / scaling", (directory / "report.md").read_text())
-            self.assertIn("need 2880, limit 2048", (directory / "report.md").read_text())
+            self.assertEqual(archive["exclusions"][0]["point"]["connections"], 16)
+            self.assertIn("echo / efficiency", (directory / "report.md").read_text())
+            self.assertIn("need 720, limit 512", (directory / "report.md").read_text())
             self.assertEqual(len((directory / "summary.csv").read_text().splitlines()), 1)
 
 

@@ -97,16 +97,12 @@ per connection. Select a subset with `--case`, in the order you want to run them
 |---|---:|---:|---:|---|
 | `latency` | 64 | 1 | 1 | Event-driven, blocking and interrupt-assisted round-trip latency |
 | `latency-busy` | 64 | 1 | 1 | Busy-poll round-trip latency |
-| `pipeline` | 64 | 1 | 32 | Single-connection throughput |
-| `concurrency` | 64 | 16 | 4 | Throughput across connections |
-| `scaling` | 64 | 64 | 4 | Scaling from 16 to 64 connections at the same depth |
-| `bandwidth` | 65536 | 4 | 4 | Large-message throughput |
 | `efficiency` (opt-in) | 64 | 16 | 4 | Client CPU cost and latency at a fixed request rate |
 
 | Profile | Default `collect` cases | Warmup + measured | Repeats | Remote points / samples |
 |---|---|---|---:|---:|
 | `smoke` | `latency`, `latency-busy` | 1 + 3 s | 1 | 11 / 11 |
-| `standard` (default) | Six unpaced cases | 2 + 5 s | 3 | 35 / 105 |
+| `standard` (default) | `latency`, `latency-busy` | 2 + 5 s | 3 | 11 / 33 |
 
 `--case` replaces the profile's case list without changing timing or repeats.
 Both profiles split the same single-request load by polling mode:
@@ -121,13 +117,13 @@ matching latency case. Empty groups are omitted. Selecting just one latency
 case rejects mismatched flavors before discovery.
 
 ```sh
-just bench collect --local --flavor tcp --profile smoke --case latency,pipeline
+just bench collect --local --flavor tcp --profile smoke --case latency
 just bench collect --case latency-busy --dry-run
 just bench collect --case latency,latency-busy --flavor rdma-read,rdma-read-busy
 ```
 
 Both endpoints always use the same backend. Echo is the default workload.
-The other named cases and remote echo `sweep` use these six default flavors:
+`efficiency` and remote echo `sweep` use these six default flavors:
 
 | Flavor | Path | Workloads |
 |---|---|---|
@@ -141,7 +137,7 @@ The other named cases and remote echo `sweep` use these six default flavors:
 **DPDK and XDP require dedicated data NICs on both hosts.** For a single-NIC
 RDMA pair, use `--flavor tcp,rdma-read,fabric-read,rsocket`. Local defaults
 omit DPDK and XDP, leaving `rdma-read-busy`, `fabric-read-busy` and `rsocket-busy`
-for `latency-busy` (7 local points for smoke, 23 points / 69 samples for standard).
+for `latency-busy` (7 local points, 7 smoke samples or 21 standard samples).
 
 Both rsocket flavors use the experimental [rdma-io-rsocket](rdma-io/rdma-io-rsocket)
 adapter, not the native v3 streams. `rsocket` waits on a blocking poll thread;
@@ -277,8 +273,8 @@ Peak searches do not support matched-load `--baseline` comparisons.
 
 ## Fixed rates and loaded latency
 
-Run `efficiency` separately from the unpaced cases. It uses the same load
-as `concurrency` but requires one explicit `--rate` shared by all flavors.
+Run `efficiency` separately from the latency cases. It uses 64-byte echoes
+on 16 connections at depth 4 and requires one explicit `--rate` shared by all flavors.
 Choose a target the hardware can sustain across all flavors being compared.
 For multiple rates, custom loads or HTTP/1.1, use `sweep --rate`.
 Each positive integer is the **total**
@@ -552,7 +548,7 @@ just deploy-xdp
 just bench collect --profile smoke --flavor tcp,xdp --preflight
 just bench collect --profile smoke --flavor xdp-adaptive,xdp-interrupt,xdp
 just bench run --flavor xdp
-just bench collect --profile smoke --flavor tcp,xdp --case concurrency --threads 1
+just bench sweep --profile smoke --flavor tcp,xdp --connections 16 --in-flight 4 --threads 1
 just bench sweep --profile smoke --flavor xdp \
     --connections 16,64,120 --in-flight 4 --threads 2 --xdp-cores 0,1 --preflight
 # On a prepared combined pair with DPDK, XDP and RDMA deployed:
@@ -637,11 +633,11 @@ just bench run --flavor dpdk
 just bench collect --profile smoke --flavor dpdk-adaptive,dpdk
 just bench collect --profile standard --threads 1 --flavor tcp,dpdk
 
-just bench collect --profile smoke --threads 1 --flavor tcp,dpdk \
-    --case concurrency --duration 4 --repeats 3
+just bench sweep --profile smoke --threads 1 --flavor tcp,dpdk \
+    --connections 16 --in-flight 4 --duration 4 --repeats 3
 # Two queues on the qualified NetVSC/MANA pair:
-just bench collect --profile smoke --threads 2 --flavor tcp,dpdk,rdma-read-busy \
-    --case concurrency --duration 4 --repeats 3
+just bench sweep --profile smoke --threads 2 --flavor tcp,dpdk,rdma-read-busy \
+    --connections 16 --in-flight 4 --duration 4 --repeats 3
 ```
 
 `just deploy-dpdk` installs the TCP control pair and places the DPDK endpoint,

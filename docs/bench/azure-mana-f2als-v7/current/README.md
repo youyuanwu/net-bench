@@ -2,6 +2,7 @@
 
 | Date (UTC) | Report | Samples |
 |---|---|---:|
+| 2026-12-25 | [Peak bandwidth: 64 KiB echo](peak-bandwidth.md) | 322 accepted in eight completed searches |
 | 2026-12-25 | [Client CPU efficiency: 64-byte echo](efficiency.md) | 54/54 matched |
 | 2026-12-25 | [Peak throughput: 64-byte echo](peak-throughput.md) | 304 accepted in eight completed searches |
 | 2026-12-25 | [Latency: 64-byte echo](latency.md) | 18/18 |
@@ -53,9 +54,9 @@ comparisons across different network paths, not just different APIs.
 | DPDK | 25.11.3, NetVSC with MANA VF, one queue per worker starting at lcore 0, 1024 RX and 1024 TX descriptors requested per queue |
 | AF_XDP | Native XDP attachment, copy mode, one queue per worker, 256 descriptors and 512 frames per direction, no worker pinning |
 
-Both latency studies and the original peak searches reserved 1,024
-2 MiB hugepages per VM (2 GiB). The DPDK-only peak searches and all
-efficiency collections used 128 pages (256 MiB), leaving more ordinary
+Both latency studies and the original 64-byte peak searches reserved
+1,024 2 MiB hugepages per VM (2 GiB). The DPDK-only follow-up, efficiency
+and 64 KiB bandwidth studies used 128 pages (256 MiB), leaving more ordinary
 memory available for [VMBus channel rings](peak-throughput.md#nic-failures-and-recovery).
 
 **These are not stock rdma-core results.** Both VMs had Ubuntu rdma-core,
@@ -75,6 +76,7 @@ The libfabric binaries matched those from the
 
 | Case | net-bench controller | DPDK and XDP endpoints |
 |---|---|---|
+| 64 KiB `peak` | `410d31be1371e7a48fb352efdebed18aa824d216-dirty` ([controller fingerprint](peak-bandwidth.md#reproduction)) | DPDK hashes matched `latency`; XDP not run |
 | DPDK-only `peak` and `efficiency` | `6b1459e770a393ad56f73fed2c46e05fd338dfa6` | DPDK hashes matched `latency`; XDP not run |
 | Original `peak` searches | `0502c6fe0bd0a7a8fa32290f1980d6fbb784dbe5-dirty` ([controller fingerprint](peak-throughput.md#reproduction)) | Same hashes as `latency` in the interrupted search only; neither ranked in those searches |
 | `latency` | `5e5293f3806b8a1afd2613ef254153fbd7641350` | Built from the sources in this revision with adaptive polling support |
@@ -84,7 +86,8 @@ The libfabric binaries matched those from the
 |---|---|
 | rdma-io | `e9a58a585d09c07c72b9582544aaf3261bf81ac2` |
 | libfabric-io | `7f0f79ca928c1b59e8e4e5008e2c2eab56b1324d` |
-| dpdk-net (`latency`, `peak`, `efficiency`) | `30b67508534287e11dd008ea1e8c0f14b0946528` |
+| dpdk-net (64 KiB `peak`) | `6c8cfe0ce3e35c9c71d985f532a7725921336fa6` (same source tree as `30b6750`) |
+| dpdk-net (`latency`, 64-byte `peak`, `efficiency`) | `30b67508534287e11dd008ea1e8c0f14b0946528` |
 | dpdk-net (`latency-busy`) | `57b0511ea2ddefdb220987947d4e85e93fe4e582` |
 | xdp-net | `70c1f772ec0eac7464ae350b58e7b15897004aac` |
 

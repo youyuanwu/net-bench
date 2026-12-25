@@ -43,17 +43,11 @@ CASES = {
     # Payload bytes, connections, in-flight requests per connection.
     "latency": (64, 1, 1),
     "latency-busy": (64, 1, 1),
-    "pipeline": (64, 1, 32),
-    "concurrency": (64, 16, 4),
-    "scaling": (64, 64, 4),
-    "bandwidth": (65536, 4, 4),
     "efficiency": (64, 16, 4),
 }
 PROFILES = {
-    "smoke": dict(cases=tuple(LATENCY_FLAVORS), payload=(64,), connections=(1,), in_flight=(1,),
-                  warmup=1, duration=3, repeats=1),
-    "standard": dict(cases=tuple(name for name in CASES if name != "efficiency"),
-                     payload=(64, 8192), connections=(1, 4, 16), in_flight=(1, 4),
+    "smoke": dict(payload=(64,), connections=(1,), in_flight=(1,), warmup=1, duration=3, repeats=1),
+    "standard": dict(payload=(64, 8192), connections=(1, 4, 16), in_flight=(1, 4),
                      warmup=2, duration=5, repeats=3),
 }
 
@@ -74,7 +68,7 @@ def settings_for(args) -> Settings:
         rust_log=args.rust_log if single or args.local else "info", save_logs=not single or args.save_logs,
     )
     if args.command == "collect":
-        cases = tuple(args.case or defaults["cases"])
+        cases = tuple(args.case or LATENCY_FLAVORS)
         if "efficiency" in cases and len(cases) != 1:
             raise ValueError("run --case efficiency separately from unpaced cases")
         if cases == ("efficiency",):
