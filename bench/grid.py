@@ -79,10 +79,8 @@ def settings_for(args) -> Settings:
         return replace(settings, cases=cases)
 
     depths = args.in_flight or defaults["in_flight"]
-    if args.rate and "grpc" in args.workload:
-        raise ValueError("--rate supports echo and http1 only")
     if args.rate and args.in_flight is None:
-        depths = (64,) if "echo" in args.workload else (1,)
+        depths = (64,) if any(w in ("echo", "grpc") for w in args.workload) else (1,)
     return replace(settings, payload=tuple(args.payload or defaults["payload"]),
                    connections=tuple(args.connections or defaults["connections"]), in_flight=tuple(depths))
 

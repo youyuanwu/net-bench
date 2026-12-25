@@ -2,6 +2,7 @@
 
 | Date (UTC) | Report | Samples |
 |---|---|---:|
+| 2026-12-25 | [Client CPU efficiency: fixed-rate unary gRPC over TLS](grpc-efficiency.md) | 72/72 matched |
 | 2026-12-25 | [Latency: unary gRPC over TLS](grpc-latency.md) | 27/27 |
 | 2026-12-25 | [Peak bandwidth: 64 KiB echo](peak-bandwidth.md) | 322 accepted in eight completed searches |
 | 2026-12-25 | [Client CPU efficiency: 64-byte echo](efficiency.md) | 54/54 matched |
@@ -56,8 +57,8 @@ comparisons across different network paths, not just different APIs.
 | AF_XDP | Native XDP attachment, copy mode, one queue per worker, 256 descriptors and 512 frames per direction, no worker pinning |
 
 Both echo latency studies and the original 64-byte peak searches reserved
-1,024 2 MiB hugepages per VM (2 GiB). The DPDK-only follow-up, efficiency,
-64 KiB bandwidth and gRPC latency studies used 128 pages (256 MiB), leaving more ordinary
+1,024 2 MiB hugepages per VM (2 GiB). The DPDK-only follow-up, echo efficiency,
+64 KiB bandwidth and both gRPC studies used 128 pages (256 MiB), leaving more ordinary
 memory available for [VMBus channel rings](peak-throughput.md#nic-failures-and-recovery).
 
 **These are not stock rdma-core results.** Both VMs had Ubuntu rdma-core,
@@ -70,14 +71,17 @@ control writes.
 ## Measured software
 
 All studies used the same hosts and RDMA runtime libraries. The gRPC
-study used new release builds of all three endpoint pairs from the
-sources committed in `65504e8`. For echo, the native pair (TCP, native RDMA and rsocket)
+latency study used release builds of all three endpoint pairs from the
+sources committed in `65504e8`. The gRPC efficiency study kept those
+servers and updated only the three clients for pacing.
+For echo, the native pair (TCP, native RDMA and rsocket)
 was built from net-bench `867d893712a525a79991938e20bd538a2cd49991`.
 The libfabric echo binaries matched those from the
 `9bcff6230d53ce12475374f296f39937d1d46b96` collection by SHA-256.
 
 | Case | net-bench controller | DPDK and XDP endpoints |
 |---|---|---|
+| gRPC efficiency | `ce2475b3b2c942aac66ab24748b51b44ace51051-dirty` ([source fingerprint](grpc-efficiency.md#reproduction)) | Paced DPDK client, gRPC latency server; XDP not run |
 | gRPC latency | `65504e81bcfe549652d167dca639c9548a440b51` | DPDK built from the sources in this revision; XDP not run |
 | 64 KiB `peak` | `410d31be1371e7a48fb352efdebed18aa824d216-dirty` ([controller fingerprint](peak-bandwidth.md#reproduction)) | DPDK hashes matched `latency`; XDP not run |
 | DPDK-only `peak` and `efficiency` | `6b1459e770a393ad56f73fed2c46e05fd338dfa6` | DPDK hashes matched `latency`; XDP not run |
@@ -89,7 +93,7 @@ The libfabric echo binaries matched those from the
 |---|---|
 | rdma-io | `e9a58a585d09c07c72b9582544aaf3261bf81ac2` |
 | libfabric-io | `7f0f79ca928c1b59e8e4e5008e2c2eab56b1324d` |
-| dpdk-net (64 KiB `peak`, gRPC latency) | `6c8cfe0ce3e35c9c71d985f532a7725921336fa6` (same source tree as `30b6750`) |
+| dpdk-net (64 KiB `peak`, both gRPC studies) | `6c8cfe0ce3e35c9c71d985f532a7725921336fa6` (same source tree as `30b6750`) |
 | dpdk-net (`latency`, 64-byte `peak`, `efficiency`) | `30b67508534287e11dd008ea1e8c0f14b0946528` |
 | dpdk-net (`latency-busy`) | `57b0511ea2ddefdb220987947d4e85e93fe4e582` |
 | xdp-net | `70c1f772ec0eac7464ae350b58e7b15897004aac` |
@@ -97,7 +101,15 @@ The libfabric echo binaries matched those from the
 <details>
 <summary>Deployed SHA-256 digests (libraries identical on both hosts)</summary>
 
-gRPC latency endpoints:
+gRPC efficiency clients:
+
+```text
+110fef2c2bab38a0ee49e914f12fcfefcb2c2812c9810d486f9f20055be55661  rdma-bench-client
+c1ec382e9f3286b2ebfaf6f0bb27e02bed58c72b108b7032217198f3f6ccb434  libfabric-bench-client
+85685515098961f40ab5b909daaa70a789e360a685f4c52f9a7341f5ad4a706a  dpdk-bench-client
+```
+
+gRPC latency endpoints (servers also used for gRPC efficiency):
 
 ```text
 d5efd4cee107283d4867a2a3ee0835d4aaea35cf0bd0824fd32b9bd65800c402  rdma-bench-server

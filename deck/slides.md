@@ -383,7 +383,7 @@ just bench sweep --workload echo --flavor tcp,rdma-read-fd,rdma-read \
 | p99 latency | Check tail cost alongside achieved throughput |
 
 Note:
-Use --dry-run to preview. A missed target is not a zero-cost result. For several offered rates, the report includes observed CPU and latency even for missed targets. Paced runs support echo and HTTP/1.1, not gRPC.
+Use --dry-run to preview. A missed target is not a zero-cost result. For several offered rates, the report includes observed CPU and latency even for missed targets. Paced runs support echo, gRPC and HTTP/1.1. HTTP/2 streams share the per-connection rate.
 
 ---
 

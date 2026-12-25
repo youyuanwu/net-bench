@@ -9,6 +9,7 @@ Their commands and defaults are not instructions for the standalone runner.
 
 | Date (UTC) | Environment | Case | Coverage |
 |---|---|---|---|
+| 2026-12-25 | [Azure MANA, Standard_F2als_v7](azure-mana-f2als-v7/current/README.md) | [Fixed-rate gRPC client CPU efficiency](azure-mana-f2als-v7/current/grpc-efficiency.md) | TLS, six flavors at 5k, 10k, 20k and 30k RPC/s, 72 matched samples |
 | 2026-12-25 | [Azure MANA, Standard_F2als_v7](azure-mana-f2als-v7/current/README.md) | [Unary gRPC latency](azure-mana-f2als-v7/current/grpc-latency.md) | TLS, 64 B request name, one outstanding RPC, nine flavors, three repeats each |
 | 2026-12-25 | [Azure MANA, Standard_F2als_v7](azure-mana-f2als-v7/current/README.md) | [Peak echo bandwidth](azure-mana-f2als-v7/current/peak-bandwidth.md) | 64 KiB, seven flavors, 48 fresh confirmations; payload Gbit/s per direction |
 | 2026-12-25 | [Azure MANA, Standard_F2als_v7](azure-mana-f2als-v7/current/README.md) | [Client CPU efficiency](azure-mana-f2als-v7/current/efficiency.md) | 64 B, six flavors at 10k, 50k and 100k req/s, 54 matched samples |

@@ -1,5 +1,6 @@
 //! The same TLS Greeter RPC on shared Tokio channels and queue-local TCP streams.
 
+use crate::load::{RateSchedule, per_conn_rate};
 use crate::{Measurement, metrics::BenchMetrics, spawn_resource_sampler};
 use greeter::greeter_client::GreeterClient;
 use greeter::greeter_server::{Greeter, GreeterServer};
@@ -15,6 +16,7 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -151,8 +153,18 @@ impl Channels {
         depth: usize,
         warmup: u64,
         duration: u64,
+        target_rps: Option<u64>,
     ) -> io::Result<Measurement> {
-        let result = measure(self.clients, payload, depth, warmup, duration, true).await?;
+        let result = measure(
+            self.clients,
+            payload,
+            depth,
+            warmup,
+            duration,
+            target_rps,
+            true,
+        )
+        .await?;
         self.tasks.close();
         self.tasks.wait().await;
         Ok(result)
@@ -193,18 +205,21 @@ pub async fn measure(
     depth: usize,
     warmup: u64,
     duration: u64,
+    target_rps: Option<u64>,
     fail_fast: bool,
 ) -> io::Result<Measurement> {
-    let start = Instant::now() + Duration::from_secs(warmup);
+    let origin = Instant::now();
+    let schedule = per_conn_rate(target_rps, clients.len()).map(|r| RateSchedule::new(r, origin));
+    let start = origin + Duration::from_secs(warmup);
     let end = start + Duration::from_secs(duration);
     let sampler = spawn_resource_sampler(start, end);
-    let (hist, errors) = run(clients, payload, depth, start, end, fail_fast).await?;
+    let (hist, errors) = run(clients, payload, depth, start, end, schedule, fail_fast).await?;
     Ok(Measurement::from_histogram(
         &hist,
         duration,
         payload,
         errors,
-        None,
+        target_rps,
         sampler.await??,
     ))
 }
@@ -215,6 +230,7 @@ async fn run<T>(
     depth: usize,
     start: Instant,
     end: Instant,
+    schedule: Option<RateSchedule>,
     fail_fast: bool,
 ) -> io::Result<(Histogram<u64>, u64)>
 where
@@ -224,7 +240,8 @@ where
 {
     let payload = "x".repeat(payload);
     let mut tasks = JoinSet::new();
-    if Instant::now() < start {
+    // Paced RPCs use one continuous schedule across warmup and measurement.
+    if schedule.is_none() && Instant::now() < start {
         for client in &clients {
             for _ in 0..depth {
                 let mut client = client.clone();
@@ -247,19 +264,47 @@ where
 
     let metrics = BenchMetrics::new(clients.len() * depth);
     for (conn, client) in clients.into_iter().enumerate() {
+        // Each free HTTP/2 slot claims the next time on this connection.
+        // Never hold the schedule lock while sleeping or executing the RPC.
+        let schedule = schedule.clone().map(|s| Arc::new(Mutex::new(s)));
         for sub in 0..depth {
             let mut client = client.clone();
             let metrics = metrics.clone();
             let name = payload.clone();
+            let schedule = schedule.clone();
             tasks.spawn(async move {
                 while Instant::now() < end {
-                    let sent = Instant::now();
-                    match client.say_hello(HelloRequest { name: name.clone() }).await {
-                        Ok(_) => metrics.record(conn * depth + sub, sent.elapsed()).await,
+                    let sent = if let Some(schedule) = &schedule {
+                        let due = schedule
+                            .lock()
+                            .expect("gRPC rate schedule poisoned")
+                            .issue();
+                        if due > Instant::now() {
+                            tokio::time::sleep_until(due.min(end).into()).await;
+                        }
+                        if Instant::now() >= end {
+                            break;
+                        }
+                        due
+                    } else {
+                        Instant::now()
+                    };
+                    let result = client.say_hello(HelloRequest { name: name.clone() }).await;
+                    let done = Instant::now();
+                    let measured = schedule.is_none() || (start..end).contains(&done);
+                    match result {
+                        Ok(_) if measured => {
+                            metrics
+                                .record(conn * depth + sub, done.duration_since(sent))
+                                .await
+                        }
+                        Ok(_) => {}
                         Err(e) if fail_fast => return Err(io::Error::other(e)),
                         Err(e) => {
                             tracing::trace!(conn, error = %e, "RPC failed");
-                            metrics.record_error();
+                            if measured {
+                                metrics.record_error();
+                            }
                         }
                     }
                 }
@@ -329,6 +374,7 @@ impl QueueClients {
         depth: usize,
         start: Instant,
         end: Instant,
+        schedule: Option<RateSchedule>,
     ) -> io::Result<Histogram<u64>> {
         let clients = self
             .senders
@@ -341,7 +387,12 @@ impl QueueClients {
                 GreeterClient::with_origin(service, self.origin.clone())
             })
             .collect();
-        let (hist, _) = run(clients, payload, depth, start, end, true).await?;
+        let (hist, errors) = run(clients, payload, depth, start, end, schedule, true).await?;
+        if errors != 0 {
+            return Err(io::Error::other(format!(
+                "{errors} gRPC latency recording errors"
+            )));
+        }
         while let Some(done) = self.drivers.join_next().await {
             done?.map_err(io::Error::other)?;
         }
@@ -386,7 +437,7 @@ async fn shared_and_queue_clients_multiplex_tls_rpcs_and_drain() -> io::Result<(
     let acceptor = build_acceptor(&cert, &key)?;
     let address = "192.0.2.1:50051".parse().unwrap();
     let run = async {
-        for local in [false, true] {
+        for (local, paced) in [(false, false), (true, false), (false, true), (true, true)] {
             let mut servers = JoinSet::new();
             let mut streams = Vec::new();
             for _ in 0..2 {
@@ -394,17 +445,41 @@ async fn shared_and_queue_clients_multiplex_tls_rpcs_and_drain() -> io::Result<(
                 servers.spawn_local(serve(server, acceptor.clone()));
                 streams.push(client);
             }
-            if local {
+            if local && paced {
+                let clients = QueueClients::connect(streams, address, &cert).await?;
+                let start = Instant::now();
+                // One overdue RPC per connection. Its scheduled time predates
+                // measurement, but its reply arrives inside the window.
+                let schedule = RateSchedule::new(1.0, start - Duration::from_millis(100));
+                let hist = clients
+                    .measure(
+                        64,
+                        4,
+                        start,
+                        start + Duration::from_millis(250),
+                        Some(schedule),
+                    )
+                    .await?;
+                assert_eq!(hist.len(), 2);
+                assert!(hist.min() >= 99_000);
+            } else if local {
                 let clients = QueueClients::connect(streams, address, &cert).await?;
                 let start = Instant::now() + Duration::from_millis(50);
                 let hist = clients
-                    .measure(8192, 4, start, start + Duration::from_millis(250))
+                    .measure(8192, 4, start, start + Duration::from_millis(250), None)
                     .await?;
                 assert!(hist.len() >= 8);
             } else {
                 let clients = channels(streams, address, &cert).await?;
-                let stats = clients.measure(8192, 4, 0, 1).await?;
-                assert!(stats.total_requests >= 8);
+                let stats = clients
+                    .measure(8192, 4, u64::from(paced), 1, paced.then_some(8))
+                    .await?;
+                if paced {
+                    assert_eq!(stats.target_rps, Some(8.0));
+                    assert_eq!(stats.total_requests, 8);
+                } else {
+                    assert!(stats.total_requests >= 8);
+                }
                 assert_eq!(stats.errors, 0);
             }
             while let Some(done) = servers.join_next().await {

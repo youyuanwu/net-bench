@@ -215,7 +215,8 @@ The client establishes TLS before warmup. TCP, native RDMA, rsocket and
 libfabric use Tonic channels. DPDK and XDP use the same generated Tonic
 service and client with queue-local Hyper HTTP/2 connections so sockets
 never move between workers. No kernel TCP relay is involved.
-Use `run` or `sweep` without `--rate`; `collect` and `peak` remain echo-only.
+Use `run` or `sweep` with an optional [fixed rate](#fixed-rates-and-loaded-latency);
+`collect` and `peak` remain echo-only.
 On MANA kernels affected by [#15](https://github.com/youyuanwu/net-bench/issues/15),
 select flavors explicitly to omit XDP.
 
@@ -293,12 +294,12 @@ Peak searches do not support matched-load `--baseline` comparisons.
 Run `efficiency` separately from the latency cases. It uses 64-byte echoes
 on 16 connections at depth 4 and requires one explicit `--rate` shared by all flavors.
 Choose a target the hardware can sustain across all flavors being compared.
-For multiple rates, custom loads or HTTP/1.1, use `sweep --rate`.
+For multiple rates, custom loads, gRPC or HTTP/1.1, use `sweep --rate`.
 Each positive integer is the **total**
 offered requests per second for one client, split evenly across its
 connections. The client measures latency from the scheduled issue time,
 so delays accumulate when it falls behind. Without `--rate`, the usual
-closed-loop collection is unchanged. gRPC cannot be combined with `--rate`.
+closed-loop collection is unchanged.
 
 ```sh
 # Compare the named efficiency case at one common target.
@@ -306,16 +307,29 @@ just bench collect --case efficiency --rate 100000 --flavor tcp,dpdk,xdp,rdma-re
 # Compare client CPU cost at one target across TCP and native RDMA.
 just bench sweep --profile smoke --workload echo,http1 --connections 2 \
     --flavor tcp,rdma-read --rate 1000
+# Compare matched gRPC CPU cost at each target (one report per rate).
+for rate in 5000 10000 20000 30000; do
+    just bench sweep --workload grpc --payload 64 --connections 16 \
+        --in-flight 4 --threads 1 --rate "$rate" \
+        --flavor tcp,rdma-read,rdma-read-fd,fabric-read,rsocket,dpdk-adaptive
+done
 # Sweep offered load at a fixed per-connection queue capacity.
 just bench sweep --profile smoke --flavor tcp,rdma-read,fabric-read-busy \
     --in-flight 4 --rate 1000,10000,100000
 ```
 
 Each rate is measured at every eligible load in the selected profile.
-Paced echo in `sweep` and `run` defaults to a single `--in-flight 64` capacity per connection
+Paced echo and gRPC in `sweep` and `run` default to a single `--in-flight 64` capacity per connection
 instead of the profile's depth sweep. Override it with `--in-flight` to
 fit the expected per-connection rate times latency. HTTP/1.1 stays at
 depth one. A low capacity can limit achieved throughput.
+
+For gRPC, concurrent HTTP/2 streams on a connection share one schedule
+across warmup and measurement. Neither depth nor worker count multiplies
+the target. Only replies completed during measurement count, including
+late warmup replies. RPCs still outstanding at the cutoff drain without
+contributing to throughput or latency. Redeploy the updated clients
+before using gRPC pacing on remote hosts.
 
 Each connection schedules its first request at startup and then one
 every `connections / rate` seconds. Planning rejects a rate/connection

@@ -486,7 +486,13 @@ pub async fn run_stream_client(opts: &ClientOpts, mode: &str, transport: &str) -
                 let clients = bench_common::grpc::channels(streams, addr, &opts.cert).await?;
                 supervisor.measuring(opts)?;
                 let measurement = clients
-                    .measure(opts.payload, opts.in_flight, opts.warmup, opts.duration)
+                    .measure(
+                        opts.payload,
+                        opts.in_flight,
+                        opts.warmup,
+                        opts.duration,
+                        opts.target_rps,
+                    )
                     .await?;
                 Ok(opts.result(mode, transport, opts.in_flight, measurement))
             } else {

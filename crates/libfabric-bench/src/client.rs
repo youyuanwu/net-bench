@@ -40,9 +40,6 @@ fn main() -> Result {
     let opts = args.opts;
     opts.validate()?;
     let target_rps = args.client.target_rps.map(NonZeroU64::get);
-    if opts.mode == "rh2" && target_rps.is_some() {
-        return Err("gRPC does not support --target-rps".into());
-    }
     let limit = Duration::from_secs(args.warmup)
         .checked_add(Duration::from_secs(args.duration))
         .and_then(|d| d.checked_add(DRAIN))
@@ -82,7 +79,13 @@ fn main() -> Result {
             match ready {
                 Workload::Grpc(clients) => {
                     let measurement = clients
-                        .measure(opts.payload, opts.in_flight, args.warmup, args.duration)
+                        .measure(
+                            opts.payload,
+                            opts.in_flight,
+                            args.warmup,
+                            args.duration,
+                            target_rps,
+                        )
                         .await?;
                     Ok(opts.report(measurement))
                 }

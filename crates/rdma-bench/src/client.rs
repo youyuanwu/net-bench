@@ -29,9 +29,6 @@ struct Args {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
     let endpoint = args.endpoint;
-    if args.client.target_rps.is_some() && matches!(endpoint.mode.as_str(), "rh2" | "tcp") {
-        return Err("--target-rps is only supported for echo and HTTP/1.1".into());
-    }
     let runtime = endpoint.runtime(args.threads)?;
     let opts = ClientOpts {
         completion_mode: endpoint.completion_mode.unwrap_or_default(),

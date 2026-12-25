@@ -132,6 +132,7 @@ async fn run_channel_clients(
         depth,
         opts.warmup,
         opts.duration,
+        opts.target_rps,
         mode == "rh2",
     )
     .await?;

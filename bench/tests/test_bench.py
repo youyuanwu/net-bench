@@ -207,7 +207,7 @@ class FlavorTests(unittest.TestCase):
 
     def test_grpc_all_flavors_use_tls_on_both_endpoints(self):
         _, points = plan("--profile", "smoke", "--workload", "grpc", "--flavor", ",".join(grid.FLAVORS),
-                         "--connections", "2", "--in-flight", "4")
+                         "--connections", "2", "--in-flight", "4", "--rate", "5000")
         self.assertEqual([p.flavor.name for p in points], list(grid.FLAVORS))
         for point in points:
             backend = adapter(point)
@@ -223,6 +223,7 @@ class FlavorTests(unittest.TestCase):
                     cert_dir = "/usr/local/libexec/net-bench" if backend.privileged else "/tmp/tls"
                     self.assertEqual(args["--cert"], f"{cert_dir}/cert.pem")
                     self.assertEqual(args.get("--key"), f"{cert_dir}/key.pem" if role == "server" else None)
+                    self.assertEqual(args.get("--target-rps"), "5000" if role == "client" else None)
                     self.assertEqual(args["--mode"], "rh2" if backend.uses_rdma else "tcp")
                     if role == "client":
                         self.assertEqual((args["--connections"], args["--in-flight"]), ("2", "4"))
@@ -344,11 +345,14 @@ class OfferedRateTests(unittest.TestCase):
         self.assertIn("target=50", report.exclusion(dict(point=fabric.archive(), role="client",
                                                         kind="capacity", reason="test")))
 
-    def test_invalid_combinations_fail_before_discovery(self):
-        with patch.object(collect, "prepare") as prepare:
-            with self.assertRaisesRegex(ValueError, "--rate"):
-                cli.main(["sweep", "--rate", "100", "--preflight", "--workload", "echo,grpc"])
-            prepare.assert_not_called()
+    def test_paced_grpc_depth_and_measurement_window(self):
+        _, mixed = plan("--profile", "smoke", "--workload", "echo,grpc,http1", "--flavor", "tcp",
+                        "--rate", "5000,10000")
+        self.assertEqual([(p.load.workload, p.load.in_flight, p.load.target_rps) for p in mixed],
+                         [(w, d, r) for w, d in (("echo", 64), ("grpc", 64), ("http1", 1))
+                          for r in (5000, 10000)])
+        with self.assertRaisesRegex(ValueError, "schedules no requests"):
+            plan("--profile", "smoke", "--workload", "grpc", "--connections", "16", "--rate", "1")
 
     def test_target_and_open_loop_metrics_are_required_before_archiving(self):
         _, (point,) = plan("--profile", "smoke", "--flavor", "tcp", "--rate", "100")

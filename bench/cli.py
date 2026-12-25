@@ -50,7 +50,7 @@ def load_options(p, *, single=False, named=False, search=False):
         p.add_argument("--workload", type=axis(STREAM_MODES), default=["echo"], help="echo, grpc, http1")
         for key in ("payload", "connections", "in-flight"):
             p.add_argument("--" + key, type=axis(), help="positive integer" if single else "comma-separated positive integers")
-        rate_help = "echo/http1: target req/s" if single else "echo/http1: one target req/s or a comma-separated rate sweep"
+        rate_help = "total target req/s" if single else "one total target req/s or a comma-separated rate sweep"
         p.add_argument("--rate", type=axis(), help=rate_help)
     if not search:
         p.add_argument("--threads", type=number, default=1, help="workers per endpoint")

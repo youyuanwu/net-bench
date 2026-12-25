@@ -231,6 +231,7 @@ fn ring_sample(
     use std::sync::atomic::AtomicUsize;
     use tokio_util::sync::CancellationToken;
 
+    let paced = mode == bench_common::queue::Mode::Grpc;
     let load = Load {
         mode,
         cert,
@@ -240,7 +241,10 @@ fn ring_sample(
         payload: 64.try_into()?,
         warmup: 0,
         duration: 1.try_into()?,
-        client: bench_common::ClientArgs::default(),
+        client: bench_common::ClientArgs {
+            target_rps: paced.then_some(20.try_into()?),
+            ..Default::default()
+        },
     };
     let group = Arc::new(Group::new(load, 1));
     let shared = group.clone();
@@ -282,6 +286,10 @@ fn ring_sample(
         });
     let row = group.combine("dpdk", receive)?;
     assert!(row.measurement.total_requests > 0);
+    if paced {
+        assert_eq!(row.measurement.target_rps, Some(20.0));
+        assert_eq!(row.measurement.total_requests, 20);
+    }
     assert_eq!(row.measurement.errors, 0);
     Ok(())
 }

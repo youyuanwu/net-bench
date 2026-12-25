@@ -1,7 +1,7 @@
 //! Synchronized load and reporting for queue-local userspace TCP clients.
 
 use crate::echo::{merge_connections, stream_client_conn, stream_echo_conn};
-use crate::load::per_conn_rate;
+use crate::load::{RateSchedule, per_conn_rate};
 use crate::{BenchResult, ClientArgs, Measurement, grpc, histogram, spawn_resource_sampler};
 use hdrhistogram::Histogram;
 use openssl::ssl::SslAcceptor;
@@ -81,12 +81,6 @@ pub struct Load {
 
 impl Load {
     pub fn validate_peer(&self, bind: Ipv4Addr) -> io::Result<()> {
-        if self.mode == Mode::Grpc && self.client.target_rps.is_some() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "gRPC does not support --target-rps",
-            ));
-        }
         let peer = *self.connect.ip();
         if self.connect.port() == 0 || peer == bind || peer.octets()[..3] != bind.octets()[..3] {
             return Err(io::Error::new(
@@ -131,24 +125,32 @@ impl Group {
         streams: Vec<impl AsyncRead + AsyncWrite + Unpin + 'static>,
     ) -> io::Result<Sample> {
         let load = &self.load;
+        let rate = per_conn_rate(
+            load.client.target_rps.map(NonZeroU64::get),
+            load.connections.get(),
+        );
         let (hist, sampler) = match load.mode {
             Mode::Grpc => {
                 let clients =
                     grpc::QueueClients::connect(streams, load.connect.into(), &load.cert).await?;
                 let (start, end, sampler) = self.window(queue).await;
+                let schedule =
+                    rate.map(|r| RateSchedule::new(r, start - Duration::from_secs(load.warmup)));
                 (
                     clients
-                        .measure(load.payload.get(), load.in_flight.get(), start, end)
+                        .measure(
+                            load.payload.get(),
+                            load.in_flight.get(),
+                            start,
+                            end,
+                            schedule,
+                        )
                         .await?,
                     sampler,
                 )
             }
             Mode::Echo => {
                 let payload: Arc<[u8]> = vec![b'x'; load.payload.get()].into();
-                let rate = per_conn_rate(
-                    load.client.target_rps.map(NonZeroU64::get),
-                    load.connections.get(),
-                );
                 let (start, end, sampler) = self.window(queue).await;
                 let mut tasks = JoinSet::new();
                 for stream in streams {
