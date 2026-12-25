@@ -2,7 +2,8 @@
 
 | Date (UTC) | Report | Samples |
 |---|---|---:|
-| 2026-12-25 | [Peak throughput: 64-byte echo](peak-throughput.md) | 275 accepted in seven completed searches |
+| 2026-12-25 | [Client CPU efficiency: 64-byte echo](efficiency.md) | 54/54 matched |
+| 2026-12-25 | [Peak throughput: 64-byte echo](peak-throughput.md) | 304 accepted in eight completed searches |
 | 2026-12-25 | [Latency: 64-byte echo](latency.md) | 18/18 |
 | 2026-12-24 | [Busy-poll latency: 64-byte echo](latency-busy.md) | 15/15 |
 
@@ -27,15 +28,16 @@ they were allocated outside the pool. The fix distinguishes the two memory
 models. Neither the installed `linux-azure` 7.0.0-1024.25 headers nor the
 7.0.0-1027.28 candidate headers showed the additional RX queue information
 used by that fix. Verify the fix on both hosts and repeat the measurements
-with clean kernel logs before using XDP for comparisons.
+with clean kernel logs before using XDP for comparisons. Tracked in
+[net-bench #15](https://github.com/youyuanwu/net-bench/issues/15).
 
 ## Test environment
 
 Two Azure `Standard_F2als_v7` VMs in UK South ran a separate client and
 server. Each had two physical AMD EPYC 9V45 cores, no SMT, one NUMA node
 and 3905 MiB of guest-visible RAM. Both ran Ubuntu 26.04.1 LTS with kernel
-`7.0.0-1024-azure`. Latency used one worker per endpoint. Peak discovery
-tested one and two workers per endpoint.
+`7.0.0-1024-azure`. Latency and efficiency used one worker per endpoint.
+Peak discovery tested one and two workers per endpoint.
 
 The three RDMA paths used the primary NIC's MANA RoCEv2 port
 `roceP30832p0s0/1`. Kernel TCP, DPDK and AF_XDP used the dedicated secondary NIC on
@@ -47,9 +49,14 @@ comparisons across different network paths, not just different APIs.
 | Kernel TCP | Tokio, TCP_NODELAY |
 | Native RDMA | rdma-io v3 read-ring, 4096-byte maximum message, depth 43 |
 | Libfabric | libfabric 2.1.0, verbs provider, read-ring, 4096-byte maximum message, depth 43 |
-| Rsocket | librdmacm, blocking `rpoll` in `latency` or zero-timeout `rpoll` on the shared Tokio runtime in `latency-busy` and `peak` |
-| DPDK | 25.11.3, NetVSC with MANA VF, one queue per worker starting at lcore 0, 1024 RX and 1024 TX descriptors requested per queue, 1024 reserved 2 MiB hugepages |
+| Rsocket | librdmacm, blocking `rpoll` in `latency` and `efficiency` or zero-timeout `rpoll` on the shared Tokio runtime in `latency-busy` and `peak` |
+| DPDK | 25.11.3, NetVSC with MANA VF, one queue per worker starting at lcore 0, 1024 RX and 1024 TX descriptors requested per queue |
 | AF_XDP | Native XDP attachment, copy mode, one queue per worker, 256 descriptors and 512 frames per direction, no worker pinning |
+
+Both latency studies and the original peak searches reserved 1,024
+2 MiB hugepages per VM (2 GiB). The DPDK-only peak searches and all
+efficiency collections used 128 pages (256 MiB), leaving more ordinary
+memory available for [VMBus channel rings](peak-throughput.md#nic-failures-and-recovery).
 
 **These are not stock rdma-core results.** Both VMs had Ubuntu rdma-core,
 ibverbs-providers, libibverbs and librdmacm `61.0-2ubuntu3`. All three RDMA
@@ -68,7 +75,8 @@ The libfabric binaries matched those from the
 
 | Case | net-bench controller | DPDK and XDP endpoints |
 |---|---|---|
-| `peak` | `0502c6fe0bd0a7a8fa32290f1980d6fbb784dbe5-dirty` ([controller fingerprint](peak-throughput.md#reproduction)) | Same hashes as `latency` in the interrupted search only; neither ranked |
+| DPDK-only `peak` and `efficiency` | `6b1459e770a393ad56f73fed2c46e05fd338dfa6` | DPDK hashes matched `latency`; XDP not run |
+| Original `peak` searches | `0502c6fe0bd0a7a8fa32290f1980d6fbb784dbe5-dirty` ([controller fingerprint](peak-throughput.md#reproduction)) | Same hashes as `latency` in the interrupted search only; neither ranked in those searches |
 | `latency` | `5e5293f3806b8a1afd2613ef254153fbd7641350` | Built from the sources in this revision with adaptive polling support |
 | `latency-busy` | `867d893712a525a79991938e20bd538a2cd49991` | Binaries matched the `9bcff62` collection; benchmark crates and measurement code were unchanged |
 
@@ -76,7 +84,7 @@ The libfabric binaries matched those from the
 |---|---|
 | rdma-io | `e9a58a585d09c07c72b9582544aaf3261bf81ac2` |
 | libfabric-io | `7f0f79ca928c1b59e8e4e5008e2c2eab56b1324d` |
-| dpdk-net (`latency`) | `30b67508534287e11dd008ea1e8c0f14b0946528` |
+| dpdk-net (`latency`, `peak`, `efficiency`) | `30b67508534287e11dd008ea1e8c0f14b0946528` |
 | dpdk-net (`latency-busy`) | `57b0511ea2ddefdb220987947d4e85e93fe4e582` |
 | xdp-net | `70c1f772ec0eac7464ae350b58e7b15897004aac` |
 

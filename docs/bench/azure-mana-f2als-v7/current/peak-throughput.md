@@ -2,15 +2,15 @@
 
 2026-12-25 UTC | [Azure MANA, Standard_F2als_v7](README.md)
 
-**`rsocket-busy` completed 4.43 million echoes/s** with two workers per
+**Busy-poll DPDK completed 8.87 million echoes/s** with two workers per
 endpoint, 64 connections and 256 requests in flight per connection.
-At 48 connections it delivered **99.9% of that rate** with a lower p99:
-5,103 us instead of 6,855 us. The repeat ranges overlap, so 48 connections
-is the better tradeoff if tail latency matters.
+Reducing depth to 192 retained **97.9% of the rate** (8.69 million/s)
+and cut p99 by 20%, from 2,065 to 1,651 us.
 
 These are the best **confirmed loads we tested**, not hardware ceilings.
-DPDK and AF_XDP did not reach confirmation and are not ranked. Several
-RDMA searches required smaller grids after runtime failures.
+DPDK and several RDMA searches required smaller grids after runtime
+failures. AF_XDP did not reach confirmation and is not ranked. For CPU
+cost at the same rate, see [client CPU efficiency](efficiency.md).
 
 ## Best confirmed loads
 
@@ -21,6 +21,7 @@ client-side; p99 is the median of the runs' p99s, not a pooled percentile.
 
 | Flavor | Connections | Depth | Req/s | p50 (us) | p99 (us) | CPU (us/op) |
 |---|---:|---:|---:|---:|---:|---:|
+| `dpdk` | 64 | 256 | 8,874,615.4 | 1,854 | 2,065 | 0.225 |
 | `rsocket-busy` | 64 | 256 | 4,431,367.0 | 3,393 | 6,855 | 0.441 |
 | `rdma-read-fd` | 64 | 32 | 2,155,819.4 | 823 | 1,224 | 0.925 |
 | `rdma-read-busy` | 22 | 32 | 1,875,397.8 | 374 | 470 | 1.052 |
@@ -28,14 +29,18 @@ client-side; p99 is the median of the runs' p99s, not a pooled percentile.
 | `fabric-read` | 64 | 32 | 1,734,788.6 | 1,187 | 1,962 | 1.151 |
 | `tcp` | 64 | 16 | 372,097.8 | 2,695 | 4,049 | 5.348 |
 
-- Busy rsocket reached 11.9 times the **independently tuned** TCP rate.
-  It allowed 16,384 outstanding requests versus TCP's 1,024. RDMA used
-  the primary NIC and TCP the secondary. This is not a same-load speedup.
+- DPDK and busy rsocket selected the same load. DPDK reached twice the
+  rsocket rate and 23.9 times the **independently tuned** TCP rate. The
+  TCP winner allowed 1,024 outstanding requests versus 16,384 for DPDK.
+  RDMA used the primary NIC; DPDK and TCP used the secondary. DPDK ran
+  later with a smaller hugepage reservation. These were not paired runs.
+- At 48 connections, busy rsocket retained 99.9% of its winning rate
+  with a lower p99 (5,103 us). The repeat ranges overlap.
 - Native dedicated FD led the read-ring flavors. Its 48-connection finalist
   gave up 1.1% throughput for a p99 of 959 us. Native busy polling had the
   lowest p99 among the winners, but its shared CQ budget capped connections
   at 22 (45 receive entries each, 1,024 available).
-- All five RDMA winners reached their search's maximum depth. Only TCP
+- DPDK and all five RDMA winners reached their search's maximum depth. Only TCP
   completed the entire default grid. The data do not establish whether
   deeper pipelines or more connections would improve these results.
 
@@ -61,6 +66,8 @@ search, including the first, shallower native busy search.
 | `rsocket-busy` | 2 | 64 | 256 | 4,414,125.8 | 4,431,367.0 | 4,431,912.0 |
 | `rdma-read-busy` | 2 | 22 | 32 | 1,881,657.4 | 1,875,397.8 | 1,844,851.2 |
 | `rdma-read-busy` | 2 | 20 | 32 | 1,742,919.6 | 1,742,354.0 | 1,800,135.6 |
+| `dpdk` | 2 | 64 | 256 | 8,874,615.4 | 8,873,158.0 | 8,947,112.6 |
+| `dpdk` | 2 | 64 | 192 | 8,689,577.8 | 8,602,426.2 | 8,741,545.4 |
 
 ## Reproduction
 
@@ -78,6 +85,8 @@ Run once per row below, substituting the listed axes:
 ```sh
 just bench peak --flavor rdma-read-fd --payload 64 --threads 1,2 \
     --connections 4,16,32,64 --in-flight 4,16,32
+just bench peak --flavor dpdk --payload 64 --threads 2 \
+    --connections 16,32,64,96,128 --in-flight 16,64,128,256
 ```
 
 Archive IDs omit the shared `20261225T` prefix. Midpoints are
@@ -93,20 +102,22 @@ were connections `1,4,16,32,64,128,256,512,1024` and depths `1,4,16,64,256`.
 | `030225.670915Z` | `rdma-read-fd` | 1,2 | 4,16,32,64 | 4,16,32 | 48/32, 64/24 | 32 |
 | `031443.801664Z` | `rsocket-busy` | 1,2 | 4,16,32,64 | 16,64,256 | 48/256, 64/160 | 32 |
 | `032058.076900Z` | `rdma-read-busy` | 2 | 16,19,22 | 16,32 | 20/32, 22/24 | 14 |
+| `045000.380464Z` | `dpdk` | 2 | 16,32,64,96,128 | 16,64,128,256 | 48/256, 80/256, 64/192 | 29 |
 
 The [host and binary identities](README.md) matched the latency deployment.
-The controller included the uncommitted peak implementation on `0502c6f`.
-Its source fingerprint was
+The original searches used the uncommitted peak implementation on `0502c6f`.
+The DPDK-only searches used clean revision `6b1459e`. Both had the same
+Python controller fingerprint:
 `94b1248dd15003337b28112535033cddc5cda272b060b4e4c3a42fd77bc475ad`
 (`LC_ALL=C` sorted paths under `bench/`, Python sources excluding tests,
 `sha256sum` of the `sha256sum` listing from the repository root).
 
 ## Failures and validation
 
-**Seven completed searches:** 216 discovery, 17 refinement and 42
-confirmation samples, **550,672,482 requests with zero reported client
+**Eight completed searches:** 236 discovery, 20 refinement and 48
+confirmation samples, **972,953,647 requests with zero reported client
 errors**. No hardware exclusions on these grids. Offline regeneration
-reproduced all seven reports and both CSVs per search byte for byte.
+reproduced all eight reports and both CSVs per search byte for byte.
 Server readiness and shutdown events were present for each accepted sample.
 
 - Two native FD attempts failed during connection setup (completion status
@@ -118,7 +129,7 @@ Server readiness and shutdown events were present for each accepted sample.
   before server drain, consistent with closing pipelined connections with
   outstanding replies. The clients reported no request errors.
 
-**Six interrupted single-flavor searches:** 178 accepted probes and eight
+**Seven interrupted single-flavor searches:** 236 accepted probes and ten
 failed attempts, all outside the ranking. The following failures motivated
 the revised grids; they were not counted as zero throughput.
 
@@ -130,6 +141,7 @@ the revised grids; they were not counted as zero throughput.
 | `025130.921553Z` | `fabric-read-busy` | 2, 16, 64 | A stream completed no measured requests |
 | `030800.368178Z` | `rsocket-busy` | 2, 64, 1 and 1, 128, 4 | Client timeouts; the first passed on resume |
 | `031852.509880Z` | `rdma-read-busy` | 1, 22, 32 | A stream completed no measured requests; followed up with two workers only |
+| `043242.829984Z` | `dpdk` | 1, 128, 256 | A stream completed no measured requests, including on strict resume |
 
 Across the single-flavor campaign, **including failures**, MANA requester
 timeouts rose by 74 on the server and 577 on the client. Client retry
@@ -138,7 +150,7 @@ on the server. Both ports recorded receiver-not-ready notifications.
 These are port-wide counters, not errors attributable to individual
 confirmed runs. RDMA resources returned to the idle baseline.
 
-### Why DPDK and AF_XDP are missing
+### NIC failures and recovery
 
 The initial `just bench peak` archive `014759.711889Z` admitted 525 of
 720 discovery loads. Preflight excluded 100 for queue-pair limits, 40
@@ -163,8 +175,20 @@ subchannel, not the primary allocation.
 in all 15 probes, with one and two queues, despite zero reported AF_XDP
 RX drops or ring-full events. Client SSH temporarily stalled. The logs
 do not establish that XDP caused the DPDK allocation failures or the SSH
-stall. Both NIC backends were paused rather than extrapolating peaks.
+stall. AF_XDP stayed paused for the follow-up.
 
 Both VMs recovered without a reboot or redeployment. The data NICs had
 their original `hv_netvsc` driver, addresses, routes, two VF channels and
 RSS tables, no XDP attachment, and all 1,024 hugepages free per host.
+
+**DPDK follow-up:** After reducing the reservation to 128 pages per VM,
+the default DPDK-only grid passed 58 probes before the one-worker stall
+above. Both attempts established 128 connections but at least one stream
+made no measured progress. This was not a channel startup failure.
+The fastest probes used two workers, so a new search covered those loads
+and confirmed both finalists. All 29 samples passed on the first attempt,
+totaling 422,281,165 requests. All accepted samples showed bidirectional
+VF traffic. DPDK reported no free 1 GiB pages; the pool used 2 MiB pages.
+Neither host logged a new kernel warning or page allocation failure during
+the DPDK follow-up. Both NICs returned to their original state with all
+128 pages free.

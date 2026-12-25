@@ -46,7 +46,7 @@ The [default reservation](../README.md#azure-dpdk-host-preparation) is
 2 MiB hugepages every 20 ms showed peak use of 24 MiB with one queue and
 44 MiB with two on each host (64-byte echo, 16 connections, depth 4).
 These are observed values, not limits. Leave ordinary memory available:
-the [NetVSC channel rings](bench/azure-mana-f2als-v7/current/peak-throughput.md#why-dpdk-and-af_xdp-are-missing)
+the [NetVSC channel rings](bench/azure-mana-f2als-v7/current/peak-throughput.md#nic-failures-and-recovery)
 need contiguous kernel allocations outside the hugepage pool.
 
 - **Multiple queues:** Use DPDK 25.11.3 on the build controller and DPDK
