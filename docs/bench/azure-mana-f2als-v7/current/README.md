@@ -2,10 +2,11 @@
 
 | Date (UTC) | Report | Samples |
 |---|---|---:|
+| 2026-12-25 | [Peak throughput: 64-byte echo](peak-throughput.md) | 275 accepted in seven completed searches |
 | 2026-12-25 | [Latency: 64-byte echo](latency.md) | 18/18 |
 | 2026-12-24 | [Busy-poll latency: 64-byte echo](latency-busy.md) | 15/15 |
 
-Both cases used **one connection at in-flight depth 1**: one 64-byte echo
+Both latency cases used **one connection at in-flight depth 1**: one 64-byte echo
 request outstanding across the entire client. The read-ring depth of 43
 below is a transport setting, not the number of outstanding echo requests.
 
@@ -14,7 +15,8 @@ below is a transport setting, not the number of outstanding echo requests.
 Two Azure `Standard_F2als_v7` VMs in UK South ran a separate client and
 server. Each had two physical AMD EPYC 9V45 cores, no SMT, one NUMA node
 and 3905 MiB of guest-visible RAM. Both ran Ubuntu 26.04.1 LTS with kernel
-`7.0.0-1024-azure`. The benchmark used one worker per endpoint.
+`7.0.0-1024-azure`. Latency used one worker per endpoint. Peak discovery
+tested one and two workers per endpoint.
 
 The three RDMA paths used the primary NIC's MANA RoCEv2 port
 `roceP30832p0s0/1`. Kernel TCP, DPDK and AF_XDP used the dedicated secondary NIC on
@@ -23,12 +25,12 @@ comparisons across different network paths, not just different APIs.
 
 | Path | Configuration on both hosts |
 |---|---|
-| Kernel TCP | Tokio, TCP_NODELAY, latency case only |
+| Kernel TCP | Tokio, TCP_NODELAY |
 | Native RDMA | rdma-io v3 read-ring, 4096-byte maximum message, depth 43 |
 | Libfabric | libfabric 2.1.0, verbs provider, read-ring, 4096-byte maximum message, depth 43 |
-| Rsocket | librdmacm, blocking `rpoll` in `latency` or zero-timeout `rpoll` on the shared Tokio runtime in `latency-busy` |
-| DPDK | 25.11.3, NetVSC with MANA VF, one queue on lcore 0, 128 RX and 128 TX descriptors requested, 1024 reserved 2 MiB hugepages |
-| AF_XDP | Native XDP attachment, copy mode, one queue, 256 descriptors and 512 frames per direction, no worker pinning |
+| Rsocket | librdmacm, blocking `rpoll` in `latency` or zero-timeout `rpoll` on the shared Tokio runtime in `latency-busy` and `peak` |
+| DPDK | 25.11.3, NetVSC with MANA VF, one queue per worker starting at lcore 0, 1024 RX and 1024 TX descriptors requested per queue, 1024 reserved 2 MiB hugepages |
+| AF_XDP | Native XDP attachment, copy mode, one queue per worker, 256 descriptors and 512 frames per direction, no worker pinning |
 
 **These are not stock rdma-core results.** Both VMs had Ubuntu rdma-core,
 ibverbs-providers, libibverbs and librdmacm `61.0-2ubuntu3`. All three RDMA
@@ -39,7 +41,7 @@ control writes.
 
 ## Measured software
 
-The two collections used the same hosts, runtime libraries and native
+All studies used the same hosts, runtime libraries and native
 and libfabric binaries. The native pair (TCP, native RDMA and rsocket)
 was built from net-bench `867d893712a525a79991938e20bd538a2cd49991`.
 The libfabric binaries matched those from the
@@ -47,6 +49,7 @@ The libfabric binaries matched those from the
 
 | Case | net-bench controller | DPDK and XDP endpoints |
 |---|---|---|
+| `peak` | `0502c6fe0bd0a7a8fa32290f1980d6fbb784dbe5-dirty` ([controller fingerprint](peak-throughput.md#reproduction)) | Same hashes as `latency` in the interrupted search only; neither ranked |
 | `latency` | `5e5293f3806b8a1afd2613ef254153fbd7641350` | Built from the sources in this revision with adaptive polling support |
 | `latency-busy` | `867d893712a525a79991938e20bd538a2cd49991` | Binaries matched the `9bcff62` collection; benchmark crates and measurement code were unchanged |
 

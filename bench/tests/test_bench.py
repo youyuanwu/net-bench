@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import cli
 import collect
 import grid
+import peak
 import local
 import preflight
 import rdma_probe
@@ -797,6 +798,97 @@ class PreflightTests(unittest.TestCase):
             self.assertIn("echo / scaling", (directory / "report.md").read_text())
             self.assertIn("need 2880, limit 2048", (directory / "report.md").read_text())
             self.assertEqual(len((directory / "summary.csv").read_text().splitlines()), 1)
+
+
+class PeakTests(unittest.TestCase):
+    def test_default_discovery_prefers_busy_paths_and_filters_hardware(self):
+        args = cli.parser().parse_args(["peak"])
+        settings, points = peak.plan(args)
+        records, summary = peak.preview(settings, [p.archive() for p in points])
+        self.assertEqual(len(records), 720)
+        self.assertIn("up to 32 refinement samples", summary)
+        self.assertIn("up to 48 fresh confirmation samples", summary)
+        self.assertEqual({p["flavor"] for p in records}, {
+            "tcp", "rdma-read-busy", "rdma-read-fd", "fabric-read-busy", "fabric-read",
+            "rsocket-busy", "dpdk", "xdp"})
+        self.assertTrue(all(p["payload"] == 64 and "target_rps" not in p for p in records))
+        hosts = {"vm1": {"cores": 1}, "vm2": {"cores": 2}}
+        eligible, excluded = preflight.partition([p for p in points if p.flavor.name == "tcp"], hosts, False)
+        self.assertEqual({p.load.threads for p in eligible}, {1})
+        self.assertEqual({item.point.load.threads for item in excluded}, {2})
+
+    def test_refinement_and_fresh_confirmations_rank_each_flavor_independently(self):
+        calls = []
+        rates = {("tcp", 4): iter([20, 5000, 10]), ("tcp", 2): iter([80, 90, 100]),
+                 ("rsocket-busy", 1): iter([200, 190, 210]), ("rsocket-busy", 2): iter([20, 30, 40])}
+
+        def measure(point, work):
+            load, flavor = point.load, point.flavor.name
+            calls.append((flavor, load.threads, load.connections, load.in_flight, load.duration))
+            if load.duration == 1:
+                # TCP's initial winner is a spike; its midpoint wins confirmation.
+                rate = ({1: 10, 2: 900, 4: 1000} if flavor == "tcp" else {1: 600, 2: 500, 4: 20})[load.connections]
+                if load.threads != (2 if flavor == "tcp" else 1):
+                    rate = 1
+            else:
+                rate = next(rates[flavor, load.connections])
+            collect.save(work / "bench-client.json", dict(
+                point.archive(), result_version=1, payload_bytes=64, duration_secs=load.duration,
+                total_requests=rate * load.duration, throughput_rps=rate, errors=0, cpu_us_per_op=10,
+                peak_rss_kb=1024, latency_us=dict(p50=2, p99=rate)))
+
+        caps = dict(max_qp=2, max_cq=1024, max_cqe=2048, max_qp_wr=2048,
+                    max_mr=8192, max_mr_size=2**32, max_qp_init_rd_atom=16, max_qp_rd_atom=64)
+        host = dict(limits=dict(device="nic", devices={"nic": caps}, memlock_bytes=-1))
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()), \
+                patch.object(collect, "revision", return_value="test"), \
+                patch.object(collect.ssh_runner, "discover", return_value={"vm1": host, "vm2": host}), \
+                patch.object(collect.ssh_runner, "launcher", return_value=measure):
+            args = ["peak", "--flavor", "tcp,rsocket-busy", "--connections", "1,4", "--in-flight", "1"]
+            cli.main([*args, "--output", tmp])
+            root, = Path(tmp).iterdir()
+            self.assertEqual(len(calls), 6 + 2 + 12)
+            self.assertNotIn(("rsocket-busy", 1, 4, 1, 1), calls)
+            self.assertEqual(calls[6:8], [("tcp", 2, 2, 1, 1), ("rsocket-busy", 1, 2, 1, 1)])
+            with (root / "summary.csv").open() as stream:
+                rows = list(csv.DictReader(stream))
+            self.assertEqual([(r["flavor"], r["threads"], r["connections"], r["throughput_rps"]) for r in rows],
+                             [("rsocket-busy", "1", "1", "200"), ("tcp", "2", "2", "90")])
+            original = (root / "report.md").read_text()
+            cli.main(["report", str(root)])
+            self.assertEqual((root / "report.md").read_text(), original)
+            cli.main([*args, "--resume", str(root)])
+            self.assertEqual(len(calls), 20)
+            collect.save(root / "confirmation.json", [])
+            with self.assertRaisesRegex(ValueError, "selection"):
+                cli.main(["report", str(root)])
+
+    def test_failed_probe_stops_and_can_resume_without_repeating_success(self):
+        calls = []
+
+        def measure(point, work):
+            calls.append(point.load.in_flight)
+            if len(calls) == 2:
+                raise RuntimeError("endpoint failed")
+            collect.save(work / "bench-client.json", dict(
+                point.archive(), result_version=1, payload_bytes=64, duration_secs=point.load.duration,
+                total_requests=100, throughput_rps=100, errors=0, cpu_us_per_op=10,
+                peak_rss_kb=1024, latency_us=dict(p50=2, p99=3)))
+
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()), \
+                patch.object(collect, "revision", return_value="test"), \
+                patch.object(collect.ssh_runner, "discover", return_value={"vm1": {}, "vm2": {}}), \
+                patch.object(collect.ssh_runner, "launcher", return_value=measure):
+            args = ["peak", "--flavor", "tcp", "--threads", "1", "--connections", "1", "--in-flight", "1,4"]
+            with self.assertRaisesRegex(RuntimeError, "endpoint failed"):
+                cli.main([*args, "--output", tmp])
+            root, = Path(tmp).iterdir()
+            self.assertEqual(len(list((root / "failures").iterdir())), 1)
+            self.assertFalse((root / "summary.csv").exists())
+            with self.assertRaisesRegex(ValueError, "plan"):
+                cli.main([*args, "--resume", str(root), "--payload", "128"])
+            cli.main([*args, "--resume", str(root)])
+            self.assertEqual(calls, [1, 4, 4, 2, 1, 1, 1, 2, 2, 2])
 
 
 class BaselineTests(unittest.TestCase):

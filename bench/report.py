@@ -64,8 +64,9 @@ def workload_label(point):
 def exclusion(item):
     p = item["point"]
     rate = f", target={p['target_rps']} req/s" if "target_rps" in p else ""
+    workers = f"threads={p['threads']}, " if p.get("case") == "peak-throughput" else ""
     return (f"Excluded {p['flavor']} {workload_label(p)} {p['payload']} B, "
-            f"connections={p['connections']}, depth={p['in_flight']}{rate} "
+            f"{workers}connections={p['connections']}, depth={p['in_flight']}{rate} "
             f"({item['role']}, {item['kind']}): {item['reason']}")
 
 
@@ -199,11 +200,24 @@ def native_changes(points, rows):
             row["throughput_vs_native_pct"] = percent_change(row["throughput_rps"], native.get(key(point)))
 
 
+def median_row(point, samples):
+    row = {k: point[k] for k in LOAD}
+    if "case" in point:
+        row["case"] = point["case"]
+    for key in METRICS:
+        row[key] = statistics.median(sample[key] for sample in samples)
+    for key in ("p50", "p99"):
+        row[key + "_us"] = statistics.median(sample["latency_us"][key] for sample in samples)
+    return row
+
+
 def summarize(directory, *, compare_rates=False):
     plan = json.loads((directory / "plan.json").read_text())
     if plan.get("schema_version", 1) not in (1, 2):
         raise ValueError(f"{directory}: unsupported benchmark plan version")
     settings = plan["settings"]
+    if settings.get("profile") == "peak":
+        raise ValueError("peak searches select different loads; use sweep for matched baseline comparisons")
     points = plan["points"]
     staged = settings.get("sampling") == "two-stage"
     paired = settings.get("comparison") == "fd-compare"
@@ -232,15 +246,9 @@ def summarize(directory, *, compare_rates=False):
         if confirmed:
             samples.extend(read_sample(directory / "results" / f"{index:05d}-{n}.json", point)
                            for n in range(len(samples) + 1, settings["repeats"] + 1))
-        row = {k: point[k] for k in LOAD}
-        if "case" in point:
-            row["case"] = point["case"]
+        row = median_row(point, samples)
         if staged:
             row.update(stage="confirmed" if confirmed else "discovery", samples=len(samples))
-        for key in METRICS:
-            row[key] = statistics.median(sample[key] for sample in samples)
-        for key in ("p50", "p99"):
-            row[key + "_us"] = statistics.median(sample["latency_us"][key] for sample in samples)
         if rates:
             rate_metrics(row, samples, point["target_rps"], matched or compare_rates)
         if rxe and point["backend"] != "tcp":

@@ -9,6 +9,7 @@ Their commands and defaults are not instructions for the standalone runner.
 
 | Date (UTC) | Environment | Case | Coverage |
 |---|---|---|---|
+| 2026-12-25 | [Azure MANA, Standard_F2als_v7](azure-mana-f2als-v7/current/README.md) | [Peak echo throughput](azure-mana-f2als-v7/current/peak-throughput.md) | 64 B, six flavors at independently selected loads, 42 fresh confirmations; DPDK and XDP blocked |
 | 2026-12-25 | [Azure MANA, Standard_F2als_v7](azure-mana-f2als-v7/current/README.md) | [Echo latency](azure-mana-f2als-v7/current/latency.md) | 64 B, one outstanding request, six paths, three repeats each |
 | 2026-12-24 | [Azure MANA, Standard_F2als_v7](azure-mana-f2als-v7/current/README.md) | [Busy-poll echo latency](azure-mana-f2als-v7/current/latency-busy.md) | 64 B, one outstanding request, five paths, three repeats each |
 
@@ -26,10 +27,11 @@ Their commands and defaults are not instructions for the standalone runner.
   one million. Average client cores are CPU seconds divided by elapsed
   measurement seconds. Neither includes server CPU. Peak RSS is a process
   high-water mark, not average memory usage.
-- **Peak vs matched TCP:** the [standalone two-stage report](../../README.md#peak-discovery)
-  uses TCP at the winning flavor's load. The December 22 regular scoreboard
-  used each side's own best confirmed load. The earlier exhaustive scoreboard
-  ranked individual samples. These ratios answer different questions.
+- **Peak vs matched TCP:** [peak discovery](../../README.md#peak-discovery)
+  ranks each flavor at its own best confirmed load. Use a matched sweep to
+  compare against TCP at the same load. Historical two-stage reports used
+  TCP at the winning flavor's load, whereas the December 22 regular scoreboard
+  used each side's own best confirmed load.
 
 Use [FD comparisons](../../README.md#dedicated-fd-vs-sharedfd) to isolate
 completion mode and [fixed rates](../../README.md#fixed-rates-and-loaded-latency)

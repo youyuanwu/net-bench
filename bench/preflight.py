@@ -31,7 +31,10 @@ def partition(points: list[BenchmarkPoint], hosts: dict, local: bool, server_dev
                 raise ValueError(f"{point.flavor.name}: RDMA libraries differ between hosts; run just deploy")
             point = replace(point, mana=provider)
         for role, host in (("server", server), ("client", client)):
-            problem = backend.check(point, host, role, local)
+            if point.load.case == "peak-throughput" and host.cores is not None and point.load.threads > host.cores:
+                problem = "capacity", f"physical cores: need {point.load.threads}, limit {host.cores}"
+            else:
+                problem = backend.check(point, host, role, local)
             if problem:
                 excluded.append(Exclusion(point, role, *problem))
                 break

@@ -31,6 +31,7 @@ class Settings:
     rust_log: str = "info"
     save_logs: bool = True
     split_networks: bool = False
+    thread_counts: tuple[int, ...] = ()
 
     def archive(self) -> dict:
         data = dict(profile=self.profile, runner=self.runner, threads=self.threads,
@@ -49,6 +50,8 @@ class Settings:
             data["save_logs"] = self.save_logs
         if self.split_networks:
             data["split_networks"] = True
+        if self.thread_counts:
+            data["thread_counts"] = list(self.thread_counts)
         return data
 
 

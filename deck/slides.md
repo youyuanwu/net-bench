@@ -360,7 +360,7 @@ This is a timing illustration, not measured speedup. At saturation, total outsta
 > A fast TCP run at a different load is not a matched control.
 
 Note:
-Use `collect` for named echo cases or `sweep` for custom loads. Smoke runs both latency cases. Standard adds pipeline, concurrency, scaling and bandwidth. Run `efficiency` separately at one explicit rate. Compare medians at matching loads.
+Use `collect` for named echo cases or `sweep` for custom loads. Smoke runs both latency cases. Standard adds pipeline, concurrency, scaling and bandwidth. Run `efficiency` separately at one explicit rate. Compare medians at matching loads. Use `peak` to search for each flavor's best load instead; only fresh confirmation runs count toward the ranking.
 
 ---
 

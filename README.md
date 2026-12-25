@@ -84,6 +84,7 @@ Redeploy after changing endpoints, the workspace lockfile or library pins.
 ## Comparisons, scaling and experiments
 
 - `just bench collect` compares named echo cases across flavors.
+- `just bench peak` searches for the [best tested echo throughput](#peak-discovery) of each flavor.
 - `just bench sweep` runs a custom grid, including fixed rates, gRPC and HTTP/1.1.
   For existing `collect` commands with `--workload`, `--payload`, `--connections`,
   `--in-flight` or custom rates, change the command to `sweep`.
@@ -205,7 +206,7 @@ each workload uses its supported primary flavors. HTTP/1.1 always runs at
 depth one. Explicit unsupported combinations fail before running any point.
 Override timing with `--warmup`, `--duration` and `--repeats`.
 
-`--threads` is the worker count per endpoint for the entire collection,
+For `run`, `collect` and `sweep`, `--threads` is the worker count per endpoint,
 default 1. On a DPDK server each worker owns one hardware queue and runs on
 a separate physical core. Run each CPU budget separately. Locally the two processes get
 disjoint sets of that many physical cores. TCP-only runs use loopback;
@@ -220,6 +221,59 @@ warmup and unrelated traffic). For libfabric, the throughput change uses
 the native median at the same load, transport and completion mode. Select
 both flavors explicitly, e.g. `rdma-credit-busy,fabric-credit-busy`.
 An absent or excluded native control yields `n/a`, not a different baseline.
+
+## Peak discovery
+
+Use `peak` to find each flavor's best tested **unpaced echo request rate**.
+Use `collect` or `sweep` instead to compare all flavors at the same load.
+
+```sh
+just bench peak --dry-run
+just bench peak --preflight
+just bench peak --payload 64
+# Smaller search with no NIC handoff:
+just bench peak --local --flavor tcp --threads 1,2 --connections 1,4 --in-flight 1,4
+```
+
+The remote defaults favor busy polling: `rdma-read-busy`, `fabric-read-busy`,
+`rsocket-busy`, `dpdk` and `xdp`. They also include `tcp` as a reference
+and `rdma-read-fd` and `fabric-read` so a shared completion queue limit
+does not determine the best RDMA result. `--flavor` replaces this list.
+Local searches omit DPDK and XDP. An explicit `--xdp-cores` list requires
+one `--threads` value.
+
+| Search input | Default |
+|---|---|
+| `--payload` | 64 bytes, one size per search |
+| `--threads` | 1, 2 workers per endpoint |
+| `--connections` | 1, 4, 16, 32, 64, 128, 256, 512, 1024 total |
+| `--in-flight` | 1, 4, 16, 64, 256 requests per connection |
+
+1. **Discover.** Run every eligible grid point once (1 s warmup, 1 s
+   measurement). Preflight checks the grid and possible midpoints against
+   the same hardware snapshot.
+2. **Refine.** At each flavor's fastest worker count and load, try the integer
+   midpoints to the neighboring grid values, rounded down. Change connections
+   or depth one at a time, never both. Skip duplicates and excluded points.
+3. **Confirm.** Take the two fastest distinct loads per flavor across both
+   stages, or the only load if just one is eligible. Run each three more times
+   with 2 s warmup and 5 s measurement. Only these fresh runs count toward
+   the median. Ties favor fewer workers, then fewer connections, then less depth.
+
+The full default search is **up to 800 samples** before exclusions: 720
+discovery, at most 32 refinement and at most 48 confirmation. Every DPDK
+or XDP sample takes over and restores both data NICs. Preview first and
+narrow the axes for a short run. Unexpected failures stop collection and
+are archived for `--resume`; they are not hardware exclusions.
+
+`summary.csv` and `report.md` rank one confirmed winner per flavor;
+`candidates.csv` includes the probes and both finalists' medians.
+`plan.json` contains the eligible probe pool, including possible midpoints.
+`discovery.json`, `refinement.json` and `confirmation.json` record indices
+into that pool in execution order. Each stage has its own sample filenames.
+`just bench report <directory>` rechecks selections and rebuilds the ranking
+offline. A winner at the search boundary is not proof of a hardware ceiling.
+Peak searches do not support matched-load `--baseline` comparisons.
 
 ## Fixed rates and loaded latency
 
@@ -681,7 +735,8 @@ Each timestamped directory under `build/bench` (or `--output`) contains:
 - `results/` and `logs/`: validated per-repeat JSON and endpoint logs
   (successful `run` logs require `--save-logs`).
   Failed attempts go to `failures/` and never enter a median.
-- `summary.csv` and `report.md`: one median per eligible flavor and load.
+- `summary.csv` and `report.md`: one median per eligible flavor and load,
+  or one confirmed winner per flavor for `peak`.
   Named collections retain the `case` label in plans, samples and reports.
   The Markdown report lists excluded points separately.
   CPU and RSS are client-side. Local RXE counters in JSON are link-wide.

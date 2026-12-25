@@ -47,18 +47,19 @@ def save(path, data):
     path.write_text(json.dumps(data, indent=2, allow_nan=False) + "\n")
 
 
-def run(points: list[BenchmarkPoint], cfg: Settings, directory: Path, measure):
+def run(points: list[BenchmarkPoint], cfg: Settings, directory: Path, measure, *, prefix=""):
     def sample(index, repeat):
         point = points[index]
         record = point.archive()
-        name = f"{index:05d}-{repeat}"
+        name = f"{prefix}{index:05d}-{repeat}"
         dest = directory / "results" / f"{name}.json"
         if dest.exists():
             report.read_sample(dest, record)
             return
         load = point.load
         rate = f", target {load.target_rps} req/s" if load.target_rps is not None else ""
-        print(f"{name}: {point.flavor.name} {report.workload_label(record)} {load.payload} B, "
+        workers = f"{load.threads} worker(s), " if prefix else ""
+        print(f"{name}: {point.flavor.name} {report.workload_label(record)} {load.payload} B, {workers}"
               f"{load.connections} connections, depth {load.in_flight}{rate}", flush=True)
         with tempfile.TemporaryDirectory(dir=directory) as tmp:
             work = Path(tmp)
@@ -98,7 +99,7 @@ def prepare(args, settings: Settings, points: list[BenchmarkPoint]):
     return hosts, eligible, excluded
 
 
-def execute(args, settings: Settings, points: list[BenchmarkPoint]):
+def start(args, settings: Settings, points: list[BenchmarkPoint]):
     revisions = {"net-bench": revision(ROOT), "rdma-io": revision(ROOT / "rdma-io"),
                  "libfabric-io": revision(ROOT / "libfabric-io")}
     for backend in sorted(NIC_BACKENDS):
@@ -124,12 +125,19 @@ def execute(args, settings: Settings, points: list[BenchmarkPoint]):
         save(directory / "environment.json", hosts)
         save(directory / "plan.json", plan)
     print(f"Collection: {directory}", flush=True)
+    return directory, plan, hosts, points
+
+
+def launcher(args, settings, hosts):
+    if args.local:
+        return local.launcher(TARGET / "release", hosts, settings.rust_log)
+    return ssh_runner.launcher(args.inventory, settings.rust_log)
+
+
+def execute(args, settings: Settings, points: list[BenchmarkPoint]):
+    directory, _, hosts, points = start(args, settings, points)
     if not points:
         report.generate(directory)
         raise ValueError("all requested points excluded by hardware preflight")
-    if args.local:
-        measure = local.launcher(TARGET / "release", hosts, settings.rust_log)
-    else:
-        measure = ssh_runner.launcher(args.inventory, settings.rust_log)
-    run(points, settings, directory, measure)
+    run(points, settings, directory, launcher(args, settings, hosts))
     report.generate(directory)
