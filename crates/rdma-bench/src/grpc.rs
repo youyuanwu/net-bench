@@ -1,22 +1,17 @@
 //! Tonic gRPC over HTTP/2 on v3 RDMA streams (`rh2`) or kernel sockets (`tcp`).
 
 use std::future::Future;
-use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use futures_util::TryStreamExt;
-use tokio::task::JoinSet;
 use tonic::transport::{Endpoint, Server};
-use tonic::{Request, Response, Status};
 
 use crate::common::BenchResult;
 use crate::common::{ClientOpts, ServerOpts, connect_with_retry};
 use crate::greeter::greeter_client::GreeterClient;
-use crate::greeter::greeter_server::{Greeter, GreeterServer};
-use crate::greeter::{HelloReply, HelloRequest};
-use crate::metrics::BenchMetrics;
+use crate::greeter::greeter_server::GreeterServer;
 use crate::tls_common;
-use bench_common::{Measurement, spawn_resource_sampler};
+use bench_common::grpc::{self, BenchGreeter};
 
 // ---------------------------------------------------------------------------
 // Client
@@ -31,7 +26,7 @@ pub(crate) async fn run_stream_client(
     protocols: &crate::streams::Protocols,
 ) -> Result<BenchResult, Box<dyn std::error::Error>> {
     let uri = format!("https://{}", opts.connect);
-    let ssl_connector = tls_common::build_connector(&opts.cert);
+    let ssl_connector = tls_common::build_connector(&opts.cert)?;
 
     let mut clients = Vec::with_capacity(opts.connections);
     for _ in 0..opts.connections {
@@ -62,7 +57,7 @@ pub(crate) async fn run_stream_client(
 /// byte transport (kernel TCP vs RDMA).
 pub async fn run_tcp_client(opts: &ClientOpts) -> Result<(), Box<dyn std::error::Error>> {
     let uri = format!("https://{}:{}", opts.connect.ip(), opts.connect.port());
-    let ssl_connector = tls_common::build_connector(&opts.cert);
+    let ssl_connector = tls_common::build_connector(&opts.cert)?;
 
     // Create connections over plain TCP (retry for parity; TCP rarely needs it).
     let mut clients = Vec::with_capacity(opts.connections);
@@ -99,16 +94,12 @@ pub async fn run_tcp_client(opts: &ClientOpts) -> Result<(), Box<dyn std::error:
     Ok(())
 }
 
-/// Shared warmup + benchmark + report loop for any tonic `Channel`-based client
-/// (RDMA-tls or TCP). The connection setup differs; everything after is common.
 async fn run_channel_clients(
     opts: &ClientOpts,
     clients: Vec<GreeterClient<tonic::transport::Channel>>,
     mode: &str,
     transport: &str,
 ) -> Result<BenchResult, Box<dyn std::error::Error>> {
-    let payload = "x".repeat(opts.payload);
-
     // Concurrent in-flight RPCs per connection. Each is an independent request
     // loop sharing the connection's `Channel` (cheaply cloneable); h2 multiplexes
     // them as concurrent streams over the one RDMA connection, so a depth > 1
@@ -135,114 +126,22 @@ async fn run_channel_clients(
     // bubbles); prefer send-recv/credit-ring for large-payload pipelines.
     // See docs/archive/v1/bugs/read-ring-concurrent-stream-deadlock.md.
     let depth = opts.in_flight.max(1);
-    let fail_fast = mode == "rh2";
-
-    // Client CPU + peak-RSS sampling window is [warmup_deadline, bench_deadline],
-    // so the reported CPU-per-op excludes connection setup and warmup (mirrors
-    // `--mode echo`). Both deadlines are computed up front and shared with the
-    // warmup/benchmark loops below.
-    let warmup_deadline = Instant::now() + Duration::from_secs(opts.warmup);
-    let bench_deadline = warmup_deadline + Duration::from_secs(opts.duration);
-    let sampler = spawn_resource_sampler(warmup_deadline, bench_deadline);
-
-    // Warmup
-    if opts.warmup > 0 {
-        eprintln!("Warming up for {}s...", opts.warmup);
-        let mut warmup_handles = JoinSet::new();
-        for client in clients.clone() {
-            for _ in 0..depth {
-                let mut client = client.clone();
-                let p = payload.clone();
-                let deadline = warmup_deadline;
-                warmup_handles.spawn(async move {
-                    while Instant::now() < deadline {
-                        let result = client.say_hello(HelloRequest { name: p.clone() }).await;
-                        if fail_fast {
-                            result?;
-                        }
-                    }
-                    Ok::<_, Status>(())
-                });
-            }
-        }
-        while let Some(done) = warmup_handles.join_next().await {
-            done??;
-        }
-        eprintln!("Warmup complete");
-    }
-
-    // Benchmark. One histogram slot per concurrent request loop so the loops
-    // never contend on the same lock.
-    let metrics = BenchMetrics::new(opts.connections * depth);
-
-    eprintln!(
-        "Benchmarking for {}s ({depth} concurrent RPC(s) per connection)...",
-        opts.duration
-    );
-
-    let mut handles = JoinSet::new();
-    for (conn_id, client) in clients.into_iter().enumerate() {
-        for sub in 0..depth {
-            let slot = conn_id * depth + sub;
-            let mut client = client.clone();
-            let m = metrics.clone();
-            let p = payload.clone();
-            let deadline = bench_deadline;
-            handles.spawn(async move {
-                while Instant::now() < deadline {
-                    let start = Instant::now();
-                    match client.say_hello(HelloRequest { name: p.clone() }).await {
-                        Ok(_) => {
-                            m.record(slot, start.elapsed()).await;
-                        }
-                        Err(e) if fail_fast => return Err(e),
-                        Err(e) => {
-                            tracing::trace!(conn_id, error = %e, "RPC failed");
-                            m.record_error();
-                        }
-                    }
-                }
-                Ok(())
-            });
-        }
-    }
-
-    while let Some(done) = handles.join_next().await {
-        done??;
-    }
-
-    // Report
-    let resources = sampler.await??;
-    let hist = metrics.merged_histogram().await;
-    let measurement = Measurement::from_histogram(
-        &hist,
-        opts.duration,
+    let measurement = grpc::measure(
+        clients,
         opts.payload,
-        metrics.total_errors.load(Ordering::Relaxed),
-        None,
-        resources,
-    );
+        depth,
+        opts.warmup,
+        opts.duration,
+        opts.target_rps,
+        mode == "rh2",
+    )
+    .await?;
     Ok(opts.result(mode, transport, depth, measurement))
 }
 
 // ---------------------------------------------------------------------------
 // Server
 // ---------------------------------------------------------------------------
-
-struct BenchGreeter;
-
-#[tonic::async_trait]
-impl Greeter for BenchGreeter {
-    async fn say_hello(
-        &self,
-        request: Request<HelloRequest>,
-    ) -> Result<Response<HelloReply>, Status> {
-        let name = request.into_inner().name;
-        Ok(Response::new(HelloReply {
-            message: format!("Hello {name}"),
-        }))
-    }
-}
 
 /// RDMA HTTP/2 gRPC server (`--mode rh2`).
 pub(crate) async fn run_stream_server<I>(
@@ -254,7 +153,7 @@ where
     I: tonic_tls::Incoming,
     I::Io: tonic::transport::server::Connected,
 {
-    let acceptor = tls_common::build_acceptor(&opts.cert, &opts.key);
+    let acceptor = tls_common::build_acceptor(&opts.cert, &opts.key)?;
     serve_incoming(
         tonic_tls::openssl::TlsIncoming::new(incoming, acceptor),
         shutdown,
@@ -326,7 +225,7 @@ pub async fn run_tcp_server(
     opts: &ServerOpts,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let acceptor = tls_common::build_acceptor(&opts.cert, &opts.key);
+    let acceptor = tls_common::build_acceptor(&opts.cert, &opts.key)?;
 
     // Disable Nagle to match the echo/rh1 TCP paths (fair low-latency baseline).
     let tcp_incoming =

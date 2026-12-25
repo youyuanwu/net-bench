@@ -18,6 +18,13 @@ def load_args(load: Load) -> list[str]:
             "--payload", str(load.payload)]
 
 
+def tls_args(role: Role, cert_dir: str) -> list[str]:
+    args = ["--cert", f"{cert_dir}/cert.pem"]
+    if role == "server":
+        args.extend(["--key", f"{cert_dir}/key.pem"])
+    return args
+
+
 def server_address(ip: str) -> str:
     return f"[{ip}]:50051" if ":" in ip else f"{ip}:50051"
 
@@ -29,7 +36,7 @@ class Backend:
     drains = False
 
     def supports(self, flavor: Flavor, workload: str) -> bool:
-        return workload == "echo"
+        return workload in ("echo", "grpc")
 
     def plan(self, flavor: Flavor, load: Load, settings: Settings) -> BenchmarkPoint:
         return BenchmarkPoint(load, flavor, TCP_MODES[load.workload])
@@ -58,7 +65,7 @@ class Backend:
         if point.ring_queue_depth:
             args.extend(["--ring-max-msg", str(point.ring_max_msg), "--ring-queue-depth", str(point.ring_queue_depth)])
         if load.workload != "echo":
-            args.extend(["--cert", f"{cert_dir}/cert.pem", "--key", f"{cert_dir}/key.pem"])
+            args.extend(tls_args(role, cert_dir))
         if role == "client":
             args.extend(client_args(load))
         return EndpointSpec(f"{self.family}-bench-{role}", tuple(args), supervisor)

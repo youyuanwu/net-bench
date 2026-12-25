@@ -1,4 +1,4 @@
-//! Libfabric verbs setup and caller-driven progress for stream echo.
+//! Libfabric verbs setup and caller-driven progress for stream workloads.
 
 mod echo;
 
@@ -24,8 +24,10 @@ pub enum PollMode {
 
 #[derive(clap::Args)]
 pub struct Options {
-    #[arg(long, default_value = "stream-echo", value_parser = ["stream-echo"])]
-    mode: String,
+    #[arg(long, default_value = "stream-echo", value_parser = ["stream-echo", "rh2"])]
+    pub mode: String,
+    #[arg(long, default_value = "build/certs/cert.pem")]
+    pub cert: std::path::PathBuf,
     #[arg(long, default_value = "read-ring", value_parser = ["send-recv", "read-ring", "credit-ring"])]
     pub transport: String,
     #[arg(long, value_enum, default_value = "fd")]
@@ -48,6 +50,24 @@ pub struct Options {
 }
 
 impl Options {
+    pub fn report(&self, measurement: bench_common::Measurement) -> BenchResult {
+        let mut result = BenchResult::new(
+            "libfabric",
+            &self.mode,
+            &self.transport,
+            self.connections,
+            self.threads,
+            self.in_flight,
+            measurement,
+        );
+        result.completion_mode = Some(self.completion_mode);
+        result.threading = Some("shared");
+        if self.mode == "rh2" {
+            result.tls_shutdown = Some("unobserved");
+        }
+        result
+    }
+
     pub fn validate(&self) -> Result {
         if self.threads == 0 || self.connections == 0 || self.in_flight == 0 || self.payload == 0 {
             return Err("threads, connections, in-flight and payload must be positive".into());

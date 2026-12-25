@@ -1,20 +1,68 @@
 //! Synchronized load and reporting for queue-local userspace TCP clients.
 
-use super::{merge_connections, stream_client_conn};
-use crate::load::per_conn_rate;
-use crate::{BenchResult, ClientArgs, Measurement, histogram, spawn_resource_sampler};
+use crate::echo::{merge_connections, stream_client_conn, stream_echo_conn};
+use crate::load::{RateSchedule, per_conn_rate};
+use crate::{BenchResult, ClientArgs, Measurement, grpc, histogram, spawn_resource_sampler};
 use hdrhistogram::Histogram;
+use openssl::ssl::SslAcceptor;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::num::{NonZeroU64, NonZeroUsize};
+use std::path::PathBuf;
 use std::sync::{Arc, OnceLock, mpsc};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::Barrier;
 use tokio::task::JoinSet;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, clap::ValueEnum)]
+pub enum Mode {
+    #[default]
+    Echo,
+    /// TLS gRPC, matching the kernel TCP mode.
+    #[value(name = "tcp")]
+    Grpc,
+}
+
+#[derive(clap::Parser)]
+pub struct ServerArgs {
+    #[arg(long, value_enum, default_value = "echo")]
+    mode: Mode,
+    #[arg(long, default_value = "build/certs/cert.pem")]
+    cert: PathBuf,
+    #[arg(long, default_value = "build/certs/key.pem")]
+    key: PathBuf,
+}
+
+impl ServerArgs {
+    pub fn server(&self) -> io::Result<Server> {
+        let tls = (self.mode == Mode::Grpc)
+            .then(|| grpc::build_acceptor(&self.cert, &self.key))
+            .transpose()?;
+        Ok(Server(tls))
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct Server(Option<SslAcceptor>);
+
+impl Server {
+    pub async fn serve(self, mut stream: impl AsyncRead + AsyncWrite + Unpin) -> io::Result<()> {
+        if let Some(tls) = self.0 {
+            grpc::serve(stream, tls).await
+        } else {
+            stream_echo_conn(&mut stream).await?;
+            stream.shutdown().await
+        }
+    }
+}
+
 #[derive(clap::Args)]
 pub struct Load {
+    #[arg(long, value_enum, default_value = "echo")]
+    pub mode: Mode,
+    #[arg(long, default_value = "build/certs/cert.pem")]
+    pub cert: PathBuf,
     #[arg(long)]
     pub connect: SocketAddrV4,
     #[arg(long)]
@@ -77,11 +125,64 @@ impl Group {
         streams: Vec<impl AsyncRead + AsyncWrite + Unpin + 'static>,
     ) -> io::Result<Sample> {
         let load = &self.load;
-        let payload: Arc<[u8]> = vec![b'x'; load.payload.get()].into();
         let rate = per_conn_rate(
             load.client.target_rps.map(NonZeroU64::get),
             load.connections.get(),
         );
+        let (hist, sampler) = match load.mode {
+            Mode::Grpc => {
+                let clients =
+                    grpc::QueueClients::connect(streams, load.connect.into(), &load.cert).await?;
+                let (start, end, sampler) = self.window(queue).await;
+                let schedule =
+                    rate.map(|r| RateSchedule::new(r, start - Duration::from_secs(load.warmup)));
+                (
+                    clients
+                        .measure(
+                            load.payload.get(),
+                            load.in_flight.get(),
+                            start,
+                            end,
+                            schedule,
+                        )
+                        .await?,
+                    sampler,
+                )
+            }
+            Mode::Echo => {
+                let payload: Arc<[u8]> = vec![b'x'; load.payload.get()].into();
+                let (start, end, sampler) = self.window(queue).await;
+                let mut tasks = JoinSet::new();
+                for stream in streams {
+                    tasks.spawn_local(stream_client_conn(
+                        stream,
+                        payload.clone(),
+                        load.in_flight.get(),
+                        start,
+                        end,
+                        rate,
+                    ));
+                }
+                (merge_connections(tasks).await?, sampler)
+            }
+        };
+        let resources = match sampler {
+            Some(sampler) => Some(sampler.await??),
+            None => None,
+        };
+        self.ready.wait().await;
+        Ok(Sample { hist, resources })
+    }
+
+    async fn window(
+        &self,
+        queue: usize,
+    ) -> (
+        Instant,
+        Instant,
+        Option<tokio::task::JoinHandle<io::Result<(f64, u64)>>>,
+    ) {
+        let load = &self.load;
         self.ready.wait().await;
         let start = *self
             .start
@@ -89,24 +190,7 @@ impl Group {
         let end = start + Duration::from_secs(load.duration.get());
         // The sampler measures the entire process, not the calling worker.
         let sampler = (queue == 0).then(|| spawn_resource_sampler(start, end));
-        let mut tasks = JoinSet::new();
-        for stream in streams {
-            tasks.spawn_local(stream_client_conn(
-                stream,
-                payload.clone(),
-                load.in_flight.get(),
-                start,
-                end,
-                rate,
-            ));
-        }
-        let hist = merge_connections(tasks).await?;
-        let resources = match sampler {
-            Some(sampler) => Some(sampler.await??),
-            None => None,
-        };
-        self.ready.wait().await;
-        Ok(Sample { hist, resources })
+        (start, end, sampler)
     }
 
     pub fn combine(
@@ -126,7 +210,10 @@ impl Group {
         }
         let mut row = BenchResult::new(
             flavor,
-            "echo",
+            match load.mode {
+                Mode::Echo => "echo",
+                Mode::Grpc => "tcp",
+            },
             "tcp",
             load.connections.get(),
             self.workers,
@@ -141,6 +228,9 @@ impl Group {
             ),
         );
         row.flavor = Some(flavor);
+        if load.mode == Mode::Grpc {
+            row.tls_shutdown = Some("unobserved");
+        }
         Ok(row)
     }
 }
@@ -149,6 +239,8 @@ impl Group {
 fn merges_queue_histograms_with_one_process_sample() -> Result<(), Box<dyn std::error::Error>> {
     let group = Group::new(
         Load {
+            mode: Mode::Echo,
+            cert: PathBuf::new(),
             connect: "192.0.2.4:50051".parse()?,
             connections: 3.try_into()?,
             in_flight: 4.try_into()?,

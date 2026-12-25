@@ -46,8 +46,8 @@ pub fn validate(
     completion: Option<PollMode>,
 ) -> BenchResult {
     if transport == "rsocket" {
-        if mode != "stream-echo" {
-            return Err("rsocket requires --mode stream-echo".into());
+        if !matches!(mode, "stream-echo" | "rh2") {
+            return Err("rsocket requires --mode stream-echo or rh2".into());
         }
         completion.unwrap_or_default().rsocket_mode()?;
         if queue != 0 || size != RING_MESSAGE_SIZE {
@@ -58,8 +58,8 @@ pub fn validate(
     if completion == Some(PollMode::Blocking) {
         return Err("blocking requires --transport rsocket".into());
     }
-    if completion == Some(PollMode::BusyPoll) && mode != "stream-echo" {
-        return Err("busy-poll requires --mode stream-echo".into());
+    if completion == Some(PollMode::BusyPoll) && !matches!(mode, "stream-echo" | "rh2") {
+        return Err("busy-poll requires --mode stream-echo or rh2".into());
     }
     if !matches!(mode, "rh1" | "rh2" | "stream-echo") {
         if mode == "echo" && transport != "tcp" {
@@ -472,24 +472,41 @@ pub async fn run_stream_client(opts: &ClientOpts, mode: &str, transport: &str) -
             supervisor
                 .deadline
                 .send_replace(Some(setup_deadline(opts)?));
-            echo::run_stream_client(
-                async || {
-                    crate::common::retry_connect("rsocket", Duration::from_secs(15), || {
-                        handle.connect(addr)
-                    })
-                    .await
-                },
-                opts,
-                transport,
-                supervisor,
-            )
-            .await
+            let open = async || {
+                crate::common::retry_connect("rsocket", Duration::from_secs(15), || {
+                    handle.connect(addr)
+                })
+                .await
+            };
+            if mode == "rh2" {
+                let mut streams = Vec::with_capacity(opts.connections);
+                for _ in 0..opts.connections {
+                    streams.push(open().await?);
+                }
+                let clients = bench_common::grpc::channels(streams, addr, &opts.cert).await?;
+                supervisor.measuring(opts)?;
+                let measurement = clients
+                    .measure(
+                        opts.payload,
+                        opts.in_flight,
+                        opts.warmup,
+                        opts.duration,
+                        opts.target_rps,
+                    )
+                    .await?;
+                Ok(opts.result(mode, transport, opts.in_flight, measurement))
+            } else {
+                echo::run_stream_client(open, opts, transport, supervisor).await
+            }
         })
         .await?;
         report.threading = Some(match driver_mode {
             RSocketDriverMode::Blocking => "blocking",
             RSocketDriverMode::BusyPoll => "shared",
         });
+        if mode == "rh2" {
+            report.tls_shutdown = Some("unobserved");
+        }
         return print_result(report, opts);
     }
     let completion = opts.completion_mode.driver_mode(
@@ -646,6 +663,9 @@ pub async fn run_stream_server(
     if transport == "rsocket" {
         let driver_mode = opts.completion_mode.rsocket_mode()?;
         return with_rsocket(opts.connections, driver_mode, async |handle, supervisor| {
+            let tls = (mode == "rh2")
+                .then(|| bench_common::grpc::build_acceptor(&opts.cert, &opts.key))
+                .transpose()?;
             let listener = handle.bind(opts.bind).await?;
             bench_common::lifecycle::ready("rsocket", listener.local_addr())?;
             let incoming = futures_util::stream::try_unfold(listener, |mut listener| async move {
@@ -658,7 +678,14 @@ pub async fn run_stream_server(
                     .deadline
                     .send_replace(Some(Instant::now() + GRACE));
             };
-            serve_connections(Box::pin(incoming), stop, echo::stream_echo_conn).await
+            if let Some(tls) = tls {
+                serve_connections(Box::pin(incoming), stop, |stream| {
+                    bench_common::grpc::serve(stream, tls.clone())
+                })
+                .await
+            } else {
+                serve_connections(Box::pin(incoming), stop, echo::stream_echo_conn).await
+            }
         })
         .await;
     }
@@ -734,10 +761,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rsocket_requires_blocking_or_busy_stream_echo() {
+    fn rsocket_requires_blocking_or_busy_streams() {
         let blocking = Some(PollMode::Blocking);
         validate("stream-echo", "rsocket", 4096, 0, blocking).unwrap();
-        assert!(validate("rh2", "rsocket", 4096, 0, blocking).is_err());
+        validate("rh2", "rsocket", 4096, 0, blocking).unwrap();
+        assert!(validate("rh1", "rsocket", 4096, 0, blocking).is_err());
         assert!(validate("stream-echo", "rsocket", 4096, 0, Some(PollMode::SharedFd)).is_err());
         assert!(validate("stream-echo", "rsocket", 4096, 0, Some(PollMode::Fd)).is_err());
         assert!(validate("stream-echo", "rsocket", 4096, 43, blocking).is_err());
@@ -758,10 +786,11 @@ mod tests {
     }
 
     #[test]
-    fn busy_poll_requires_stream_echo() {
+    fn busy_poll_supports_echo_and_grpc_only() {
         use PollMode::*;
         for transport in ["send-recv", "read-ring", "credit-ring", "rsocket"] {
             validate("stream-echo", transport, 4096, 0, Some(BusyPoll)).unwrap();
+            validate("rh2", transport, 4096, 0, Some(BusyPoll)).unwrap();
             assert!(validate("rh1", transport, 4096, 0, Some(BusyPoll)).is_err());
         }
     }

@@ -1,7 +1,5 @@
 //! Fixed-size byte echo shared by native and libfabric streams.
 
-pub mod client;
-
 use crate::histogram;
 use crate::load::RateSchedule;
 use hdrhistogram::Histogram;

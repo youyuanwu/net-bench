@@ -37,9 +37,10 @@ def load_options(p, *, single=False, named=False, search=False):
     p.add_argument("--flavor", type=axis(grid.FLAVORS), default=["rdma-read"] if single else None,
                    help=("one of: " if single else "comma-separated: ") + ", ".join(grid.FLAVORS))
     if search:
-        p.add_argument("--payload", type=number, default=64, help="one echo payload in bytes (default: 64)")
-        p.add_argument("--connections", type=axis(), default=peak.CONNECTIONS, help="total connection counts")
-        p.add_argument("--in-flight", type=axis(), default=peak.DEPTHS, help="per-connection request depths")
+        p.add_argument("--workload", choices=("echo", "grpc"), default="echo", help="one workload (default: echo)")
+        p.add_argument("--payload", type=number, default=64, help="one payload in bytes (default: 64; use 65536 for bandwidth)")
+        p.add_argument("--connections", type=axis(), help="total connection counts (default depends on workload and payload)")
+        p.add_argument("--in-flight", type=axis(), help="per-connection depths (default depends on workload and payload)")
         p.add_argument("--threads", type=axis(), default=(1, 2), help="worker counts per endpoint (default: 1,2)")
     elif named:
         p.add_argument("--case", type=axis(grid.CASES),
@@ -50,7 +51,7 @@ def load_options(p, *, single=False, named=False, search=False):
         p.add_argument("--workload", type=axis(STREAM_MODES), default=["echo"], help="echo, grpc, http1")
         for key in ("payload", "connections", "in-flight"):
             p.add_argument("--" + key, type=axis(), help="positive integer" if single else "comma-separated positive integers")
-        rate_help = "echo/http1: target req/s" if single else "echo/http1: one target req/s or a comma-separated rate sweep"
+        rate_help = "total target req/s" if single else "one total target req/s or a comma-separated rate sweep"
         p.add_argument("--rate", type=axis(), help=rate_help)
     if not search:
         p.add_argument("--threads", type=number, default=1, help="workers per endpoint")
@@ -84,8 +85,8 @@ def parser():
     run.set_defaults(profile="smoke", repeats=1, resume=None)
     run.add_argument("--rust-log", default="info", help="RUST_LOG filter for both endpoints")
     run.add_argument("--save-logs", action="store_true", help="retain logs even on success")
-    search = commands.add_parser("peak", help="search for each flavor's best confirmed echo throughput",
-                                 description="Probe unpaced echo loads, refine nearby loads and confirm the top two "
+    search = commands.add_parser("peak", help="search for each flavor's peak echo or gRPC throughput",
+                                 description="Probe unpaced echo or gRPC loads, refine nearby loads and confirm the top two "
                                              "per flavor with three fresh measurements. Defaults: " + ", ".join(peak.DEFAULTS))
     load_options(search, search=True)
     search.add_argument("--resume", type=Path, help="resume an identical search")

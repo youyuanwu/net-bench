@@ -21,6 +21,7 @@ import preflight
 import rdma_probe
 import report
 from backends import adapter
+from model import Nic
 
 
 def plan(*args):
@@ -41,24 +42,17 @@ class FlavorTests(unittest.TestCase):
             ring_max_msg=4096, ring_queue_depth=43))
 
     def test_collect_matches_named_echo_cases_across_flavors(self):
-        settings, points = grid.plan(cli.parser().parse_args(["collect"]))
-        expected = {"latency": (64, 1, 1), "latency-busy": (64, 1, 1),
-                    "pipeline": (64, 1, 32), "concurrency": (64, 16, 4),
-                    "scaling": (64, 64, 4), "bandwidth": (65536, 4, 4)}
-        regular = ("tcp", "rdma-read", "fabric-read", "rsocket")
+        regular = ("tcp", "rdma-read", "fabric-read", "rsocket", "dpdk-adaptive", "xdp-adaptive")
         busy = ("rdma-read-busy", "fabric-read-busy", "rsocket-busy", "dpdk", "xdp")
-        latency = {"latency": (*regular, "dpdk-adaptive", "xdp-adaptive"), "latency-busy": busy}
-        self.assertEqual(settings.archive()["cases"], list(expected))
-        self.assertEqual(len(points) * settings.repeats, 105)
-        self.assertEqual([(p.load.case, p.flavor.name, p.load.payload, p.load.connections, p.load.in_flight)
-                          for p in points],
-                         [(name, flavor, *load) for name, load in expected.items()
-                          for flavor in latency.get(name, (*regular, "dpdk", "xdp"))])
-        self.assertTrue(all(p.load.workload == "echo" and p.load.target_rps is None for p in points))
-        smoke, samples = grid.plan(cli.parser().parse_args(["collect", "--profile", "smoke"]))
-        self.assertEqual([(p.load.case, p.flavor.name) for p in samples],
-                         [(case, flavor) for case, group in latency.items() for flavor in group])
-        self.assertEqual(smoke.repeats, 1)
+        latency = {"latency": regular, "latency-busy": busy}
+        for options, timing in (([], (2, 5, 3)), (["--profile", "smoke"], (1, 3, 1))):
+            settings, points = grid.plan(cli.parser().parse_args(["collect", *options]))
+            self.assertEqual(settings.archive()["cases"], list(latency))
+            self.assertEqual((settings.warmup, settings.duration, settings.repeats), timing)
+            self.assertEqual([(p.load.case, p.flavor.name, p.load.payload, p.load.connections, p.load.in_flight)
+                              for p in points],
+                             [(case, flavor, 64, 1, 1) for case, group in latency.items() for flavor in group])
+            self.assertTrue(all(p.load.workload == "echo" and p.load.target_rps is None for p in points))
 
     def test_local_defaults_omit_remote_only_flavors(self):
         regular = ["tcp", "rdma-read", "fabric-read", "rsocket"]
@@ -96,10 +90,10 @@ class FlavorTests(unittest.TestCase):
 
     def test_collect_selection_overrides_smoke_case_but_not_timing(self):
         settings, points = grid.plan(cli.parser().parse_args(
-            ["collect", "--profile", "smoke", "--case", "bandwidth,pipeline,bandwidth",
-             "--flavor", ",".join(grid.FLAVORS)]))
+            ["collect", "--profile", "smoke", "--case", "efficiency,efficiency",
+             "--rate", "10000", "--flavor", ",".join(grid.FLAVORS)]))
         self.assertEqual([(p.archive()["case"], p.flavor.name) for p in points],
-                         [(name, flavor) for name in ("bandwidth", "pipeline") for flavor in grid.FLAVORS])
+                         [("efficiency", flavor) for flavor in grid.FLAVORS])
         self.assertEqual((settings.warmup, settings.duration, settings.repeats), (1, 3, 1))
         with contextlib.redirect_stdout(io.StringIO()) as output:
             cli.main(["collect", "--profile", "smoke", "--flavor", "tcp", "--dry-run"])
@@ -159,6 +153,7 @@ class FlavorTests(unittest.TestCase):
         options = [("--flavor", name) for name in ("fabric-local", "dpdk-both",
                                                      "xdp-both", "dpdk-interrupt",
                                                      "rdma", "rdma-fd", "rdma-busy", "fabric", "fabric-busy")]
+        options += [("--case", name) for name in ("pipeline", "concurrency", "scaling", "bandwidth")]
         options += [("--comparison", "fd-compare"), ("--sampling", "two-stage"),
                     ("--native-ring-sizing", "adaptive"), ("--profile", "full"), ("--mana-rearm-fix",)]
         with contextlib.redirect_stderr(io.StringIO()), patch.object(collect, "execute") as execute:
@@ -193,11 +188,10 @@ class FlavorTests(unittest.TestCase):
                 self.assertEqual(args["--transport"], "rsocket")
                 self.assertEqual(args["--completion-mode"], completion)
                 self.assertNotIn("--ring-queue-depth", args)
-            for workload in ("grpc", "http1"):
-                with self.assertRaisesRegex(ValueError, "does not support"):
-                    plan("--workload", workload, "--flavor", name)
+            with self.assertRaisesRegex(ValueError, "does not support"):
+                plan("--workload", "http1", "--flavor", name)
 
-    def test_busy_streams_use_native_echo_only(self):
+    def test_busy_streams_use_native_echo(self):
         names = "rdma-send-busy,rdma-credit-busy,rdma-read-busy"
         _, points = plan("--profile", "smoke", "--flavor", names)
         for point, transport in zip(points, ("send-recv", "credit-ring", "read-ring"), strict=True):
@@ -208,18 +202,46 @@ class FlavorTests(unittest.TestCase):
             self.assertEqual(args[args.index("--transport") + 1], transport)
             self.assertEqual(args[args.index("--completion-mode") + 1], "busy-poll")
             self.assertEqual(point.archive()["api_version"], "v3")
-            for workload in ("grpc", "http1"):
-                with self.assertRaisesRegex(ValueError, "does not support"):
-                    plan("--workload", workload, "--flavor", point.flavor.name)
+            with self.assertRaisesRegex(ValueError, "does not support"):
+                plan("--workload", "http1", "--flavor", point.flavor.name)
+
+    def test_grpc_all_flavors_use_tls_on_both_endpoints(self):
+        _, points = plan("--profile", "smoke", "--workload", "grpc", "--flavor", ",".join(grid.FLAVORS),
+                         "--connections", "2", "--in-flight", "4", "--rate", "5000")
+        self.assertEqual([p.flavor.name for p in points], list(grid.FLAVORS))
+        for point in points:
+            backend = adapter(point)
+            if backend.privileged:
+                server = Nic("10.0.2.4", "10.0.2.5", "10.0.1.4", "10.0.2.1", "7870:00:00.0",
+                             "00:0d:3a:01:02:03", "mana", cores=(0,), vf="ens1d1")
+                point = replace(point, server=server, client=replace(server, ip=server.peer, peer=server.ip))
+            for role in ("server", "client"):
+                with self.subTest(flavor=point.flavor.name, role=role):
+                    options = {} if backend.privileged else dict(cert_dir="/tmp/tls", local_device="rxe0")
+                    spec = backend.endpoint(point, role, "10.0.2.4:50051", **options)
+                    args = dict(zip(spec.arguments[::2], spec.arguments[1::2], strict=True))
+                    cert_dir = "/usr/local/libexec/net-bench" if backend.privileged else "/tmp/tls"
+                    self.assertEqual(args["--cert"], f"{cert_dir}/cert.pem")
+                    self.assertEqual(args.get("--key"), f"{cert_dir}/key.pem" if role == "server" else None)
+                    self.assertEqual(args.get("--target-rps"), "5000" if role == "client" else None)
+                    self.assertEqual(args["--mode"], "rh2" if backend.uses_rdma else "tcp")
+                    if role == "client":
+                        self.assertEqual((args["--connections"], args["--in-flight"]), ("2", "4"))
+                    if point.flavor.completion == "adaptive":
+                        self.assertEqual(args["--idle-poll-threshold"], "8")
 
     def test_default_tls_comparisons_and_http_depth(self):
         _, points = plan("--workload", "grpc,http1", "--connections", "1", "--payload", "64")
-        self.assertEqual([(p.mode, p.load.in_flight) for p in points],
-                         [("tcp", 1), ("rh2", 1), ("tcp", 4), ("rh2", 4), ("tcp1", 1), ("rh1", 1)])
+        self.assertEqual([(p.flavor.name, p.load.in_flight) for p in points if p.load.workload == "grpc"],
+                         [(flavor, depth) for depth in (1, 4) for flavor in grid.PRIMARY])
+        self.assertEqual([(p.mode, p.load.in_flight) for p in points if p.load.workload == "http1"],
+                         [("tcp1", 1), ("rh1", 1)])
+        _, local_points = plan("--local", "--workload", "grpc", "--profile", "smoke")
+        self.assertEqual([p.flavor.name for p in local_points], list(grid.REGULAR))
 
     def test_reject_incompatible_combinations_before_host_access(self):
         with patch.object(collect, "execute") as execute:
-            for options in (["--workload", "grpc", "--flavor", "fabric-read"],
+            for options in (["--workload", "http1", "--flavor", "fabric-read"],
                             ["--workload", "http1", "--flavor", "dpdk"],
                             ["--flavor", "dpdk", "--threads", "3"],
                             ["--flavor", "dpdk", "--local"],
@@ -323,11 +345,14 @@ class OfferedRateTests(unittest.TestCase):
         self.assertIn("target=50", report.exclusion(dict(point=fabric.archive(), role="client",
                                                         kind="capacity", reason="test")))
 
-    def test_invalid_combinations_fail_before_discovery(self):
-        with patch.object(collect, "prepare") as prepare:
-            with self.assertRaisesRegex(ValueError, "--rate"):
-                cli.main(["sweep", "--rate", "100", "--preflight", "--workload", "echo,grpc"])
-            prepare.assert_not_called()
+    def test_paced_grpc_depth_and_measurement_window(self):
+        _, mixed = plan("--profile", "smoke", "--workload", "echo,grpc,http1", "--flavor", "tcp",
+                        "--rate", "5000,10000")
+        self.assertEqual([(p.load.workload, p.load.in_flight, p.load.target_rps) for p in mixed],
+                         [(w, d, r) for w, d in (("echo", 64), ("grpc", 64), ("http1", 1))
+                          for r in (5000, 10000)])
+        with self.assertRaisesRegex(ValueError, "schedules no requests"):
+            plan("--profile", "smoke", "--workload", "grpc", "--connections", "16", "--rate", "1")
 
     def test_target_and_open_loop_metrics_are_required_before_archiving(self):
         _, (point,) = plan("--profile", "smoke", "--flavor", "tcp", "--rate", "100")
@@ -783,24 +808,90 @@ class PreflightTests(unittest.TestCase):
         self.assertEqual(preflight.partition(points, self.hosts, False)[0], [])
 
     def test_all_excluded_never_launches_and_preserves_report(self):
+        self.hosts["vm1"]["limits"]["devices"]["nic"]["max_cqe"] = 512
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()), \
                 patch.object(collect, "revision", return_value="test"), \
                 patch.object(collect.ssh_runner, "discover", return_value=self.hosts), \
                 patch.object(collect.ssh_runner, "launcher") as launch:
             with self.assertRaisesRegex(ValueError, "all requested points excluded"):
                 cli.main(["collect", "--output", tmp, "--profile", "smoke",
-                          "--flavor", "rdma-read", "--case", "scaling"])
+                          "--flavor", "rdma-read", "--case", "efficiency", "--rate", "10000"])
             launch.assert_not_called()
             directory, = Path(tmp).iterdir()
             archive = json.loads((directory / "plan.json").read_text())
             self.assertEqual(archive["points"], [])
-            self.assertEqual(archive["exclusions"][0]["point"]["connections"], 64)
-            self.assertIn("echo / scaling", (directory / "report.md").read_text())
-            self.assertIn("need 2880, limit 2048", (directory / "report.md").read_text())
+            self.assertEqual(archive["exclusions"][0]["point"]["connections"], 16)
+            self.assertIn("echo / efficiency", (directory / "report.md").read_text())
+            self.assertIn("need 720, limit 512", (directory / "report.md").read_text())
             self.assertEqual(len((directory / "summary.csv").read_text().splitlines()), 1)
 
 
 class PeakTests(unittest.TestCase):
+    def test_grpc_discovery_uses_payload_specific_grids_and_tls_modes(self):
+        for size, counts, depths in [(64, (1, 4, 16, 32, 64), (1, 4, 16, 32, 64)),
+                                     (65536, (1, 4, 8, 16, 32), (1, 2, 4, 8))]:
+            args = cli.parser().parse_args(["peak", "--workload", "grpc", "--payload", str(size)])
+            settings, points = peak.plan(args)
+            records, _ = peak.preview(settings, [p.archive() for p in points])
+            self.assertEqual({(p["flavor"], p["threads"], p["connections"], p["in_flight"]) for p in records},
+                             {(f, w, c, d) for f in peak.DEFAULTS for w in (1, 2) for c in counts for d in depths})
+            for point in points:
+                self.assertEqual((point.load.workload, point.load.payload, point.load.target_rps), ("grpc", size, None))
+                self.assertEqual(point.mode, "rh2" if adapter(point).uses_rdma else "tcp")
+
+        args = cli.parser().parse_args(["peak", "--workload", "grpc", "--local", "--connections", "3,1,3"])
+        settings, points = peak.plan(args)
+        self.assertEqual(settings.connections, (1, 3))
+        self.assertEqual(settings.in_flight, (1, 4, 16, 32, 64))
+        self.assertFalse(any(adapter(p).privileged for p in points))
+
+    def test_grpc_peak_reports_confirmed_payload_rate_and_replays(self):
+        rates = iter([10000, 100, 200, 300])
+
+        def measure(point, work):
+            rate = next(rates)
+            load = point.load
+            self.assertEqual((point.mode, load.workload, load.target_rps), ("tcp", "grpc", None))
+            collect.save(work / "bench-client.json", dict(
+                point.archive(), result_version=1, payload_bytes=load.payload, duration_secs=load.duration,
+                total_requests=rate * load.duration, throughput_rps=rate, errors=0, cpu_us_per_op=10,
+                peak_rss_kb=1024, latency_us=dict(p50=2, p99=3)))
+
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()), \
+                patch.object(collect, "revision", return_value="test"), \
+                patch.object(collect.ssh_runner, "discover", return_value={"vm1": {}, "vm2": {}}), \
+                patch.object(collect.ssh_runner, "launcher", return_value=measure):
+            args = ["peak", "--flavor", "tcp", "--threads", "1", "--connections", "1",
+                    "--in-flight", "4", "--payload", "65536"]
+            cli.main([*args, "--workload", "grpc", "--output", tmp])
+            root, = Path(tmp).iterdir()
+            with (root / "summary.csv").open() as stream:
+                winner, = csv.DictReader(stream)
+            self.assertEqual((winner["workload"], winner["throughput_rps"], winner["samples"]), ("grpc", "200", "3"))
+            self.assertAlmostEqual(float(winner["payload_gbps"]), 0.1048576)
+            self.assertAlmostEqual(float(winner["cpu_s_per_gib"]), 0.16384)
+            with (root / "candidates.csv").open() as stream:
+                discovery, confirmed = csv.DictReader(stream)
+            self.assertAlmostEqual(float(discovery["payload_gbps"]), 5.24288)
+            self.assertEqual(confirmed, winner)
+            text = (root / "report.md").read_text()
+            self.assertIn("Peak gRPC payload bandwidth", text)
+            self.assertIn("RPC/s", text)
+            self.assertIn("0.104858", text)
+            cli.main(["report", str(root)])
+            self.assertEqual((root / "report.md").read_text(), text)
+            with self.assertRaisesRegex(ValueError, "plan"):
+                cli.main([*args, "--resume", str(root)])
+            cli.main([*args, "--workload", "grpc", "--resume", str(root)])
+
+    def test_peak_requires_one_unpaced_echo_or_grpc_workload(self):
+        with contextlib.redirect_stderr(io.StringIO()), patch.object(collect, "prepare") as prepare:
+            for options in (["--workload", "http1"], ["--workload", "echo,grpc"],
+                            ["--workload", "grpc", "--rate", "5000"], ["--payload", "64,65536"]):
+                with self.subTest(options=options), self.assertRaises(SystemExit):
+                    cli.main(["peak", "--preflight", *options])
+            prepare.assert_not_called()
+
     def test_default_discovery_prefers_busy_paths_and_filters_hardware(self):
         args = cli.parser().parse_args(["peak"])
         settings, points = peak.plan(args)

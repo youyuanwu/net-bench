@@ -1,4 +1,4 @@
-use bench_common::echo::stream_echo_conn;
+use bench_common::queue::Server;
 use dpdk_net::api::rte::eal::{Eal, EalBuilder};
 use dpdk_net::api::rte::eth::{EthDev, format_mac_addr, iter_all_ports, iter_ports};
 use dpdk_net::api::rte::lcore::Lcore;
@@ -11,7 +11,6 @@ use std::num::NonZeroU32;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use tokio::io::AsyncWriteExt;
 use tokio::task::JoinSet;
 use tokio_util::compat::FuturesAsyncReadCompatExt;
 use tokio_util::sync::CancellationToken;
@@ -222,6 +221,7 @@ pub async fn serve(
     bind: SocketAddrV4,
     remaining: Arc<AtomicUsize>,
     stop: CancellationToken,
+    server: Server,
 ) -> dpdk_net::Result<()> {
     let mut listener = TcpListener::bind_with_backlog(&ctx.reactor, bind.port(), 65536, 65536, 8)?;
     if remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
@@ -238,14 +238,14 @@ pub async fn serve(
             accepted = listener.accept() => {
                 let stream = accepted?;
                 stream.set_nodelay(true)?;
-                let mut stream = stream.compat();
+                let stream = stream.compat();
+                let server = server.clone();
                 let conn_id = connections;
                 connections += 1;
-                tracing::debug!(target: "dpdk_bench_server", queue_id, lcore, conn_id, "DPDK echo connection accepted");
+                tracing::debug!(target: "dpdk_bench_server", queue_id, lcore, conn_id, "DPDK connection accepted");
                 tasks.spawn_local(async move {
-                    stream_echo_conn(&mut stream).await?;
-                    let result = stream.shutdown().await;
-                    tracing::debug!(target: "dpdk_bench_server", queue_id, lcore, conn_id, ?result, "DPDK echo connection closed");
+                    let result = server.serve(stream).await;
+                    tracing::debug!(target: "dpdk_bench_server", queue_id, lcore, conn_id, ?result, "DPDK connection closed");
                     result
                 });
             }
@@ -263,7 +263,7 @@ pub async fn serve(
 fn ring_echo_drains_a_pipelined_connection() -> dpdk_net::Result<()> {
     use dpdk_net::socket::TcpStream;
     use dpdk_net_util::DpdkApp;
-    use tokio::io::AsyncReadExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let status = fs::read_to_string("/proc/thread-self/status")?;
     let first_cpu = status
@@ -288,7 +288,13 @@ fn ring_echo_drains_a_pipelined_connection() -> dpdk_net::Result<()> {
         .run(move |ctx| async move {
             let reactor = ctx.reactor.clone();
             let stop = CancellationToken::new();
-            let server = serve(ctx, bind, Arc::new(AtomicUsize::new(1)), stop.clone());
+            let server = serve(
+                ctx,
+                bind,
+                Arc::new(AtomicUsize::new(1)),
+                stop.clone(),
+                Server::default(),
+            );
             let client = async {
                 let socket =
                     TcpStream::connect(&reactor, (*bind.ip()).into(), bind.port(), 0, 4096, 4096)?;

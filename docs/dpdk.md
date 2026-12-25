@@ -2,7 +2,7 @@
 
 For [Azure host preparation](../README.md#azure-dpdk-host-preparation) and
 [deployment and collection](../README.md#dpdk-tcp-echo), see the README.
-`dpdk` and `dpdk-adaptive` run remote TCP echo with a DPDK client and server.
+`dpdk` and `dpdk-adaptive` run remote TCP echo or TLS gRPC with a DPDK client and server.
 
 ## DPDK client
 

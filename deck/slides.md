@@ -133,7 +133,7 @@ Here the arrows show who issues each operation. On the right, the READ request g
 > For a controlled experiment, change only the completion mode. Keep the transport, load and worker budget fixed.
 
 Note:
-FD means file descriptor. An event tells the driver to check its completion queue; it is not itself a completion. Busy-poll is an echo-only experiment in net-bench.
+FD means file descriptor. An event tells the driver to check its completion queue; it is not itself a completion. Busy polling supports echo and gRPC.
 
 ---
 
@@ -259,15 +259,15 @@ Here handle and tasks are clones reserved for the factory. The supervisor retain
 |---|---|---|
 | `tcp` | Kernel sockets with Tokio | Echo, gRPC, HTTP/1.1 |
 | `rdma-read` | Native v3 read ring, SharedFd | Echo, gRPC, HTTP/1.1 |
-| `fabric-read` | Libfabric read ring, shared Tokio scheduling | Echo |
-| `rsocket` | librdmacm rsockets, blocking polling driver | Echo |
-| `dpdk` | DPDK TCP, busy polling | Echo (remote) |
-| `xdp` | AF_XDP TCP, busy polling | Echo (remote) |
+| `fabric-read` | Libfabric read ring, shared Tokio scheduling | Echo, gRPC |
+| `rsocket` | librdmacm rsockets, blocking polling driver | Echo, gRPC |
+| `dpdk` | DPDK TCP, busy polling | Echo, gRPC (remote) |
+| `xdp` | AF_XDP TCP, busy polling | Echo, gRPC (remote) |
 
 > Shared Tokio scheduling and native SharedFd are different choices.
 
 Note:
-The latency case uses the first four paths plus dpdk-adaptive and xdp-adaptive. After eight idle turns, DPDK arms RX interrupts and XDP waits for socket readiness. The latency-busy case uses rdma-read-busy, fabric-read-busy, rsocket-busy, DPDK and XDP at the same load. Other echo cases default to the six paths in the table. Local runs omit DPDK and XDP. On affected MANA hosts, both rsocket modes need the CQ rearm backport and the patched librdmacm.
+The latency case uses the first four paths plus dpdk-adaptive and xdp-adaptive. After eight idle turns, DPDK arms RX interrupts and XDP waits for socket readiness. The latency-busy case uses rdma-read-busy, fabric-read-busy, rsocket-busy, DPDK and XDP at the same load. Efficiency and echo sweeps default to the six paths in the table. Local runs omit DPDK and XDP. On affected MANA hosts, both rsocket modes need the CQ rearm backport and the patched librdmacm.
 
 ---
 
@@ -351,7 +351,7 @@ This is a timing illustration, not measured speedup. At saturation, total outsta
 
 ## Keep the comparison fair
 
-1. **Choose a workload.** Echo measures complete byte replies. gRPC and HTTP/1.1 add framing and TLS on both the TCP and native paths.
+1. **Choose a workload.** Echo measures complete byte replies. gRPC adds HTTP/2 and TLS on all paths. HTTP/1.1 uses TLS on kernel TCP and non-busy native RDMA.
 
 2. **Hold the load constant.** Match payload, connections, depth, workers and provider. Use the same warmup and measurement window.
 
@@ -360,7 +360,7 @@ This is a timing illustration, not measured speedup. At saturation, total outsta
 > A fast TCP run at a different load is not a matched control.
 
 Note:
-Use `collect` for named echo cases or `sweep` for custom loads. Smoke runs both latency cases. Standard adds pipeline, concurrency, scaling and bandwidth. Run `efficiency` separately at one explicit rate. Compare medians at matching loads. Use `peak` to search for each flavor's best load instead; only fresh confirmation runs count toward the ranking.
+Use `collect` for named echo cases or `sweep` for custom loads. Both profiles run the two latency cases by default: smoke runs each flavor once, standard three times. Run `efficiency` separately at one explicit rate. Compare medians at matching loads. Use `peak` for echo or `peak --workload grpc` for unary RPCs over TLS. Only fresh confirmations count toward the ranking. gRPC bandwidth counts the request payload once per completed RPC.
 
 ---
 
@@ -383,7 +383,7 @@ just bench sweep --workload echo --flavor tcp,rdma-read-fd,rdma-read \
 | p99 latency | Check tail cost alongside achieved throughput |
 
 Note:
-Use --dry-run to preview. A missed target is not a zero-cost result. For several offered rates, the report includes observed CPU and latency even for missed targets. Paced runs support echo and HTTP/1.1, not gRPC.
+Use --dry-run to preview. A missed target is not a zero-cost result. For several offered rates, the report includes observed CPU and latency even for missed targets. Paced runs support echo, gRPC and HTTP/1.1. HTTP/2 streams share the per-connection rate.
 
 ---
 
