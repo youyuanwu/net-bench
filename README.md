@@ -94,7 +94,7 @@ per connection. Select a subset with `--case`, in the order you want to run them
 
 | Case | Payload bytes | Connections | In-flight | What to compare |
 |---|---:|---:|---:|---|
-| `latency` | 64 | 1 | 1 | Event-driven and blocking round-trip latency |
+| `latency` | 64 | 1 | 1 | Event-driven, blocking and interrupt-assisted round-trip latency |
 | `latency-busy` | 64 | 1 | 1 | Busy-poll round-trip latency |
 | `pipeline` | 64 | 1 | 32 | Single-connection throughput |
 | `concurrency` | 64 | 16 | 4 | Throughput across connections |
@@ -104,15 +104,15 @@ per connection. Select a subset with `--case`, in the order you want to run them
 
 | Profile | Default `collect` cases | Warmup + measured | Repeats | Remote points / samples |
 |---|---|---|---:|---:|
-| `smoke` | `latency`, `latency-busy` | 1 + 3 s | 1 | 9 / 9 |
-| `standard` (default) | Six unpaced cases | 2 + 5 s | 3 | 33 / 99 |
+| `smoke` | `latency`, `latency-busy` | 1 + 3 s | 1 | 11 / 11 |
+| `standard` (default) | Six unpaced cases | 2 + 5 s | 3 | 35 / 105 |
 
 `--case` replaces the profile's case list without changing timing or repeats.
 Both profiles split the same single-request load by polling mode:
 
 | Case | Default remote flavors |
 |---|---|
-| `latency` | `tcp`, `rdma-read`, `fabric-read`, `rsocket` |
+| `latency` | `tcp`, `rdma-read`, `fabric-read`, `rsocket`, `dpdk-adaptive`, `xdp-adaptive` |
 | `latency-busy` | `rdma-read-busy`, `fabric-read-busy`, `rsocket-busy`, `dpdk`, `xdp` |
 
 When both cases are selected, each explicit `--flavor` runs only in the
@@ -168,13 +168,14 @@ Both read-ring implementations use fixed 4096-byte
 WRITEs and depth 43. Credit-ring limits differ: 4096/7 for rdma-io versus
 65536/8 for libfabric. These are end-to-end comparisons.
 
-The two remote-only TCP echo flavors have additional requirements:
+The remote-only TCP echo flavors have additional requirements:
 
-- [DPDK](#dpdk-tcp-echo): `dpdk` requires a power-of-two worker count.
-  Multiple queues require NetVSC/MANA client steering on DPDK 25.11.3.
+- [DPDK](#dpdk-tcp-echo): `dpdk` and `dpdk-adaptive` require a power-of-two
+  worker count. Multiple queues require NetVSC/MANA client steering on DPDK
+  25.11.3. Adaptive polling also needs an independent RX interrupt per queue.
   See [DPDK driver limitations](docs/dpdk.md).
-- [AF_XDP](#xdp-tcp-echo): `xdp` needs one active MANA VF channel and one
-  physical core per worker on each host.
+- [AF_XDP](#xdp-tcp-echo): `xdp`, `xdp-adaptive` and `xdp-interrupt` need one active MANA VF
+  channel and one physical core per worker on each host.
 
 **Migration:** `dpdk` and `xdp` replace `dpdk-both` and `xdp-both` and now
 take over **both** data NICs during each sample. Redeploy both endpoints.
@@ -493,6 +494,7 @@ need noninteractive sudo for the installed supervisor.
 ```sh
 just deploy-xdp
 just bench collect --profile smoke --flavor tcp,xdp --preflight
+just bench collect --profile smoke --flavor xdp-adaptive,xdp-interrupt,xdp
 just bench run --flavor xdp
 just bench collect --profile smoke --flavor tcp,xdp --case concurrency --threads 1
 just bench sweep --profile smoke --flavor xdp \
@@ -510,13 +512,21 @@ on CPU 1 and queue 1 on CPU 0. This does not change other flavors.
 Check the local IRQ mapping in `/proc/interrupts`
 before choosing CPUs; a queue ID is not necessarily a CPU ID.
 
-The [XDP stack](xdp-net/README.md) uses native driver attachment (no generic
-fallback), AF_XDP **copy mode**, busy polling and 64 KiB TCP buffers.
+`latency` selects `xdp-adaptive`: both endpoints wait for AF_XDP socket
+readiness after eight consecutive idle rounds, matching `dpdk-adaptive` by
+count, not elapsed time. Select `xdp-interrupt` explicitly to wait after the
+first idle round. Both modes have a 10 ms safety recheck. Linux manages NIC
+interrupts; the benchmark does not arm hardware vectors directly.
+`latency-busy` and the other default XDP loads keep `xdp` busy polling.
+Redeploy both XDP binaries before using `xdp-adaptive`.
+
+All three flavors use the [XDP stack](xdp-net/README.md) with native driver
+attachment (no generic fallback), AF_XDP **copy mode** and 64 KiB TCP buffers.
 Each XDP endpoint uses 256 descriptors per ring and 512 frames per direction.
 The endpoint logs record the configured capacities and kernel RX drops, full
 rings, fill starvation and invalid descriptors at shutdown. These are packet
 counters for the entire run, not request errors during the measurement window.
-`xdp` shares the DPDK client's measurement and pacing code. It divides
+The XDP client shares the DPDK client's measurement and pacing code. It divides
 the total connections across workers, synchronizes measurement and combines
 raw histograms. Each server worker reserves eight of its 128 sockets for
 listeners. Preflight excludes more than 120 connections per queue in aggregate;
@@ -528,7 +538,7 @@ and physical cores. Multi-queue Linux MANA uses queue 0 for wire ARP, a
 covering all queues. Entry `i` must map to `i % queue_count`. Discovery
 records each VF's original settings. The supervisor checks them before
 handoff and passes the effective RSS readback to the workers, which recheck
-it after native attachment. `xdp` selects client ports using the reverse
+it after native attachment. All three flavors select client ports using the reverse
 TCP tuple and that VF's effective key and table.
 Linux MANA does not report TCP hash fields. On the tested F2als_v7 pair
 (Linux 7.0.0-1024-azure), all 12,064 traced TCP packets matched independent
@@ -568,6 +578,7 @@ just test-dpdk       # optional virtual ring test; no PCI, hugepages or root req
 just deploy-dpdk     # controller build and role-specific Ansible deployment
 just bench collect --profile smoke --flavor tcp,dpdk --preflight
 just bench run --flavor dpdk
+just bench collect --profile smoke --flavor dpdk-adaptive,dpdk
 just bench collect --profile standard --threads 1 --flavor tcp,dpdk
 
 just bench collect --profile smoke --threads 1 --flavor tcp,dpdk \
@@ -588,9 +599,12 @@ Kernel TCP clients still run unprivileged. For libfabric comparisons on a
 `run`, `collect` and `sweep` use the private data address for both server types.
 Both echo servers disable Nagle's algorithm on accepted TCP connections so
 small pipelined replies need not wait for earlier acknowledgments.
-Both DPDK endpoints poll continuously. The archive
-records the poll mode, CPUs, VF and DPDK revision for the selected endpoints.
-CPU and RSS metrics remain client-side. `dpdk` uses the shared stream
+`dpdk` polls continuously. `dpdk-adaptive` arms RX interrupts on both endpoints
+after eight consecutive idle reactor turns, not eight microseconds. On MANA
+this uses the [VF interrupt source](docs/dpdk.md#azure-mana) with DPDK 25.11.3.
+Redeploy both binaries before using this flavor. The archive records the poll
+mode, adaptive threshold when applicable, CPUs, VF and DPDK revision.
+CPU and RSS metrics remain client-side. Both flavors use the shared stream
 echo client with TCP_NODELAY, including its timing, request pacing and
 histograms. It can batch writes differently from the kernel TCP load generator;
 compare completed requests, not just NIC packet counts.

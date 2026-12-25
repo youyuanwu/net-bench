@@ -76,6 +76,7 @@ class Flavor:
     transport: str
     completion: str | None
     threading: str = "shared"
+    idle_poll_threshold: int | None = None
 
 
 @dataclass(frozen=True)
@@ -136,6 +137,8 @@ class BenchmarkPoint:
             data.update(ring_max_msg=self.ring_max_msg, ring_queue_depth=self.ring_queue_depth)
         if f.completion:
             data["poll_mode" if f.transport == "tcp" else "completion_mode"] = f.completion
+        if f.idle_poll_threshold is not None:
+            data["idle_poll_threshold"] = f.idle_poll_threshold
         if f.backend == "xdp":
             data.update(xdp_mode="native", xdp_io="copy")
             if self.xdp_cores:

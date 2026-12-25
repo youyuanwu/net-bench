@@ -114,7 +114,8 @@ def main(argv=None):
             print(f"{len(excluded)} excluded points")
         if args.dry_run or args.preflight:
             fields = ("flavor", "workload", "case", "payload", "connections", "in_flight", "threads", "target_rps",
-                      "completion_mode", "mana_provider", "poll_mode", "dpdk_cores", "client_dpdk_cores", "xdp_mode",
+                      "completion_mode", "mana_provider", "poll_mode", "idle_poll_threshold",
+                      "dpdk_cores", "client_dpdk_cores", "xdp_mode",
                       "xdp_io", "xdp_cores", "xdp_vf", "client_xdp_vf")
             for point in points:
                 p = point.archive()

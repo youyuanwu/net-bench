@@ -3,12 +3,20 @@ use nix::sched::{CpuSet, sched_getaffinity, sched_setaffinity};
 use nix::unistd::Pid;
 use serde::Deserialize;
 use std::net::Ipv4Addr;
+use std::num::NonZeroU32;
 use std::process::Command;
 use std::time::Duration;
 use xdp_net::{
-    ArpQueue, QueueStats, WorkerContext, XdpApp, XdpMode,
+    ArpQueue, PollMode, QueueStats, WorkerContext, XdpApp, XdpMode,
     tcp::{RssConfig, TcpOptions},
 };
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum Poll {
+    Busy,
+    Interrupt,
+    Adaptive,
+}
 
 #[derive(clap::Args)]
 pub struct DeviceArgs {
@@ -16,6 +24,12 @@ pub struct DeviceArgs {
     interface: String,
     #[arg(long, default_value = "1", value_parser = clap::value_parser!(u32).range(1..))]
     pub queues: u32,
+    /// Busy-poll or wait for AF_XDP socket readiness after idle rounds.
+    #[arg(long, value_enum, default_value = "busy")]
+    poll_mode: Poll,
+    /// Consecutive idle rounds before waiting. Required only for adaptive polling.
+    #[arg(long)]
+    pub idle_poll_threshold: Option<NonZeroU32>,
     /// Logical CPU IDs in RX queue order. Omit to leave placement to Linux.
     #[arg(long, value_delimiter = ',')]
     cores: Vec<usize>,
@@ -59,6 +73,28 @@ impl ManaRss {
 }
 
 impl DeviceArgs {
+    pub fn flavor(&self) -> &'static str {
+        match self.poll_mode {
+            Poll::Busy => "xdp",
+            Poll::Interrupt => "xdp-interrupt",
+            Poll::Adaptive => "xdp-adaptive",
+        }
+    }
+
+    fn polling(&self) -> Result<PollMode> {
+        match (self.poll_mode, self.idle_poll_threshold) {
+            (Poll::Busy, None) => Ok(PollMode::Busy),
+            (Poll::Interrupt, None) => Ok(PollMode::Interrupt),
+            (Poll::Adaptive, Some(idle_poll_threshold)) => Ok(PollMode::Adaptive {
+                idle_poll_threshold,
+            }),
+            (Poll::Adaptive, None) => {
+                anyhow::bail!("--poll-mode adaptive requires --idle-poll-threshold")
+            }
+            (_, Some(_)) => anyhow::bail!("--idle-poll-threshold requires --poll-mode adaptive"),
+        }
+    }
+
     pub fn app(&self, ip: Ipv4Addr) -> Result<XdpApp> {
         ensure!(
             self.cores.is_empty()
@@ -80,10 +116,13 @@ impl DeviceArgs {
         let address = format!("{ip}/24")
             .parse()
             .map_err(|_| anyhow::anyhow!("invalid XDP address: {ip}"))?;
+        let polling = self.polling()?;
+        eprintln!("XDP polling: {polling:?}");
         Ok(XdpApp::new(&self.interface, address)
             .queues(0..self.queues)
             .arp_queue(ArpQueue::First)
             .mode(XdpMode::Native)
+            .poll_mode(polling)
             .descriptors(256, 256)
             .frames_per_queue(512, 512))
     }
@@ -185,6 +224,8 @@ mod tests {
         DeviceArgs {
             interface: "ens1d1".into(),
             queues: 2,
+            poll_mode: Poll::Busy,
+            idle_poll_threshold: None,
             cores: vec![1, 0],
             mana_rss: Some(ManaRss {
                 ifname: "ens1d1".into(),
@@ -197,6 +238,25 @@ mod tests {
                 ]
                 .into(),
             }),
+        }
+    }
+
+    #[test]
+    fn only_adaptive_polling_accepts_and_requires_an_idle_threshold() {
+        let mut args = device();
+        args.poll_mode = Poll::Adaptive;
+        assert!(args.polling().is_err());
+        let idle_poll_threshold = NonZeroU32::new(8).unwrap();
+        args.idle_poll_threshold = Some(idle_poll_threshold);
+        assert_eq!(
+            args.polling().unwrap(),
+            PollMode::Adaptive {
+                idle_poll_threshold
+            }
+        );
+        for mode in [Poll::Busy, Poll::Interrupt] {
+            args.poll_mode = mode;
+            assert!(args.polling().is_err());
         }
     }
 

@@ -267,7 +267,7 @@ Here handle and tasks are clones reserved for the factory. The supervisor retain
 > Shared Tokio scheduling and native SharedFd are different choices.
 
 Note:
-The latency case uses the first four paths. The latency-busy case uses rdma-read-busy, fabric-read-busy, rsocket-busy, DPDK and XDP at the same load. Other echo cases default to the six paths in the table. Local runs omit DPDK and XDP. On affected MANA hosts, both rsocket modes need the CQ rearm backport and the patched librdmacm.
+The latency case uses the first four paths plus dpdk-adaptive and xdp-adaptive. After eight idle turns, DPDK arms RX interrupts and XDP waits for socket readiness. The latency-busy case uses rdma-read-busy, fabric-read-busy, rsocket-busy, DPDK and XDP at the same load. Other echo cases default to the six paths in the table. Local runs omit DPDK and XDP. On affected MANA hosts, both rsocket modes need the CQ rearm backport and the patched librdmacm.
 
 ---
 

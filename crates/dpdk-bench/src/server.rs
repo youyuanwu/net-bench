@@ -1,6 +1,6 @@
 use clap::Parser;
 use dpdk_net_bench::{DeviceArgs, check_vf, serve};
-use dpdk_net_util::{ArpQueue, DpdkApp, PollMode};
+use dpdk_net_util::ArpQueue;
 use std::net::SocketAddrV4;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
@@ -27,16 +27,12 @@ fn main() -> dpdk_net::Result<()> {
     let port = args.device.init(*args.bind.ip())?;
     let remaining = Arc::new(AtomicUsize::new(args.device.cores.len()));
     let vf = port.vf;
-    DpdkApp::new()
-        .eth_dev(port.id)
+    port.app
         .arp_queue(if vf.is_some() {
             ArpQueue::Last
         } else {
             ArpQueue::First
         })
-        .ip(*args.bind.ip())
-        .gateway(args.device.gateway)
-        .poll_mode(PollMode::Busy)
         .run(move |ctx| {
             let first = ctx.queue_id == 0;
             let worker = serve(ctx, args.bind, remaining.clone(), stop.clone());

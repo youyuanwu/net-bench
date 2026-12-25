@@ -7,17 +7,22 @@ from backends import BACKENDS, NIC_BACKENDS
 from backends.nic import parse_xdp_cores
 from model import BenchmarkPoint, Flavor, Load, Settings
 
+ADAPTIVE_IDLE_TURNS = 8
+REGULAR = ("tcp", "rdma-read", "fabric-read", "rsocket")
 LATENCY_FLAVORS = {
-    "latency": ("tcp", "rdma-read", "fabric-read", "rsocket"),
+    "latency": (*REGULAR, "dpdk-adaptive", "xdp-adaptive"),
     "latency-busy": ("rdma-read-busy", "fabric-read-busy", "rsocket-busy", "dpdk", "xdp"),
 }
-PRIMARY = (*LATENCY_FLAVORS["latency"], "dpdk", "xdp")
+PRIMARY = (*REGULAR, "dpdk", "xdp")
 FLAVORS = {f.name: f for f in (
     Flavor("tcp", "tcp", "tcp", None),
     Flavor("rsocket", "rsocket", "rsocket", "blocking", "blocking"),
     Flavor("rsocket-busy", "rsocket", "rsocket", "busy-poll"),
     Flavor("xdp", "xdp", "tcp", "busy", "queue"),
+    Flavor("xdp-interrupt", "xdp", "tcp", "interrupt", "queue"),
+    Flavor("xdp-adaptive", "xdp", "tcp", "adaptive", "queue", idle_poll_threshold=ADAPTIVE_IDLE_TURNS),
     Flavor("dpdk", "dpdk", "tcp", "busy", "lcore"),
+    Flavor("dpdk-adaptive", "dpdk", "tcp", "adaptive", "lcore", idle_poll_threshold=ADAPTIVE_IDLE_TURNS),
     Flavor("rdma-read", "rdma", "read-ring", "shared-fd"),
     Flavor("rdma-read-fd", "rdma", "read-ring", "fd"),
     Flavor("rdma-read-busy", "rdma", "read-ring", "busy-poll"),

@@ -34,6 +34,7 @@ def read_sample(path, point, *, archived=True):
         expected["backend"] = point["backend"]
         if point["backend"] in NIC_BACKENDS:
             expected["flavor"] = point["flavor"]
+            expected["idle_poll_threshold"] = point.get("idle_poll_threshold")
         elif point["backend"] == "libfabric":
             expected["threading"] = point["threading"]
     for key in ("backend", "threading", "provider", "flavor", "workload"):
@@ -382,17 +383,30 @@ def generate(directory):
              f"{settings['profile']} / {settings['runner']} / {settings['threads']} worker(s) per endpoint / "
              f"median of {settings['repeats']} run(s). CPU and RSS are client-side.", "",
              "Revisions: " + ", ".join(f"{k} `{v}`" for k, v in plan["revisions"].items())]
+    thresholds = defaultdict(set)
+    if plan.get("schema_version") == 2:
+        for point in points:
+            if "idle_poll_threshold" in point:
+                thresholds[point["backend"]].add(point["idle_poll_threshold"])
     if any(p["backend"] == "dpdk" for p in points):
         pairing = ("DPDK runs on both hosts." if plan.get("schema_version") == 2 else
                    "Only `dpdk-both` uses DPDK on both hosts; other DPDK flavors use the kernel TCP client.")
         lines.extend(["", f"{pairing} Each DPDK worker owns one hardware queue."])
+        for threshold in sorted(thresholds["dpdk"]):
+            lines.append(f"`dpdk-adaptive` arms RX interrupts after {threshold} consecutive idle turns.")
     if any(p["backend"] == "xdp" for p in points):
         cores = settings.get("xdp_cores")
         placement = f"CPU IDs in queue order: `{cores}`." if cores else "Linux schedules the workers."
         pairing = ("AF_XDP runs on both hosts." if plan.get("schema_version") == 2 else
                    "`xdp` uses the kernel TCP client; `xdp-both` uses AF_XDP on both hosts.")
-        lines.extend(["", f"XDP uses native attachment, AF_XDP copy mode and {settings['threads']} busy-polling "
+        lines.extend(["", f"XDP uses native attachment, AF_XDP copy mode and {settings['threads']} "
                       f"queue(s) per XDP endpoint. {placement} {pairing}"])
+        for threshold in sorted(thresholds["xdp"]):
+            lines.append(f"`xdp-adaptive` waits for AF_XDP socket readiness after {threshold} consecutive idle rounds.")
+        if any(p["backend"] == "xdp" and p.get("poll_mode") == "interrupt" for p in points):
+            lines.append("`xdp-interrupt` waits for AF_XDP socket readiness after the first idle round.")
+        if any(p["backend"] == "xdp" and p.get("poll_mode", "busy") == "busy" for p in points):
+            lines.append("`xdp` uses busy polling.")
     if any(p["backend"] == "rdma" for p in points):
         modes = dict.fromkeys(f"`{p['flavor']}`: {p['completion_mode']}" for p in points if p["backend"] == "rdma")
         lines.extend(["", "Native RDMA completion: " + ", ".join(modes) + "."])

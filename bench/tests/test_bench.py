@@ -46,9 +46,9 @@ class FlavorTests(unittest.TestCase):
                     "scaling": (64, 64, 4), "bandwidth": (65536, 4, 4)}
         regular = ("tcp", "rdma-read", "fabric-read", "rsocket")
         busy = ("rdma-read-busy", "fabric-read-busy", "rsocket-busy", "dpdk", "xdp")
-        latency = {"latency": regular, "latency-busy": busy}
+        latency = {"latency": (*regular, "dpdk-adaptive", "xdp-adaptive"), "latency-busy": busy}
         self.assertEqual(settings.archive()["cases"], list(expected))
-        self.assertEqual(len(points) * settings.repeats, 99)
+        self.assertEqual(len(points) * settings.repeats, 105)
         self.assertEqual([(p.load.case, p.flavor.name, p.load.payload, p.load.connections, p.load.in_flight)
                           for p in points],
                          [(name, flavor, *load) for name, load in expected.items()
@@ -85,11 +85,12 @@ class FlavorTests(unittest.TestCase):
         with patch.object(collect, "prepare") as prepare:
             for case, flavors in (("latency", "tcp,xdp"), ("latency", "rdma-read-busy"),
                                   ("latency", "rsocket-busy"), ("latency-busy", "rdma-send-fd"),
-                                  ("latency-busy", "rsocket")):
+                                  ("latency-busy", "rsocket"), ("latency-busy", "dpdk-adaptive"),
+                                  ("latency-busy", "xdp-interrupt"), ("latency-busy", "xdp-adaptive")):
                 with self.subTest(case=case, flavors=flavors), self.assertRaisesRegex(ValueError, "requires --case"):
                     cli.main(["collect", "--case", case, "--flavor", flavors, "--preflight"])
             with self.assertRaisesRegex(ValueError, "requires an XDP flavor"):
-                cli.main(["collect", "--case", "latency", "--xdp-cores", "0", "--preflight"])
+                cli.main(["collect", "--case", "latency", "--flavor", "tcp", "--xdp-cores", "0", "--preflight"])
             prepare.assert_not_called()
 
     def test_collect_selection_overrides_smoke_case_but_not_timing(self):
@@ -155,7 +156,7 @@ class FlavorTests(unittest.TestCase):
 
     def test_retired_options_fail_before_host_access(self):
         options = [("--flavor", name) for name in ("fabric-local", "dpdk-both",
-                                                     "xdp-both", "dpdk-interrupt", "dpdk-adaptive",
+                                                     "xdp-both", "dpdk-interrupt",
                                                      "rdma", "rdma-fd", "rdma-busy", "fabric", "fabric-busy")]
         options += [("--comparison", "fd-compare"), ("--sampling", "two-stage"),
                     ("--native-ring-sizing", "adaptive"), ("--profile", "full"), ("--mana-rearm-fix",)]
@@ -164,6 +165,18 @@ class FlavorTests(unittest.TestCase):
                 with self.subTest(flags=flags), self.assertRaises(SystemExit):
                     cli.main(["collect", *flags])
             execute.assert_not_called()
+
+    def test_adaptive_result_must_match_the_planned_idle_threshold(self):
+        _, (point,) = plan("--profile", "smoke", "--flavor", "dpdk-adaptive")
+        data = dict(point.archive(), result_version=1, payload_bytes=64, duration_secs=3, errors=0,
+                    total_requests=300, throughput_rps=100, cpu_us_per_op=10, peak_rss_kb=1024,
+                    latency_us=dict(p50=1, p99=2))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "sample.json"
+            for threshold in (None, 64):
+                collect.save(path, dict(data, idle_poll_threshold=threshold))
+                with self.assertRaisesRegex(ValueError, "idle_poll_threshold"):
+                    report.read_sample(path, point.archive(), archived=False)
 
     def test_rsocket_echo_modes_without_v3_ring_settings(self):
         for name, completion, threading in (("rsocket", "blocking", "blocking"),
@@ -484,6 +497,25 @@ class PreflightTests(unittest.TestCase):
         self.assertEqual([p.flavor.name for p in eligible], ["tcp", "xdp", "tcp"])
         self.assertEqual([s.kind for s in excluded], ["capacity"])
         self.assertEqual(eligible[1].client.vf, client["vf"])
+        _, latency = grid.plan(cli.parser().parse_args(
+            ["collect", "--profile", "smoke", "--flavor", "xdp,xdp-adaptive,xdp-interrupt", "--xdp-cores", "0"]))
+        (adaptive, interrupt, busy), skipped = preflight.partition(latency, hosts, False)
+        self.assertFalse(skipped)
+        self.assertEqual((adaptive.load.case, interrupt.load.case, busy.load.case),
+                         ("latency", "latency", "latency-busy"))
+        self.assertEqual(adaptive.archive()["poll_mode"], "adaptive")
+        self.assertEqual(adaptive.archive()["idle_poll_threshold"], 8)
+        self.assertEqual(interrupt.archive()["poll_mode"], "interrupt")
+        self.assertEqual(busy.archive()["poll_mode"], "busy")
+        for role in ("client", "server"):
+            args = adapter(adaptive).endpoint(adaptive, role, "10.0.2.4:50051").arguments
+            self.assertEqual(args[args.index("--poll-mode") + 1], "adaptive")
+            self.assertEqual(args[args.index("--idle-poll-threshold") + 1], "8")
+            args = adapter(interrupt).endpoint(interrupt, role, "10.0.2.4:50051").arguments
+            self.assertEqual(args[args.index("--poll-mode") + 1], "interrupt")
+            self.assertNotIn("--idle-poll-threshold", args)
+            self.assertEqual(args[args.index("--cores") + 1], "0")
+            self.assertNotIn("--poll-mode", adapter(busy).endpoint(busy, role, "10.0.2.4:50051").arguments)
         with patch.dict(client, pmd="mlx5"):
             allowed, (skip,) = preflight.partition(eligible, hosts, False)
             self.assertEqual(skip.role, "client")
@@ -533,6 +565,28 @@ class PreflightTests(unittest.TestCase):
                       required_pages=1024, free_pages=1024, pci="7870:00:00.0", mac="00:0d:3a:01:02:03",
                       ip="10.0.2.4", peer="10.0.2.5", management_ip="10.0.1.4", gateway="10.0.2.1")
         return server, dict(server, ip=server["peer"], peer=server["ip"], management_ip="10.0.1.5")
+
+    def test_adaptive_dpdk_selects_matching_latency_and_both_vf_endpoints(self):
+        server, client = self.mana_pair(1)
+        hosts = {"vm1": {"dpdk": server}, "vm2": {"dpdk": client}}
+        _, points = grid.plan(cli.parser().parse_args(
+            ["collect", "--profile", "smoke", "--flavor", "dpdk,dpdk-adaptive"]))
+        (adaptive, busy), skipped = preflight.partition(points, hosts, False)
+        self.assertFalse(skipped)
+        self.assertEqual((adaptive.load.case, busy.load.case), ("latency", "latency-busy"))
+        self.assertEqual(adaptive.archive()["poll_mode"], "adaptive")
+        self.assertEqual(adaptive.archive()["idle_poll_threshold"], 8)
+        self.assertNotIn("idle_poll_threshold", busy.archive())
+        for role in ("client", "server"):
+            spec = adapter(adaptive).endpoint(adaptive, role, "10.0.2.4:50051")
+            self.assertIn("--mana-handoff", spec.supervisor_args)
+            self.assertEqual(spec.arguments[spec.arguments.index("--idle-poll-threshold") + 1], "8")
+            self.assertNotIn("--idle-poll-threshold", adapter(busy).endpoint(busy, role, "10.0.2.4:50051").arguments)
+        with patch.dict(client, version="25.11.2"):
+            allowed, (skip,) = preflight.partition(points, hosts, False)
+            self.assertEqual(allowed, [busy])
+            self.assertEqual(skip.role, "client")
+            self.assertIn("adaptive RX interrupts", skip.reason)
 
     def test_mana_requires_qualified_multi_queue_client_and_keeps_tcp_controls(self):
         device, client = self.mana_pair(2)
