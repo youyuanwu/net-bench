@@ -7,6 +7,15 @@ and 296 us p99**. Its p99 varied from 279 to 347 us, overlapping both
 read-ring paths. Three repeats do not establish a consistent winner among
 the RDMA paths.
 
+## Load configuration
+
+| Payload | Total connections | In-flight depth per connection | Workers per endpoint | Warmup | Measurement | Repeats per flavor |
+|---|---:|---:|---:|---:|---:|---:|
+| 64 B | 1 | 1 | 1 | 2 s | 5 s | 3 |
+
+Depth 1 means the client waited for the complete echo before sending the
+next request. There was no pipelining, rate limit or TLS.
+
 ## Results
 
 Each column is the median of three runs, not a percentile of pooled
@@ -46,11 +55,8 @@ stacks, so these measurements do not isolate the cost of TCP or polling.
 just bench collect --case latency-busy
 ```
 
-The standard profile ran all five default busy-poll flavors over SSH.
-Both endpoints used the same flavor, one worker each, one connection and
-one outstanding 64-byte request. The client waited for the complete echo
-before issuing the next request. Each repeat warmed up for 2 seconds and
-measured for 5 seconds, without pacing or TLS.
+The standard profile ran all five default busy-poll flavors over SSH
+with the same flavor on both hosts.
 
 At depth one, request rate reflects round-trip time, not peak throughput.
 Each client used 4.99 to 5.01 CPU seconds per 5-second measurement. No

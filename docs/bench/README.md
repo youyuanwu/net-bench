@@ -9,6 +9,7 @@ Their commands and defaults are not instructions for the standalone runner.
 
 | Date (UTC) | Environment | Case | Coverage |
 |---|---|---|---|
+| 2026-12-25 | [Azure MANA, Standard_F2als_v7](azure-mana-f2als-v7/current/README.md) | [Echo latency](azure-mana-f2als-v7/current/latency.md) | 64 B, one outstanding request, six paths, three repeats each |
 | 2026-12-24 | [Azure MANA, Standard_F2als_v7](azure-mana-f2als-v7/current/README.md) | [Busy-poll echo latency](azure-mana-f2als-v7/current/latency-busy.md) | 64 B, one outstanding request, five paths, three repeats each |
 
 ## Reading a comparison
