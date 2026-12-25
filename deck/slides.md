@@ -360,7 +360,7 @@ This is a timing illustration, not measured speedup. At saturation, total outsta
 > A fast TCP run at a different load is not a matched control.
 
 Note:
-Use `collect` for named echo cases or `sweep` for custom loads. Both profiles run the two latency cases by default: smoke runs each flavor once, standard three times. Run `efficiency` separately at one explicit rate. Compare medians at matching loads. Use `peak` to search for each flavor's best load instead; only fresh confirmation runs count toward the ranking.
+Use `collect` for named echo cases or `sweep` for custom loads. Both profiles run the two latency cases by default: smoke runs each flavor once, standard three times. Run `efficiency` separately at one explicit rate. Compare medians at matching loads. Use `peak` for echo or `peak --workload grpc` for unary RPCs over TLS. Only fresh confirmations count toward the ranking. gRPC bandwidth counts the request payload once per completed RPC.
 
 ---
 

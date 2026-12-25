@@ -86,7 +86,7 @@ Redeploy after changing endpoints, the workspace lockfile or library pins.
 ## Comparisons, scaling and experiments
 
 - `just bench collect` compares named echo cases across flavors.
-- `just bench peak` searches for the [best tested echo throughput](#peak-discovery) of each flavor.
+- `just bench peak` searches for each flavor's [best tested echo or gRPC throughput](#peak-discovery).
 - `just bench sweep` runs a custom grid, including fixed rates, gRPC and HTTP/1.1.
   For existing `collect` commands with `--workload`, `--payload`, `--connections`,
   `--in-flight` or custom rates, change the command to `sweep`.
@@ -216,7 +216,7 @@ libfabric use Tonic channels. DPDK and XDP use the same generated Tonic
 service and client with queue-local Hyper HTTP/2 connections so sockets
 never move between workers. No kernel TCP relay is involved.
 Use `run` or `sweep` with an optional [fixed rate](#fixed-rates-and-loaded-latency);
-`collect` and `peak` remain echo-only.
+use `peak --workload grpc` for unpaced peak discovery. `collect` remains echo-only.
 On MANA kernels affected by [#15](https://github.com/youyuanwu/net-bench/issues/15),
 select flavors explicitly to omit XDP.
 
@@ -238,15 +238,20 @@ An absent or excluded native control yields `n/a`, not a different baseline.
 
 ## Peak discovery
 
-Use `peak` to find each flavor's best tested **unpaced echo request rate**.
-Use `collect` or `sweep` instead to compare all flavors at the same load.
+Use `peak` to find each flavor's best tested **unpaced request rate**.
+Choose one workload (`echo` by default or `grpc` over TLS) and one payload
+size per search. Use `sweep` to compare all flavors at the same load, set
+an offered rate or run HTTP/1.1.
 
 ```sh
 just bench peak --dry-run
 just bench peak --preflight
 just bench peak --payload 64
+# Preview small-message RPC throughput and large-message payload bandwidth:
+just bench peak --workload grpc --payload 64 --dry-run
+just bench peak --workload grpc --payload 65536 --dry-run
 # Smaller search with no NIC handoff:
-just bench peak --local --flavor tcp --threads 1,2 --connections 1,4 --in-flight 1,4
+just bench peak --local --workload grpc --flavor tcp --threads 1 --connections 1 --in-flight 1,4
 ```
 
 The remote defaults favor busy polling: `rdma-read-busy`, `fabric-read-busy`,
@@ -254,14 +259,19 @@ The remote defaults favor busy polling: `rdma-read-busy`, `fabric-read-busy`,
 and `rdma-read-fd` and `fabric-read` so a shared completion queue limit
 does not determine the best RDMA result. `--flavor` replaces this list.
 Local searches omit DPDK and XDP. An explicit `--xdp-cores` list requires
-one `--threads` value.
+one `--threads` value. On MANA hosts affected by [#15](https://github.com/youyuanwu/net-bench/issues/15),
+omit XDP explicitly, for example with
+`--flavor tcp,rdma-read-busy,rdma-read-fd,fabric-read-busy,fabric-read,rsocket-busy,dpdk`.
 
-| Search input | Default |
-|---|---|
-| `--payload` | 64 bytes, one size per search |
-| `--threads` | 1, 2 workers per endpoint |
-| `--connections` | 1, 4, 16, 32, 64, 128, 256, 512, 1024 total |
-| `--in-flight` | 1, 4, 16, 64, 256 requests per connection |
+`--payload` defaults to 64 bytes and `--threads` to 1 and 2 workers per
+endpoint. gRPC uses smaller grids to bound HTTP/2 concurrency and memory.
+Override either axis independently with a comma-separated list.
+
+| Workload | `--connections` (total) | `--in-flight` (per connection) | Remote discovery samples |
+|---|---|---|---:|
+| Echo | 1, 4, 16, 32, 64, 128, 256, 512, 1024 | 1, 4, 16, 64, 256 | 720 |
+| gRPC below 64 KiB | 1, 4, 16, 32, 64 | 1, 4, 16, 32, 64 | 400 |
+| gRPC at or above 64 KiB | 1, 4, 8, 16, 32 | 1, 2, 4, 8 | 320 |
 
 1. **Discover.** Run every eligible grid point once (1 s warmup, 1 s
    measurement). Preflight checks the grid and possible midpoints against
@@ -274,14 +284,21 @@ one `--threads` value.
    with 2 s warmup and 5 s measurement. Only these fresh runs count toward
    the median. Ties favor fewer workers, then fewer connections, then less depth.
 
-The full default search is **up to 800 samples** before exclusions: 720
-discovery, at most 32 refinement and at most 48 confirmation. Every DPDK
+With eight default remote flavors, add at most 32 refinement and 48
+confirmation samples to the discovery counts above, before exclusions. Every DPDK
 or XDP sample takes over and restores both data NICs. Preview first and
 narrow the axes for a short run. Unexpected failures stop collection and
 are archived for `--resume`; they are not hardware exclusions.
 
 `summary.csv` and `report.md` rank one confirmed winner per flavor;
 `candidates.csv` includes the probes and both finalists' medians.
+For gRPC, both CSVs retain `throughput_rps` (completed RPC/s) and add
+`payload_gbps` (`RPC/s * payload bytes * 8 / 1e9`) and `cpu_s_per_gib`
+(client CPU seconds per GiB of request payload). Count the request name
+once per completed RPC, not the reply, protobuf framing, HTTP/2 or TLS
+overhead. This is application payload bandwidth, not wire bandwidth.
+With a fixed payload, the RPC/s and bandwidth rankings are identical.
+
 `plan.json` contains the eligible probe pool, including possible midpoints.
 `discovery.json`, `refinement.json` and `confirmation.json` record indices
 into that pool in execution order. Each stage has its own sample filenames.

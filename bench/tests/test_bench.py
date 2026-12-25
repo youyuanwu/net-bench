@@ -827,6 +827,71 @@ class PreflightTests(unittest.TestCase):
 
 
 class PeakTests(unittest.TestCase):
+    def test_grpc_discovery_uses_payload_specific_grids_and_tls_modes(self):
+        for size, counts, depths in [(64, (1, 4, 16, 32, 64), (1, 4, 16, 32, 64)),
+                                     (65536, (1, 4, 8, 16, 32), (1, 2, 4, 8))]:
+            args = cli.parser().parse_args(["peak", "--workload", "grpc", "--payload", str(size)])
+            settings, points = peak.plan(args)
+            records, _ = peak.preview(settings, [p.archive() for p in points])
+            self.assertEqual({(p["flavor"], p["threads"], p["connections"], p["in_flight"]) for p in records},
+                             {(f, w, c, d) for f in peak.DEFAULTS for w in (1, 2) for c in counts for d in depths})
+            for point in points:
+                self.assertEqual((point.load.workload, point.load.payload, point.load.target_rps), ("grpc", size, None))
+                self.assertEqual(point.mode, "rh2" if adapter(point).uses_rdma else "tcp")
+
+        args = cli.parser().parse_args(["peak", "--workload", "grpc", "--local", "--connections", "3,1,3"])
+        settings, points = peak.plan(args)
+        self.assertEqual(settings.connections, (1, 3))
+        self.assertEqual(settings.in_flight, (1, 4, 16, 32, 64))
+        self.assertFalse(any(adapter(p).privileged for p in points))
+
+    def test_grpc_peak_reports_confirmed_payload_rate_and_replays(self):
+        rates = iter([10000, 100, 200, 300])
+
+        def measure(point, work):
+            rate = next(rates)
+            load = point.load
+            self.assertEqual((point.mode, load.workload, load.target_rps), ("tcp", "grpc", None))
+            collect.save(work / "bench-client.json", dict(
+                point.archive(), result_version=1, payload_bytes=load.payload, duration_secs=load.duration,
+                total_requests=rate * load.duration, throughput_rps=rate, errors=0, cpu_us_per_op=10,
+                peak_rss_kb=1024, latency_us=dict(p50=2, p99=3)))
+
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()), \
+                patch.object(collect, "revision", return_value="test"), \
+                patch.object(collect.ssh_runner, "discover", return_value={"vm1": {}, "vm2": {}}), \
+                patch.object(collect.ssh_runner, "launcher", return_value=measure):
+            args = ["peak", "--flavor", "tcp", "--threads", "1", "--connections", "1",
+                    "--in-flight", "4", "--payload", "65536"]
+            cli.main([*args, "--workload", "grpc", "--output", tmp])
+            root, = Path(tmp).iterdir()
+            with (root / "summary.csv").open() as stream:
+                winner, = csv.DictReader(stream)
+            self.assertEqual((winner["workload"], winner["throughput_rps"], winner["samples"]), ("grpc", "200", "3"))
+            self.assertAlmostEqual(float(winner["payload_gbps"]), 0.1048576)
+            self.assertAlmostEqual(float(winner["cpu_s_per_gib"]), 0.16384)
+            with (root / "candidates.csv").open() as stream:
+                discovery, confirmed = csv.DictReader(stream)
+            self.assertAlmostEqual(float(discovery["payload_gbps"]), 5.24288)
+            self.assertEqual(confirmed, winner)
+            text = (root / "report.md").read_text()
+            self.assertIn("Peak gRPC payload bandwidth", text)
+            self.assertIn("RPC/s", text)
+            self.assertIn("0.104858", text)
+            cli.main(["report", str(root)])
+            self.assertEqual((root / "report.md").read_text(), text)
+            with self.assertRaisesRegex(ValueError, "plan"):
+                cli.main([*args, "--resume", str(root)])
+            cli.main([*args, "--workload", "grpc", "--resume", str(root)])
+
+    def test_peak_requires_one_unpaced_echo_or_grpc_workload(self):
+        with contextlib.redirect_stderr(io.StringIO()), patch.object(collect, "prepare") as prepare:
+            for options in (["--workload", "http1"], ["--workload", "echo,grpc"],
+                            ["--workload", "grpc", "--rate", "5000"], ["--payload", "64,65536"]):
+                with self.subTest(options=options), self.assertRaises(SystemExit):
+                    cli.main(["peak", "--preflight", *options])
+            prepare.assert_not_called()
+
     def test_default_discovery_prefers_busy_paths_and_filters_hardware(self):
         args = cli.parser().parse_args(["peak"])
         settings, points = peak.plan(args)
