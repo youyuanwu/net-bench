@@ -10,6 +10,25 @@ Both latency cases used **one connection at in-flight depth 1**: one 64-byte ech
 request outstanding across the entire client. The read-ring depth of 43
 below is a transport setting, not the number of outstanding echo requests.
 
+## AF_XDP kernel warning
+
+**Treat the XDP latency rows as provisional.** Both hosts logged
+`page_pool/helpers.h:297` warnings in `__xdp_return` during every XDP
+sample in these studies: three busy latency runs, three adaptive latency
+runs and 15 peak probes. The server logged 1,024 warnings at the start of
+each adaptive run, matching the VF's 1,024-entry RX ring. This is distinct
+from the 256-entry AF_XDP socket ring. Zero socket drops do not rule it out.
+
+The trace (`mana_run_xdp` through `__xsk_map_redirect` to `xdp_return_buff`)
+matches [the upstream MANA fix](https://git.kernel.org/stable/c/67869597fab06abaa5b977cb7004532269fc960b)
+for [CVE-2026-143214](https://www.cve.org/CVERecord?id=CVE-2026-143214).
+Pre-allocated RX buffers were returned as page-pool buffers even though
+they were allocated outside the pool. The fix distinguishes the two memory
+models. Neither the installed `linux-azure` 7.0.0-1024.25 headers nor the
+7.0.0-1027.28 candidate headers showed the additional RX queue information
+used by that fix. Verify the fix on both hosts and repeat the measurements
+with clean kernel logs before using XDP for comparisons.
+
 ## Test environment
 
 Two Azure `Standard_F2als_v7` VMs in UK South ran a separate client and

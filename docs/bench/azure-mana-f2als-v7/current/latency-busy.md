@@ -18,6 +18,10 @@ next request. There was no pipelining, rate limit or TLS.
 
 ## Results
 
+**Provisional `xdp` row:** both hosts logged a [MANA kernel
+warning](README.md#af_xdp-kernel-warning) in all three runs. Its effect
+on latency and CPU cost was not measured.
+
 Each column is the median of three runs, not a percentile of pooled
 requests. Latency is measured at the client. CPU time per completed request
 and peak resident memory are client-side only.

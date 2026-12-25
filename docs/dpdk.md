@@ -41,6 +41,14 @@ hugepages on each DPDK endpoint. It does not reduce the requested worker count.
 **Counts above two are unverified on hardware.** Check both TCP reply
 placement and ARP ingress before relying on results from a larger configuration.
 
+The [default reservation](../README.md#azure-dpdk-host-preparation) is
+256 MiB per VM. On the F2als_v7 pair with DPDK 25.11.3, sampling free
+2 MiB hugepages every 20 ms showed peak use of 24 MiB with one queue and
+44 MiB with two on each host (64-byte echo, 16 connections, depth 4).
+These are observed values, not limits. Leave ordinary memory available:
+the [NetVSC channel rings](bench/azure-mana-f2als-v7/current/peak-throughput.md#why-dpdk-and-af_xdp-are-missing)
+need contiguous kernel allocations outside the hugepage pool.
+
 - **Multiple queues:** Use DPDK 25.11.3 on the build controller and DPDK
   hosts. Each endpoint selects the last RX queue to distribute ARP replies.
   With two queues on the tested F2als_v7 pair, replies arrived on queue 1 and both queues

@@ -4,7 +4,7 @@
   gather_facts: false
   any_errors_fatal: true
   vars:
-    required_pages: "{{ dpdk_hugepages | default(1024) | int }}"
+    required_pages: "{{ dpdk_hugepages | default(128) | int }}"
     page_dir: /sys/kernel/mm/hugepages/hugepages-2048kB
   tasks:
     - name: Validate the DPDK network

@@ -16,7 +16,7 @@
       environment:
         BENCH_FAMILIES: "{{ bench_families | join(',') }}"
         BENCH_DATA_PATH: "{{ nic_path.stdout | default('') }}"
-        BENCH_DPDK_PAGES: "{{ dpdk_hugepages | default(1024) }}"
+        BENCH_DPDK_PAGES: "{{ dpdk_hugepages | default(128) }}"
         BENCH_ROLE: "{{ 'server' if inventory_hostname == 'vm1' else 'client' }}"
         BENCH_ADDRESS: "{{ data_ip | default(rdma_ip | default(ansible_host)) }}"
         BENCH_RDMA_IP: "{{ rdma_ip | default('') }}"

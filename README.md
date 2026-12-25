@@ -531,9 +531,11 @@ reapplying the template.
 to be configured in each guest. It verifies the data MAC and peer route on
 both VMs, identifies each DPDK endpoint's MANA or mlx5 VF and queue count,
 and leaves kernel drivers bound. `just prepare-dpdk` prepares both VMs. Each VM
-gets DPDK 25.11 and a reservation of 1024 free 2 MiB hugepages by default
-(2 GiB **per VM**; set `dpdk_hugepages` in inventory to adjust). Rerun after
-reboot. Preparation does not start a poll mode driver.
+gets DPDK 25.11. Preparation and preflight require at least 128 free
+2 MiB hugepages by default (256 MiB **per VM**). Set `dpdk_hugepages` in
+inventory to override the minimum. Preparation grows the pool if needed
+but never shrinks an existing reservation. Rerun after reboot. Preparation
+does not start a poll mode driver.
 
 ### XDP TCP echo
 

@@ -146,13 +146,24 @@ for native busy CQ capacity, 20 for libfabric memory-region limits and
 35 for XDP socket capacity. It stopped after 123 accepted probes, before
 refinement. None of those probes entered the independent searches.
 
-Two-queue DPDK had 16 NetVSC subchannel startup failures (`ENOENT`).
-After strict resumes the server failed to allocate an order-10 block
-(4 MiB) binding `uio_hv_generic`. The server also logged over 13,000
-XDP page-pool warnings in `__xdp_return` despite zero reported AF_XDP
-RX drops or ring-full events. Client SSH temporarily stalled. The cause
-of the warnings and their relationship to the allocation failure are
-unresolved. Both NIC backends were paused rather than extrapolating peaks.
+**DPDK:** All 16 NetVSC subchannel failures (`ENOENT`, ten server and six
+client) coincided with order-10 allocation failures on the same host.
+The [UIO driver](https://github.com/torvalds/linux/blob/v7.0/drivers/uio/uio_hv_generic.c#L169-L190)
+opens the subchannel before publishing its ring. When
+[`vmbus_alloc_ring`](https://github.com/torvalds/linux/blob/v7.0/drivers/hv/channel.c#L168-L186)
+could not allocate 4 MiB of physically contiguous memory, the ring never
+appeared and [NetVSC exhausted its retries](https://github.com/DPDK/dpdk/blob/v25.11.3/drivers/net/netvsc/hn_ethdev.c#L577-L592).
+The final failure was earlier, at primary channel bind on the server.
+The kernel reported zero free 4 MiB blocks in both Normal and DMA32,
+despite all 1,024 reserved 2 MiB hugepages being free. Those pages are
+not available to the normal kernel allocator. One queue avoids the
+subchannel, not the primary allocation.
+
+**AF_XDP:** Both hosts recorded [MANA page-pool warnings](README.md#af_xdp-kernel-warning)
+in all 15 probes, with one and two queues, despite zero reported AF_XDP
+RX drops or ring-full events. Client SSH temporarily stalled. The logs
+do not establish that XDP caused the DPDK allocation failures or the SSH
+stall. Both NIC backends were paused rather than extrapolating peaks.
 
 Both VMs recovered without a reboot or redeployment. The data NICs had
 their original `hv_netvsc` driver, addresses, routes, two VF channels and

@@ -5,7 +5,7 @@
       - management_ip is defined
       - data_ip is defined
       - data_mac is defined
-      - xdp_endpoint | default(false) | bool or dpdk_hugepages | default(1024) | int > 0
+      - xdp_endpoint | default(false) | bool or dpdk_hugepages | default(128) | int > 0
     fail_msg: Use a dpdk or combined inventory and a positive 2 MiB page count
 
 - name: Verify both data routes and identify dedicated VFs without rebinding them
