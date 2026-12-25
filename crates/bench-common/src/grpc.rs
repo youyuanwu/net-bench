@@ -404,6 +404,8 @@ impl QueueClients {
 
 #[tokio::test]
 async fn shared_and_queue_clients_multiplex_tls_rpcs_and_drain() -> io::Result<()> {
+    use tokio::io::{SimplexStream, join, split};
+
     let dir = tempfile::tempdir()?;
     let cert = dir.path().join("cert.pem");
     let key = dir.path().join("key.pem");
@@ -441,9 +443,12 @@ async fn shared_and_queue_clients_multiplex_tls_rpcs_and_drain() -> io::Result<(
             let mut servers = JoinSet::new();
             let mut streams = Vec::new();
             for _ in 0..2 {
-                let (client, server) = tokio::io::duplex(4096);
-                servers.spawn_local(serve(server, acceptor.clone()));
-                streams.push(client);
+                // Unlike dropping a DuplexStream, dropping the client read half
+                // must not break the server's final TLS close_notify write.
+                let (server_rx, client_tx) = split(SimplexStream::new_unsplit(4096));
+                let (client_rx, server_tx) = split(SimplexStream::new_unsplit(4096));
+                servers.spawn_local(serve(join(server_rx, server_tx), acceptor.clone()));
+                streams.push(join(client_rx, client_tx));
             }
             if local && paced {
                 let clients = QueueClients::connect(streams, address, &cert).await?;
