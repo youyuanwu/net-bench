@@ -13,10 +13,10 @@ pub type BenchResult = bench_common::BenchResult<PollMode>;
 pub struct EndpointArgs {
     #[arg(long, default_value = "rh2", value_parser = ["rh2", "tcp", "rh1", "tcp1", "echo", "stream-echo"])]
     pub mode: String,
-    /// V3: shared-fd (default), fd. Stream echo also supports busy-poll.
-    #[arg(long, value_enum)]
+    /// V3: shared-fd (default), fd or busy-poll (echo only). Rsocket: blocking (default) or busy-poll.
+    #[arg(long, value_enum, default_value_if("transport", "rsocket", "blocking"))]
     pub completion_mode: Option<PollMode>,
-    #[arg(long, default_value = "send-recv", value_parser = ["tcp", "send-recv", "read-ring", "credit-ring"])]
+    #[arg(long, default_value = "send-recv", value_parser = ["tcp", "send-recv", "read-ring", "credit-ring", "rsocket"])]
     pub transport: String,
     #[arg(long, default_value_t = 2)]
     pub connections: usize,
@@ -88,7 +88,11 @@ impl ClientOpts {
         depth: usize,
         measurement: Measurement,
     ) -> BenchResult {
-        let backend = if transport == "tcp" { "tcp" } else { "rdma" };
+        let backend = match transport {
+            "tcp" => "tcp",
+            "rsocket" => "rsocket",
+            _ => "rdma",
+        };
         BenchResult::new(
             backend,
             mode,

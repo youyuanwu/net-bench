@@ -5,7 +5,7 @@ use dpdk_net::api::rte::eth::{EthDev, RSS_KEY_40, rss_hf};
 use dpdk_net::runtime::{ReactorHandle, RssProfile, RssSnapshot};
 use dpdk_net::socket::TcpStream;
 use dpdk_net_bench::{DeviceArgs, check_vf};
-use dpdk_net_util::{ArpQueue, DpdkApp};
+use dpdk_net_util::ArpQueue;
 use std::ffi::CStr;
 use std::net::Ipv4Addr;
 use std::sync::{Arc, mpsc};
@@ -93,11 +93,7 @@ fn main() -> dpdk_net::Result<()> {
     args.load.validate_peer(args.bind)?;
     let port = args.device.init(args.bind)?;
     let vf = port.vf;
-    let mut app = DpdkApp::new()
-        .eth_dev(port.id)
-        .ip(args.bind)
-        .gateway(args.device.gateway)
-        .enable_time();
+    let mut app = port.app.enable_time();
     if workers > 1 {
         let vf = vf.ok_or("Multi-queue DPDK clients require NetVSC/MANA")?;
         app = app
@@ -120,9 +116,12 @@ fn main() -> dpdk_net::Result<()> {
             send.send(sample).expect("client collector dropped");
         }
     });
-    group
-        .combine("dpdk", receive)?
-        .print(group.load.client.report)?;
+    let mut result = group.combine("dpdk", receive)?;
+    if let Some(threshold) = args.device.idle_poll_threshold {
+        result.flavor = Some("dpdk-adaptive");
+        result.idle_poll_threshold = Some(threshold);
+    }
+    result.print(group.load.client.report)?;
     Ok(())
 }
 
@@ -162,6 +161,7 @@ fn netvsc_requires_round_robin_tcp_rss_across_all_queues() {
 #[test]
 fn ring_client_measures_pipelined_echo() -> dpdk_net::Result<()> {
     use dpdk_net::api::rte::eal::EalBuilder;
+    use dpdk_net_util::DpdkApp;
     use std::sync::atomic::AtomicUsize;
     use tokio_util::sync::CancellationToken;
 

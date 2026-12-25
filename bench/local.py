@@ -71,7 +71,7 @@ def launcher(binaries, env, rust_log):
 
         def command(role: Role, address: str):
             spec = backend.endpoint(point, role, address, local_device=env.get("device"), cert_dir=tls)
-            cpus = cpu_list(env[f"{role}_cpus"])
+            cpus = cpu_list(env[f"{role}_cpus"][-point.load.threads:])
             return ["taskset", "-c", cpus, binaries / spec.binary, *spec.arguments]
 
         log = directory / "server.log"

@@ -1,12 +1,13 @@
 use bench_common::echo::stream_echo_conn;
 use dpdk_net::api::rte::eal::{Eal, EalBuilder};
-use dpdk_net::api::rte::eth::{EthDev, format_mac_addr, iter_ports};
+use dpdk_net::api::rte::eth::{EthDev, format_mac_addr, iter_all_ports, iter_ports};
 use dpdk_net::api::rte::lcore::Lcore;
 use dpdk_net::socket::TcpListener;
-use dpdk_net_util::WorkerContext;
+use dpdk_net_util::{DeviceProfile, DpdkApp, PollMode, WorkerContext};
 use std::ffi::CStr;
 use std::fs;
 use std::net::{Ipv4Addr, SocketAddrV4};
+use std::num::NonZeroU32;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -32,6 +33,9 @@ pub struct DeviceArgs {
     /// Comma-separated CPU IDs, one per RX/TX queue.
     #[arg(long, value_delimiter = ',', required = true)]
     pub cores: Vec<u16>,
+    /// Arm RX interrupts after this many consecutive idle turns. Omit to busy-poll.
+    #[arg(long)]
+    pub idle_poll_threshold: Option<NonZeroU32>,
 }
 
 impl DeviceArgs {
@@ -116,9 +120,12 @@ impl DeviceArgs {
         if Lcore::count() as usize != self.cores.len() {
             return Err("expected one DPDK worker per requested CPU".into());
         }
-        let (id, vf) = if self.vmbus.is_some() {
+        let (device, vf) = if self.vmbus.is_some() {
             let (port, vf) = netvsc_port(&self.mac)?;
-            (port, Some(vf))
+            // SAFETY: NetVSC starts the MAC-matched VF with the same RX queue
+            // IDs and interrupt settings. The exclusive handoff spans app.run.
+            let device = unsafe { DeviceProfile::new(port).with_rx_interrupt_source(vf) };
+            (device.with_validator(validate_mana_interrupts), Some(vf))
         } else {
             let mut port = None;
             for id in iter_ports() {
@@ -130,17 +137,25 @@ impl DeviceArgs {
                 }
                 port = Some(id);
             }
-            (port.ok_or("no DPDK port matches the data MAC")?, None)
+            let id = port.ok_or("no DPDK port matches the data MAC")?;
+            (DeviceProfile::new(id), None)
         };
-        if self.cores.len() > 1 && EthDev::new(id).info()?.reta_size == 0 {
+        if self.cores.len() > 1 && EthDev::new(device.port_id()).info()?.reta_size == 0 {
             return Err("multiple queues require RSS support".into());
         }
-        Ok(Port { id, vf, _eal: eal })
+        let mut app = DpdkApp::new().eth_dev(device).ip(ip).gateway(self.gateway);
+        if let Some(idle_poll_threshold) = self.idle_poll_threshold {
+            app = app.poll_mode(PollMode::Adaptive {
+                idle_poll_threshold,
+            });
+            tracing::info!(%idle_poll_threshold, "Adaptive RX polling");
+        }
+        Ok(Port { app, vf, _eal: eal })
     }
 }
 
 pub struct Port {
-    pub id: u16,
+    pub app: DpdkApp,
     pub vf: Option<u16>,
     _eal: Eal,
 }
@@ -159,12 +174,21 @@ pub fn check_vf(vf: Option<u16>) -> dpdk_net::Result<()> {
     Ok(())
 }
 
+fn validate_mana_interrupts(data: &EthDev, source: &EthDev) -> dpdk_net::Result<()> {
+    let port_id = data.port_id();
+    let interrupt_port = source.port_id();
+    if netvsc_port(&format_mac_addr(&data.mac_addr()?))? != (port_id, interrupt_port) {
+        return Err("NetVSC/MANA interrupt pairing changed during startup".into());
+    }
+    tracing::info!(port_id, interrupt_port, "Using MANA VF RX interrupts");
+    Ok(())
+}
+
 fn netvsc_port(mac: &str) -> dpdk_net::Result<(u16, u16)> {
-    // The allowlist admits one VF and one synthetic port. NetVSC owns the VF,
-    // so count_avail() may exclude it and the unowned port ID need not be 0.
+    // NetVSC owns the VF, so the normal ownerless-port iterator omits it.
     let mut netvsc = None;
     let mut mana = None;
-    for id in [0, 1] {
+    for id in iter_all_ports() {
         let dev = EthDev::new(id);
         if format_mac_addr(&dev.mac_addr()?) != mac {
             return Err("unexpected MAC on the NetVSC/MANA port pair".into());
@@ -174,14 +198,17 @@ fn netvsc_port(mac: &str) -> dpdk_net::Result<(u16, u16)> {
             return Err("DPDK port has no driver name".into());
         }
         // SAFETY: DPDK owns the nul-terminated PMD name for the probed port.
-        match unsafe { CStr::from_ptr(driver) }.to_bytes() {
-            b"net_netvsc" => netvsc = Some(id),
-            b"net_mana" => mana = Some(id),
+        let slot = match unsafe { CStr::from_ptr(driver) }.to_bytes() {
+            b"net_netvsc" => &mut netvsc,
+            b"net_mana" => &mut mana,
             name => {
                 return Err(
                     format!("unexpected DPDK driver: {}", String::from_utf8_lossy(name)).into(),
                 );
             }
+        };
+        if slot.replace(id).is_some() {
+            return Err("ambiguous NetVSC/MANA port pair".into());
         }
     }
     Ok((

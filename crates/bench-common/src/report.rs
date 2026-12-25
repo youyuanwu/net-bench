@@ -2,7 +2,7 @@ use crate::Measurement;
 use serde::Serialize;
 use std::fmt::Debug;
 use std::io;
-use std::num::NonZeroU64;
+use std::num::{NonZeroU32, NonZeroU64};
 
 #[derive(Clone, Copy, Debug, Default, clap::ValueEnum)]
 pub enum Report {
@@ -39,6 +39,8 @@ pub struct BenchResult<C = ()> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub completion_mode: Option<C>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub idle_poll_threshold: Option<NonZeroU32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub tls_shutdown: Option<&'static str>,
     #[serde(flatten)]
     pub measurement: Measurement,
@@ -66,6 +68,7 @@ impl<C: Serialize + Debug> BenchResult<C> {
             threading: None,
             api_version: None,
             completion_mode: None,
+            idle_poll_threshold: None,
             tls_shutdown: None,
             measurement,
         }
@@ -82,6 +85,9 @@ impl<C: Serialize + Debug> BenchResult<C> {
         }
         if let Some(mode) = &self.completion_mode {
             println!("Completion:   {mode:?}");
+        }
+        if let Some(threshold) = self.idle_poll_threshold {
+            println!("Idle polls:   {threshold}");
         }
         if let Some(outcome) = self.tls_shutdown {
             println!("TLS shutdown: {outcome}");

@@ -1392,6 +1392,7 @@ dependencies = [
  "openssl",
  "prost",
  "rdma-io",
+ "rdma-io-rsocket",
  "rdma-io-tonic",
  "serde",
  "tokio",
@@ -1403,6 +1404,17 @@ dependencies = [
  "tonic-tls",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "rdma-io-rsocket"
+version = "0.0.1"
+dependencies = [
+ "libc",
+ "rdma-io-sys",
+ "socket2",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

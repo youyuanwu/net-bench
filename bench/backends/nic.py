@@ -44,7 +44,7 @@ class NicBackend(Backend):
     def device_args(self, point: BenchmarkPoint, device: Nic, bind: str) -> tuple[list[str], list[str]]:
         raise NotImplementedError
 
-    def endpoint(self, point: BenchmarkPoint, role: Role, address: str, *, mana_sha256: str | None = None,
+    def endpoint(self, point: BenchmarkPoint, role: Role, address: str, *,
                  local_device: str | None = None, cert_dir: str = "certs") -> EndpointSpec:
         server, device = point.nic("server"), point.nic(role)
         if address != server_address(server.ip):
@@ -52,6 +52,8 @@ class NicBackend(Backend):
         if role == "client" and (device.peer != server.ip or server.peer != device.ip):
             raise ValueError(f"{self.family.upper()} client and server data routes disagree")
         handoff, args = self.device_args(point, device, address if role == "server" else device.ip)
+        if point.flavor.idle_poll_threshold is not None:
+            args.extend(["--idle-poll-threshold", str(point.flavor.idle_poll_threshold)])
         if role == "client":
             args.extend(["--connect", address, *load_args(point.load), *client_args(point.load)])
         return EndpointSpec(f"{self.family}-bench-{role}", tuple(args), ("--" + self.family, *handoff))
@@ -65,7 +67,7 @@ class Dpdk(NicBackend):
             raise ValueError("dpdk requires --threads to be a power of two")
         return super().plan(flavor, load, settings)
 
-    def bind(self, point, host: HostFacts, role, device, mana_fix) -> Nic:
+    def bind(self, point, host: HostFacts, role, device) -> Nic:
         if not host.dpdk:
             raise ValueError(f"missing {role} DPDK facts")
         return replace(host.dpdk.binding, cores=host.dpdk.cpus[:point.load.threads])
@@ -77,8 +79,11 @@ class Dpdk(NicBackend):
         workers = point.load.threads
         if role == "client" and workers > 1 and nic.binding.pmd != "mana":
             return "compatibility", "Multi-queue DPDK clients require NetVSC/MANA reply steering"
-        if nic.binding.pmd == "mana" and workers > 1 and nic.version != "25.11.3":
-            return "compatibility", "MANA multi-queue RSS requires DPDK 25.11.3. Use --threads 1"
+        if nic.binding.pmd == "mana" and nic.version != "25.11.3":
+            if point.flavor.completion == "adaptive":
+                return "compatibility", "MANA adaptive RX interrupts require DPDK 25.11.3"
+            if workers > 1:
+                return "compatibility", "MANA multi-queue RSS requires DPDK 25.11.3. Use --threads 1"
         for resource, need, limit in (("queues", workers, nic.queues), ("cores", workers, len(nic.cpus)),
                                       ("free 2 MiB hugepages", nic.required_pages, nic.free_pages)):
             if need > limit:
@@ -87,8 +92,9 @@ class Dpdk(NicBackend):
 
     def device_args(self, point, device: Nic, bind: str) -> tuple[list[str], list[str]]:
         handoff = ["--mana-handoff", device.management_ip, device.peer] if device.pmd == "mana" else []
-        return handoff, ["--bind", bind, "--pci", device.pci, "--mac", device.mac,
-                         "--gateway", device.gateway, "--cores", cpu_list(device.cores)]
+        args = ["--bind", bind, "--pci", device.pci, "--mac", device.mac,
+                "--gateway", device.gateway, "--cores", cpu_list(device.cores)]
+        return handoff, args
 
 
 class Xdp(NicBackend):
@@ -97,7 +103,7 @@ class Xdp(NicBackend):
     def plan(self, flavor: Flavor, load: Load, settings: Settings) -> BenchmarkPoint:
         return replace(super().plan(flavor, load, settings), xdp_cores=settings.xdp_cores)
 
-    def bind(self, point, host: HostFacts, role, device, mana_fix) -> Nic:
+    def bind(self, point, host: HostFacts, role, device) -> Nic:
         if not host.xdp:
             raise ValueError(f"missing {role} XDP facts")
         nic = host.xdp.binding
@@ -130,6 +136,8 @@ class Xdp(NicBackend):
         if not device.vf:
             raise ValueError("missing XDP interface")
         args = ["--queues", str(point.load.threads)]
+        if point.flavor.completion in ("interrupt", "adaptive"):
+            args.extend(["--poll-mode", point.flavor.completion])
         if point.xdp_cores:
             args.extend(["--cores", cpu_list(point.xdp_cores)])
         if point.load.threads > 1:

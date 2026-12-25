@@ -72,7 +72,6 @@ async fn tcp_client_conn(
     let sem_w = sem.clone();
     let times_w = times.clone();
     let writer = tokio::spawn(async move {
-        let mut errs = 0u64;
         // Open-loop: pace at the per-connection rate and stamp each request with
         // its scheduled time; closed-loop: issue as fast as the permit allows and
         // stamp with the actual send time.
@@ -100,11 +99,13 @@ async fn tcp_client_conn(
             };
             times_w.lock().await.push_back(stamp);
             if wr.write_all(&payload[..]).await.is_err() {
-                errs += 1;
-                break;
+                return 1u64;
             }
         }
-        errs
+        // Defer FIN until the reader drops its half. Otherwise a peer EOF
+        // triggered by our own shutdown can race the reader's deadline.
+        wr.forget();
+        0
     });
 
     let mut hist = histogram();
@@ -280,6 +281,37 @@ where
         sampler.await??,
     );
     Ok(opts.result("stream-echo", transport, opts.in_flight, measurement))
+}
+
+#[tokio::test]
+async fn paced_tcp_reader_can_finish_after_writer_deadline() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (server, _) = listener.accept().await.unwrap();
+    let echo = tokio::spawn(stream_echo_conn(server));
+    let now = Instant::now();
+    let conn = tcp_client_conn(
+        client,
+        vec![b'x'; 64].into(),
+        4,
+        now,
+        now + Duration::from_millis(200),
+        Some(1.0),
+    );
+    tokio::pin!(conn);
+    // Let the reader consume the only reply, then delay its next poll past
+    // the deadline while the writer and server continue to run.
+    tokio::select! {
+        _ = &mut conn => panic!("connection finished before the deadline"),
+        _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+    }
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let (hist, errors) = conn.await.unwrap();
+    assert_eq!(hist.len(), 1);
+    assert_eq!(errors, 0);
+    echo.await.unwrap().unwrap();
 }
 
 #[tokio::test]

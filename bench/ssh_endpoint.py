@@ -59,13 +59,22 @@ def main():
             _, management_ip, peer, *args = args
             handoff = dpdk_handoff.handoff(management_ip, peer, args)
             notice = termination_notice()
-    elif args[:1] == ["--mana-rearm-fix"]:
+    elif args[:1] == ["--mana-provider"]:
         _, expected, *args = args
         provider = Path.home() / "bin/libmana-2e9811b6-rdmav59.so"
         if hashlib.sha256(provider.read_bytes()).hexdigest() != expected:
             sys.exit("MANA provider changed after discovery")
         # libibverbs appends its own private ABI suffix to absolute driver names.
         os.environ["RDMAV_DRIVERS"] = str(provider).removesuffix("-rdmav59.so")
+        if args[:1] == ["--mana-rsocket"]:
+            _, expected, *args = args
+            if "--transport" not in args or args[args.index("--transport") + 1] != "rsocket":
+                sys.exit("Private librdmacm requires rsocket transport")
+            library = Path.home() / "bin/mana-rsocket/librdmacm.so.1"
+            if (not library.is_file() or library.is_symlink() or list(library.parent.iterdir()) != [library]
+                    or hashlib.sha256(library.read_bytes()).hexdigest() != expected):
+                sys.exit("MANA rsocket library changed after discovery")
+            os.environ["LD_LIBRARY_PATH"] = str(library.parent)
     fabric = not nic and args[:1] == ["--libfabric"]
     if fabric:
         args.pop(0)

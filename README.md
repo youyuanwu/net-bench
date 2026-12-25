@@ -58,7 +58,7 @@ cargo test --locked --release -j 2 --workspace
 ```
 
 - [rdma-bench](crates/rdma-bench) builds `rdma-bench-{client,server}` for
-  native RDMA and TCP, including the TLS gRPC and HTTP/1.1 workloads.
+  native RDMA, TCP and rsocket. Native RDMA and TCP also support TLS gRPC and HTTP/1.1.
 - [libfabric-bench](crates/libfabric-bench) builds `libfabric-bench-{client,server}`
   for verbs echo with shared Tokio scheduling.
 - [dpdk-bench](crates/dpdk-bench) builds `dpdk-bench-{client,server}` for
@@ -72,7 +72,7 @@ cargo test --locked --release -j 2 --workspace
 
 **Redeploy both endpoints before collecting new samples.** The runners now
 require structured server events and versioned client results. Run `just deploy`
-for TCP, RDMA and libfabric, `just deploy-dpdk` for DPDK, or `just deploy-xdp`
+for TCP, RDMA, rsocket and libfabric, `just deploy-dpdk` for DPDK, or `just deploy-xdp`
 for XDP. Existing archives remain readable without redeployment.
 
 The endpoint sources were imported from the MIT-licensed
@@ -83,19 +83,74 @@ Redeploy after changing endpoints, the workspace lockfile or library pins.
 
 ## Comparisons, scaling and experiments
 
-| Profile | Payload bytes | Connections | In-flight | Warmup + measured | Repeats | Echo points / samples |
-|---|---|---|---|---|---:|---:|
-| `smoke` | 64 | 1 | 1 | 1 + 3 s | 1 | 3 / 3 |
-| `standard` (default) | 64, 8192 | 1, 4, 16 | 1, 4 | 2 + 5 s | 3 | 36 / 108 |
+- `just bench collect` compares named echo cases across flavors.
+- `just bench peak` searches for the [best tested echo throughput](#peak-discovery) of each flavor.
+- `just bench sweep` runs a custom grid, including fixed rates, gRPC and HTTP/1.1.
+  For existing `collect` commands with `--workload`, `--payload`, `--connections`,
+  `--in-flight` or custom rates, change the command to `sweep`.
+- `just bench run` runs one sample for debugging.
+
+Each `collect` case fixes the payload, total connections and in-flight requests
+per connection. Select a subset with `--case`, in the order you want to run them.
+
+| Case | Payload bytes | Connections | In-flight | What to compare |
+|---|---:|---:|---:|---|
+| `latency` | 64 | 1 | 1 | Event-driven, blocking and interrupt-assisted round-trip latency |
+| `latency-busy` | 64 | 1 | 1 | Busy-poll round-trip latency |
+| `pipeline` | 64 | 1 | 32 | Single-connection throughput |
+| `concurrency` | 64 | 16 | 4 | Throughput across connections |
+| `scaling` | 64 | 64 | 4 | Scaling from 16 to 64 connections at the same depth |
+| `bandwidth` | 65536 | 4 | 4 | Large-message throughput |
+| `efficiency` (opt-in) | 64 | 16 | 4 | Client CPU cost and latency at a fixed request rate |
+
+| Profile | Default `collect` cases | Warmup + measured | Repeats | Remote points / samples |
+|---|---|---|---:|---:|
+| `smoke` | `latency`, `latency-busy` | 1 + 3 s | 1 | 11 / 11 |
+| `standard` (default) | Six unpaced cases | 2 + 5 s | 3 | 35 / 105 |
+
+`--case` replaces the profile's case list without changing timing or repeats.
+Both profiles split the same single-request load by polling mode:
+
+| Case | Default remote flavors |
+|---|---|
+| `latency` | `tcp`, `rdma-read`, `fabric-read`, `rsocket`, `dpdk-adaptive`, `xdp-adaptive` |
+| `latency-busy` | `rdma-read-busy`, `fabric-read-busy`, `rsocket-busy`, `dpdk`, `xdp` |
+
+When both cases are selected, each explicit `--flavor` runs only in the
+matching latency case. Empty groups are omitted. Selecting just one latency
+case rejects mismatched flavors before discovery.
+
+```sh
+just bench collect --local --flavor tcp --profile smoke --case latency,pipeline
+just bench collect --case latency-busy --dry-run
+just bench collect --case latency,latency-busy --flavor rdma-read,rdma-read-busy
+```
 
 Both endpoints always use the same backend. Echo is the default workload.
-These three flavors run by default:
+The other named cases and remote echo `sweep` use these six default flavors:
 
 | Flavor | Path | Workloads |
 |---|---|---|
 | `tcp` | Tokio TCP | echo, grpc, http1 |
 | `rdma-read` | rdma-io v3 read-ring, SharedFd | echo, grpc, http1 |
-| `fabric` | libfabric verbs read-ring, shared Tokio scheduling, dedicated FD | echo |
+| `fabric-read` | libfabric verbs read-ring, shared Tokio scheduling, dedicated FD | echo |
+| `rsocket` | librdmacm rsockets, blocking polling driver | echo |
+| `dpdk` | DPDK TCP, busy polling | echo |
+| `xdp` | AF_XDP TCP, busy polling | echo |
+
+**DPDK and XDP require dedicated data NICs on both hosts.** For a single-NIC
+RDMA pair, use `--flavor tcp,rdma-read,fabric-read,rsocket`. Local defaults
+omit DPDK and XDP, leaving `rdma-read-busy`, `fabric-read-busy` and `rsocket-busy`
+for `latency-busy` (7 local points for smoke, 23 points / 69 samples for standard).
+
+Both rsocket flavors use the experimental [rdma-io-rsocket](rdma-io/rdma-io-rsocket)
+adapter, not the native v3 streams. `rsocket` waits on a blocking poll thread;
+`rsocket-busy` polls with zero timeout on the shared Tokio runtime while
+I/O is pending. Use a recent librdmacm for multiple
+connections. On affected MANA hosts, `just deploy` automatically installs
+the [paired compatibility libraries](#azure-mana-smoke-checks) needed for
+rsocket. The CQ rearm backport alone does not resolve [inline and control
+write failures](https://github.com/youyuanwu/rust-rdma-io/issues/116).
 
 Select other polling modes and transports explicitly:
 
@@ -104,7 +159,7 @@ Select other polling modes and transports explicitly:
 | Native read-ring | `rdma-read` | `rdma-read-fd` | `rdma-read-busy` |
 | Native SEND/RECV | `rdma-send` | `rdma-send-fd` | `rdma-send-busy` |
 | Native credit-ring | `rdma-credit` | `rdma-credit-fd` | `rdma-credit-busy` |
-| Libfabric read-ring | — | `fabric` | `fabric-busy` |
+| Libfabric read-ring | — | `fabric-read` | `fabric-read-busy` |
 | Libfabric SEND/RECV | — | `fabric-send` | `fabric-send-busy` |
 | Libfabric credit-ring | — | `fabric-credit` | `fabric-credit-busy` |
 
@@ -114,44 +169,50 @@ Both read-ring implementations use fixed 4096-byte
 WRITEs and depth 43. Credit-ring limits differ: 4096/7 for rdma-io versus
 65536/8 for libfabric. These are end-to-end comparisons.
 
-The other two flavors are opt-in, remote, busy-polling TCP echo pairs:
+The remote-only TCP echo flavors have additional requirements:
 
-- [DPDK](#dpdk-tcp-echo): `dpdk` requires a power-of-two worker count.
-  Multiple queues require NetVSC/MANA client steering on DPDK 25.11.3.
+- [DPDK](#dpdk-tcp-echo): `dpdk` and `dpdk-adaptive` require a power-of-two
+  worker count. Multiple queues require NetVSC/MANA client steering on DPDK
+  25.11.3. Adaptive polling also needs an independent RX interrupt per queue.
   See [DPDK driver limitations](docs/dpdk.md).
-- [AF_XDP](#xdp-tcp-echo): `xdp` needs one active MANA VF channel and one
-  physical core per worker on each host.
+- [AF_XDP](#xdp-tcp-echo): `xdp`, `xdp-adaptive` and `xdp-interrupt` need one active MANA VF
+  channel and one physical core per worker on each host.
 
 **Migration:** `dpdk` and `xdp` replace `dpdk-both` and `xdp-both` and now
 take over **both** data NICs during each sample. Redeploy both endpoints.
-The old kernel-client variants, rsocket and libfabric LocalSet are retired.
+The old kernel-client variants and libfabric LocalSet are retired.
 Native read-ring flavors now start with `rdma-read` instead of `rdma`.
+Libfabric `fabric` and `fabric-busy` are now `fabric-read` and `fabric-read-busy`.
 Use `rdma-read` for SharedFd, `rdma-read-fd` for dedicated FD and
 `rdma-read-busy` for busy polling. Compare flavors in a regular sweep;
 preflight excludes each point independently, without substituting another mode.
 
 ```sh
-just bench collect --flavor rdma-read-fd,fabric
+just bench collect --flavor rdma-read-fd,fabric-read
 just bench collect --flavor rdma-read,rdma-send,rdma-credit
-just bench collect --local --device rxe0 --flavor rdma-read,rdma-read-fd,fabric \
+just bench sweep --local --device rxe0 --flavor rdma-read,rdma-read-fd,fabric-read \
     --threads 1 --payload 64 --connections 1 --in-flight 4
-just bench collect --workload grpc,http1 --payload 8192 --connections 1,4
-just bench collect --threads 4 --connections 1,4,16,64 --in-flight 1,4,16
+just bench sweep --workload grpc,http1 --payload 8192 --connections 1,4
+just bench sweep --threads 4 --connections 1,4,16,64 --in-flight 1,4,16
 ```
 
-`--flavor`, `--workload`, `--payload`, `--connections` and `--in-flight` take
-comma-separated lists. Explicit lists replace defaults. Without `--flavor`,
+`sweep` takes the Cartesian product of the selected loads. The `standard`
+grid defaults to 64 and 8192 bytes, 1, 4 and 16 connections, and depths 1
+and 4. The `smoke` grid defaults to 64 bytes, one connection and depth one.
+Both use the profile timing and repeats above. `--flavor`, `--workload`,
+`--payload`, `--connections` and `--in-flight` take comma-separated lists.
+Explicit lists replace defaults. Without `--flavor`,
 each workload uses its supported primary flavors. HTTP/1.1 always runs at
 depth one. Explicit unsupported combinations fail before running any point.
 Override timing with `--warmup`, `--duration` and `--repeats`.
 
-`--threads` is the worker count per endpoint for the entire collection,
+For `run`, `collect` and `sweep`, `--threads` is the worker count per endpoint,
 default 1. On a DPDK server each worker owns one hardware queue and runs on
 a separate physical core. Run each CPU budget separately. Locally the two processes get
 disjoint sets of that many physical cores. TCP-only runs use loopback;
 mixed runs use the selected RXE interface address. A local RDMA run needs
 one active RXE link or an explicit `--device`; no devices are configured.
-Local `collect` records `RUST_LOG` from the controller (`error` if unset)
+Local `collect` and `sweep` record `RUST_LOG` from the controller (`error` if unset)
 and passes that exact filter to both endpoints. `run` uses `--rust-log`.
 
 Regular exhaustive local RXE reports include worst latency across repeats
@@ -161,25 +222,84 @@ the native median at the same load, transport and completion mode. Select
 both flavors explicitly, e.g. `rdma-credit-busy,fabric-credit-busy`.
 An absent or excluded native control yields `n/a`, not a different baseline.
 
+## Peak discovery
+
+Use `peak` to find each flavor's best tested **unpaced echo request rate**.
+Use `collect` or `sweep` instead to compare all flavors at the same load.
+
+```sh
+just bench peak --dry-run
+just bench peak --preflight
+just bench peak --payload 64
+# Smaller search with no NIC handoff:
+just bench peak --local --flavor tcp --threads 1,2 --connections 1,4 --in-flight 1,4
+```
+
+The remote defaults favor busy polling: `rdma-read-busy`, `fabric-read-busy`,
+`rsocket-busy`, `dpdk` and `xdp`. They also include `tcp` as a reference
+and `rdma-read-fd` and `fabric-read` so a shared completion queue limit
+does not determine the best RDMA result. `--flavor` replaces this list.
+Local searches omit DPDK and XDP. An explicit `--xdp-cores` list requires
+one `--threads` value.
+
+| Search input | Default |
+|---|---|
+| `--payload` | 64 bytes, one size per search |
+| `--threads` | 1, 2 workers per endpoint |
+| `--connections` | 1, 4, 16, 32, 64, 128, 256, 512, 1024 total |
+| `--in-flight` | 1, 4, 16, 64, 256 requests per connection |
+
+1. **Discover.** Run every eligible grid point once (1 s warmup, 1 s
+   measurement). Preflight checks the grid and possible midpoints against
+   the same hardware snapshot.
+2. **Refine.** At each flavor's fastest worker count and load, try the integer
+   midpoints to the neighboring grid values, rounded down. Change connections
+   or depth one at a time, never both. Skip duplicates and excluded points.
+3. **Confirm.** Take the two fastest distinct loads per flavor across both
+   stages, or the only load if just one is eligible. Run each three more times
+   with 2 s warmup and 5 s measurement. Only these fresh runs count toward
+   the median. Ties favor fewer workers, then fewer connections, then less depth.
+
+The full default search is **up to 800 samples** before exclusions: 720
+discovery, at most 32 refinement and at most 48 confirmation. Every DPDK
+or XDP sample takes over and restores both data NICs. Preview first and
+narrow the axes for a short run. Unexpected failures stop collection and
+are archived for `--resume`; they are not hardware exclusions.
+
+`summary.csv` and `report.md` rank one confirmed winner per flavor;
+`candidates.csv` includes the probes and both finalists' medians.
+`plan.json` contains the eligible probe pool, including possible midpoints.
+`discovery.json`, `refinement.json` and `confirmation.json` record indices
+into that pool in execution order. Each stage has its own sample filenames.
+`just bench report <directory>` rechecks selections and rebuilds the ranking
+offline. A winner at the search boundary is not proof of a hardware ceiling.
+Peak searches do not support matched-load `--baseline` comparisons.
+
 ## Fixed rates and loaded latency
 
-Use `--rate` for echo or HTTP/1.1. Each positive integer is the **total**
+Run `efficiency` separately from the unpaced cases. It uses the same load
+as `concurrency` but requires one explicit `--rate` shared by all flavors.
+Choose a target the hardware can sustain across all flavors being compared.
+For multiple rates, custom loads or HTTP/1.1, use `sweep --rate`.
+Each positive integer is the **total**
 offered requests per second for one client, split evenly across its
 connections. The client measures latency from the scheduled issue time,
 so delays accumulate when it falls behind. Without `--rate`, the usual
 closed-loop collection is unchanged. gRPC cannot be combined with `--rate`.
 
 ```sh
+# Compare the named efficiency case at one common target.
+just bench collect --case efficiency --rate 100000 --flavor tcp,dpdk,xdp,rdma-read
 # Compare client CPU cost at one target across TCP and native RDMA.
-just bench collect --profile smoke --workload echo,http1 --connections 2 \
+just bench sweep --profile smoke --workload echo,http1 --connections 2 \
     --flavor tcp,rdma-read --rate 1000
 # Sweep offered load at a fixed per-connection queue capacity.
-just bench collect --profile smoke --flavor tcp,rdma-read,fabric-busy \
+just bench sweep --profile smoke --flavor tcp,rdma-read,fabric-read-busy \
     --in-flight 4 --rate 1000,10000,100000
 ```
 
 Each rate is measured at every eligible load in the selected profile.
-Paced echo defaults to a single `--in-flight 64` capacity per connection
+Paced echo in `sweep` and `run` defaults to a single `--in-flight 64` capacity per connection
 instead of the profile's depth sweep. Override it with `--in-flight` to
 fit the expected per-connection rate times latency. HTTP/1.1 stays at
 depth one. A low capacity can limit achieved throughput.
@@ -220,7 +340,7 @@ the installed supervisor uses the same NIC checks and exclusive lock for
 
 ```sh
 just bench collect --profile smoke --preflight
-just bench collect --preflight --flavor rdma-read,rdma-read-busy,rdma-read-fd \
+just bench sweep --preflight --flavor rdma-read,rdma-read-busy,rdma-read-fd \
     --connections 1,22,23,45,46,64 --in-flight 1 --payload 64
 just bench collect --local --device rxe0 --preflight
 ```
@@ -254,15 +374,15 @@ it is not converted to a preflight exclusion.
 
 ## Debug one load
 
-`just bench run` uses the same direct SSH runner as `collect`. It defaults
+`just bench run` uses the same direct SSH runner as `collect` and `sweep`. It defaults
 to `rdma-read` echo and smoke timing (1 s warmup, 3 s measured). Choose one
-value per load option, including `--rate` if pacing. Use `collect` for
-sweeps and repeats. Use `--local` for a single-machine run.
+value per load option, including `--rate` if pacing. Use `sweep` for
+multiple values or repeats. Use `--local` for a single-machine run.
 
 ```sh
 just bench run --flavor rdma-read --workload grpc --connections 4 \
     --rust-log 'info,rdma_io=debug' --save-logs
-just bench run --flavor fabric-busy --preflight
+just bench run --flavor fabric-read-busy --preflight
 just bench run --flavor tcp --workload http1 --rate 1000
 just bench run --local --flavor tcp --dry-run
 ```
@@ -282,13 +402,13 @@ stdin EOF and enforce deadlines if the controller disconnects.
 
 ## Two-host SSH
 
-Without `--local`, `run` and `collect` use prepared Linux hosts `vm1` (server) and
+Without `--local`, `run`, `collect` and `sweep` use prepared Linux hosts `vm1` (server) and
 `vm2` (client). Provide an Ansible inventory, noninteractive OpenSSH,
 Python 3.10+ and Linux `pidfd_open` on the hosts. The controller needs
 `ansible-core` for inventory and hardware discovery, not sample execution.
 Remove `--runner ansible` from older commands. Set `ansible_host` for SSH,
 `data_ip` for TCP, DPDK and XDP,
-and `rdma_ip` for RDMA and libfabric. With just one private address
+and `rdma_ip` for native RDMA, rsocket and libfabric. With just one private address
 all flavors use it; with neither the runner uses `ansible_host`. Allow
 port 50051 between the hosts. Reports distinguish different server addresses,
 which can belong to the same interface in a custom inventory.
@@ -296,12 +416,12 @@ which can belong to the same interface in a custom inventory.
 ```sh
 export ANSIBLE_INVENTORY=/absolute/path/to/inventory
 just deploy
-just bench collect --profile smoke
-just bench collect --flavor fabric --server-device rxe0 --client-device rxe0
+just bench collect --profile smoke --flavor tcp,rdma-read,fabric-read,rsocket
+just bench collect --flavor fabric-read --server-device rxe0 --client-device rxe0
 ```
 
 The default inventory is `build/inventory.json`. `--inventory` overrides it
-for `run` and `collect`. `just deploy` builds locally, installs runtime packages on
+for `run`, `collect` and `sweep`. `just deploy` builds locally, installs runtime packages on
 the Ubuntu VMs with Ansible privilege escalation, copies role-specific
 binaries to `~/bin`, and sets up a self-signed test certificate. The private
 key stays on `vm1`. Use hosts compatible with the controller's binaries.
@@ -368,7 +488,7 @@ just inventory-refresh            # read-only Azure queries
 just prepare-rdma                 # install verbs/RDMA-CM tools and check memlock
 just rping-test                   # ten validated exchanges on the private addresses
 just deploy                       # install the benchmark endpoints
-just bench collect --profile smoke --preflight
+just bench collect --profile smoke --flavor tcp,rdma-read,fabric-read,rsocket --preflight
 ```
 
 For `rdma`, the [generator](infra/azure/inventory.py) checks that `<prefix>-nic-0` and
@@ -411,9 +531,11 @@ reapplying the template.
 to be configured in each guest. It verifies the data MAC and peer route on
 both VMs, identifies each DPDK endpoint's MANA or mlx5 VF and queue count,
 and leaves kernel drivers bound. `just prepare-dpdk` prepares both VMs. Each VM
-gets DPDK 25.11 and a reservation of 1024 free 2 MiB hugepages by default
-(2 GiB **per VM**; set `dpdk_hugepages` in inventory to adjust). Rerun after
-reboot. Preparation does not start a poll mode driver.
+gets DPDK 25.11. Preparation and preflight require at least 128 free
+2 MiB hugepages by default (256 MiB **per VM**). Set `dpdk_hugepages` in
+inventory to override the minimum. Preparation grows the pool if needed
+but never shrinks an existing reservation. Rerun after reboot. Preparation
+does not start a poll mode driver.
 
 ### XDP TCP echo
 
@@ -428,15 +550,15 @@ need noninteractive sudo for the installed supervisor.
 ```sh
 just deploy-xdp
 just bench collect --profile smoke --flavor tcp,xdp --preflight
+just bench collect --profile smoke --flavor xdp-adaptive,xdp-interrupt,xdp
 just bench run --flavor xdp
-just bench collect --profile smoke --flavor tcp,xdp \
-    --connections 16 --in-flight 4 --threads 1
-just bench collect --profile smoke --flavor xdp \
+just bench collect --profile smoke --flavor tcp,xdp --case concurrency --threads 1
+just bench sweep --profile smoke --flavor xdp \
     --connections 16,64,120 --in-flight 4 --threads 2 --xdp-cores 0,1 --preflight
-# On a prepared combined pair with DPDK, RDMA and the MANA backport deployed:
-just bench collect --profile smoke --flavor dpdk,xdp,rdma-read-busy,rdma-credit-busy,rdma-read-fd,rdma-credit-fd \
+# On a prepared combined pair with DPDK, XDP and RDMA deployed:
+just bench sweep --profile smoke --flavor dpdk,xdp,rdma-read-busy,rdma-credit-busy,rdma-read-fd,rdma-credit-fd \
     --threads 2 --xdp-cores 0,1 --connections 16,64,120 --payload 64 --in-flight 4 \
-    --warmup 1 --duration 4 --repeats 3 --mana-rearm-fix
+    --warmup 1 --duration 4 --repeats 3
 ```
 
 Each XDP worker owns one RX/TX queue. By default Linux schedules the workers.
@@ -446,13 +568,21 @@ on CPU 1 and queue 1 on CPU 0. This does not change other flavors.
 Check the local IRQ mapping in `/proc/interrupts`
 before choosing CPUs; a queue ID is not necessarily a CPU ID.
 
-The [XDP stack](xdp-net/README.md) uses native driver attachment (no generic
-fallback), AF_XDP **copy mode**, busy polling and 64 KiB TCP buffers.
+`latency` selects `xdp-adaptive`: both endpoints wait for AF_XDP socket
+readiness after eight consecutive idle rounds, matching `dpdk-adaptive` by
+count, not elapsed time. Select `xdp-interrupt` explicitly to wait after the
+first idle round. Both modes have a 10 ms safety recheck. Linux manages NIC
+interrupts; the benchmark does not arm hardware vectors directly.
+`latency-busy` and the other default XDP loads keep `xdp` busy polling.
+Redeploy both XDP binaries before using `xdp-adaptive`.
+
+All three flavors use the [XDP stack](xdp-net/README.md) with native driver
+attachment (no generic fallback), AF_XDP **copy mode** and 64 KiB TCP buffers.
 Each XDP endpoint uses 256 descriptors per ring and 512 frames per direction.
 The endpoint logs record the configured capacities and kernel RX drops, full
 rings, fill starvation and invalid descriptors at shutdown. These are packet
 counters for the entire run, not request errors during the measurement window.
-`xdp` shares the DPDK client's measurement and pacing code. It divides
+The XDP client shares the DPDK client's measurement and pacing code. It divides
 the total connections across workers, synchronizes measurement and combines
 raw histograms. Each server worker reserves eight of its 128 sockets for
 listeners. Preflight excludes more than 120 connections per queue in aggregate;
@@ -464,7 +594,7 @@ and physical cores. Multi-queue Linux MANA uses queue 0 for wire ARP, a
 covering all queues. Entry `i` must map to `i % queue_count`. Discovery
 records each VF's original settings. The supervisor checks them before
 handoff and passes the effective RSS readback to the workers, which recheck
-it after native attachment. `xdp` selects client ports using the reverse
+it after native attachment. All three flavors select client ports using the reverse
 TCP tuple and that VF's effective key and table.
 Linux MANA does not report TCP hash fields. On the tested F2als_v7 pair
 (Linux 7.0.0-1024-azure), all 12,064 traced TCP packets matched independent
@@ -504,13 +634,14 @@ just test-dpdk       # optional virtual ring test; no PCI, hugepages or root req
 just deploy-dpdk     # controller build and role-specific Ansible deployment
 just bench collect --profile smoke --flavor tcp,dpdk --preflight
 just bench run --flavor dpdk
+just bench collect --profile smoke --flavor dpdk-adaptive,dpdk
 just bench collect --profile standard --threads 1 --flavor tcp,dpdk
 
 just bench collect --profile smoke --threads 1 --flavor tcp,dpdk \
-    --connections 16 --in-flight 4 --duration 4 --repeats 3
+    --case concurrency --duration 4 --repeats 3
 # Two queues on the qualified NetVSC/MANA pair:
 just bench collect --profile smoke --threads 2 --flavor tcp,dpdk,rdma-read-busy \
-    --connections 16 --in-flight 4 --duration 4 --repeats 3 --mana-rearm-fix
+    --case concurrency --duration 4 --repeats 3
 ```
 
 `just deploy-dpdk` installs the TCP control pair and places the DPDK endpoint,
@@ -521,12 +652,15 @@ supervisor on each DPDK host. Deployment does not change sudo policy.
 Kernel TCP clients still run unprivileged. For libfabric comparisons on a
 `combined` pair also run `just deploy`.
 
-`run` and `collect` use the private data address for both server types.
+`run`, `collect` and `sweep` use the private data address for both server types.
 Both echo servers disable Nagle's algorithm on accepted TCP connections so
 small pipelined replies need not wait for earlier acknowledgments.
-Both DPDK endpoints poll continuously. The archive
-records the poll mode, CPUs, VF and DPDK revision for the selected endpoints.
-CPU and RSS metrics remain client-side. `dpdk` uses the shared stream
+`dpdk` polls continuously. `dpdk-adaptive` arms RX interrupts on both endpoints
+after eight consecutive idle reactor turns, not eight microseconds. On MANA
+this uses the [VF interrupt source](docs/dpdk.md#azure-mana) with DPDK 25.11.3.
+Redeploy both binaries before using this flavor. The archive records the poll
+mode, adaptive threshold when applicable, CPUs, VF and DPDK revision.
+CPU and RSS metrics remain client-side. Both flavors use the shared stream
 echo client with TCP_NODELAY, including its timing, request pacing and
 histograms. It can batch writes differently from the kernel TCP load generator;
 compare completed requests, not just NIC packet counts.
@@ -544,42 +678,51 @@ local to each queue.
 
 ### Azure MANA smoke checks
 
-The pinned [libfabric-io](libfabric-io/README.md) supports preposted RC
-ring notifications on libfabric 2.1. On Ubuntu 26.04 with
-`ibverbs-providers 61.0-2ubuntu3`, a separate MANA CQ rearm bug can stall
-libfabric FD polling. Start with these system-provider checks after
-`just deploy`. Use the verbs domain reported by `fi_info -p verbs -t FI_EP_MSG`
-on each VM if selecting domains explicitly. On this provider version,
-preflight excludes libfabric FD without the backport.
-This is a compatibility exclusion, not a queue limit.
+`just prepare-rdma` checks both hosts for MANA and the affected Ubuntu
+26.04 `ibverbs-providers` version `61.0-2ubuntu3`. `just deploy` repeats
+that check. Only affected pairs require the following private libraries,
+built once on the controller and verified on both hosts during deployment:
 
-```sh
-just bench collect --profile smoke --workload grpc,http1 \
-    --flavor tcp,rdma-read,rdma-send,rdma-credit,rdma-read-fd --payload 64,8192
-just bench collect --profile smoke --payload 64,8192 \
-    --flavor tcp,rdma-read,rdma-send,rdma-credit,rdma-read-fd,rdma-read-busy,fabric-busy,fabric-send-busy \
-    --server-device roceP30832p0s0 --client-device roceP30832p0s0
-```
+- A private MANA provider with the [upstream CQ rearm fix](https://github.com/linux-rdma/rdma-core/commit/2e9811b6e7feaa33db8b65ca652a6cbccbe7ce11).
+- A [patched librdmacm](infra/mana_rsocket.patch) for rsocket only. It
+  defaults inline data to zero and initializes the remote address and key
+  on zero-length control WRITEs.
 
-For FD comparisons on these guests, optionally build and stage the
-[upstream rearm fix](https://github.com/linux-rdma/rdma-core/commit/2e9811b6e7feaa33db8b65ca652a6cbccbe7ce11).
 The controller needs a compatible Ubuntu build environment (`build-essential`,
 `cmake`, `dpkg-dev`, `patch`, `pkg-config`, `libnl-3-dev`, `libnl-route-3-dev`,
 `libudev-dev` and `python3-dev`). The build verifies the Ubuntu source and
-patch checksums and builds only the MANA target. Both VMs must have
-`libibverbs1` and `ibverbs-providers` version `61.0-2ubuntu3` and `ibv_devices`.
+upstream patch checksums. Both affected VMs must have `libibverbs1`,
+`ibverbs-providers` and `librdmacm1t64` version `61.0-2ubuntu3` and `ibv_devices`.
+Other RDMA deployments use system libraries. `just deploy-dpdk` and
+`just deploy-xdp` do not stage RDMA libraries.
+
+If upgrading from the previous separate backport deployment, run `just deploy`
+once to activate the verified pair. There is no benchmark flag to pass.
+For a single-NIC RDMA pair:
 
 ```sh
-just deploy-mana-fix
-just bench collect --profile smoke --payload 64,8192 --mana-rearm-fix \
-    --flavor fabric,fabric-send,fabric-credit \
-    --server-device roceP30832p0s0 --client-device roceP30832p0s0
+just prepare-rdma
+just deploy
+just bench collect --profile smoke --flavor rdma-read,fabric-read,rsocket --preflight
+just bench collect --profile smoke --flavor rdma-read,fabric-read,rsocket
+just bench sweep --profile smoke --workload grpc,http1 \
+    --flavor tcp,rdma-read,rdma-send,rdma-credit,rdma-read-fd --payload 64,8192
+just bench sweep --profile smoke --payload 64,8192 --flavor fabric-read,fabric-send,fabric-credit
 ```
 
-Staging copies a private provider to `~/bin` without replacing system
-packages. Only `--mana-rearm-fix` selects it, for RDMA and libfabric endpoints
-in that collection. Repeat the flag on resume. The report labels these
-results separately from stock runs. There is no polling or transport fallback.
+The private libraries do not replace system packages. Deployment records
+the verified hashes in `~/bin/mana-libraries.json`. The benchmark selects
+the private provider for native RDMA, libfabric and rsocket on MANA. Only
+rsocket endpoints also use `~/bin/mana-rsocket/librdmacm.so.1`. Keep this
+directory free of other libraries and leave `/usr/local/etc/rdma/rsocket/inline_default`
+unset or zero.
+
+Discovery is read-only and does not need the controller's build directory.
+Without a deployment manifest on either affected host, preflight excludes
+libfabric FD and rsocket. An inconsistent deployment or a changed library
+fails verification. The supervisor rechecks the selected hashes before launch.
+The plan records the resolved provider per point, the environment archive
+records library hashes, and reports distinguish private from stock runs.
 
 ## Results
 
@@ -594,7 +737,9 @@ Each timestamped directory under `build/bench` (or `--output`) contains:
 - `results/` and `logs/`: validated per-repeat JSON and endpoint logs
   (successful `run` logs require `--save-logs`).
   Failed attempts go to `failures/` and never enter a median.
-- `summary.csv` and `report.md`: one median per eligible flavor and load.
+- `summary.csv` and `report.md`: one median per eligible flavor and load,
+  or one confirmed winner per flavor for `peak`.
+  Named collections retain the `case` label in plans, samples and reports.
   The Markdown report lists excluded points separately.
   CPU and RSS are client-side. Local RXE counters in JSON are link-wide.
 

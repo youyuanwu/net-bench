@@ -1,16 +1,28 @@
 """Named configurations, independent of the local or SSH execution environment."""
 
+from dataclasses import replace
 from itertools import product
 
-from backends import BACKENDS
+from backends import BACKENDS, NIC_BACKENDS
 from backends.nic import parse_xdp_cores
 from model import BenchmarkPoint, Flavor, Load, Settings
 
-PRIMARY = ("tcp", "rdma-read", "fabric")
+ADAPTIVE_IDLE_TURNS = 8
+REGULAR = ("tcp", "rdma-read", "fabric-read", "rsocket")
+LATENCY_FLAVORS = {
+    "latency": (*REGULAR, "dpdk-adaptive", "xdp-adaptive"),
+    "latency-busy": ("rdma-read-busy", "fabric-read-busy", "rsocket-busy", "dpdk", "xdp"),
+}
+PRIMARY = (*REGULAR, "dpdk", "xdp")
 FLAVORS = {f.name: f for f in (
     Flavor("tcp", "tcp", "tcp", None),
+    Flavor("rsocket", "rsocket", "rsocket", "blocking", "blocking"),
+    Flavor("rsocket-busy", "rsocket", "rsocket", "busy-poll"),
     Flavor("xdp", "xdp", "tcp", "busy", "queue"),
+    Flavor("xdp-interrupt", "xdp", "tcp", "interrupt", "queue"),
+    Flavor("xdp-adaptive", "xdp", "tcp", "adaptive", "queue", idle_poll_threshold=ADAPTIVE_IDLE_TURNS),
     Flavor("dpdk", "dpdk", "tcp", "busy", "lcore"),
+    Flavor("dpdk-adaptive", "dpdk", "tcp", "adaptive", "lcore", idle_poll_threshold=ADAPTIVE_IDLE_TURNS),
     Flavor("rdma-read", "rdma", "read-ring", "shared-fd"),
     Flavor("rdma-read-fd", "rdma", "read-ring", "fd"),
     Flavor("rdma-read-busy", "rdma", "read-ring", "busy-poll"),
@@ -20,16 +32,28 @@ FLAVORS = {f.name: f for f in (
     Flavor("rdma-credit", "rdma", "credit-ring", "shared-fd"),
     Flavor("rdma-credit-fd", "rdma", "credit-ring", "fd"),
     Flavor("rdma-credit-busy", "rdma", "credit-ring", "busy-poll"),
-    Flavor("fabric", "libfabric", "read-ring", "fd"),
-    Flavor("fabric-busy", "libfabric", "read-ring", "busy-poll"),
+    Flavor("fabric-read", "libfabric", "read-ring", "fd"),
+    Flavor("fabric-read-busy", "libfabric", "read-ring", "busy-poll"),
     Flavor("fabric-send", "libfabric", "send-recv", "fd"),
     Flavor("fabric-send-busy", "libfabric", "send-recv", "busy-poll"),
     Flavor("fabric-credit", "libfabric", "credit-ring", "fd"),
     Flavor("fabric-credit-busy", "libfabric", "credit-ring", "busy-poll"),
 )}
+CASES = {
+    # Payload bytes, connections, in-flight requests per connection.
+    "latency": (64, 1, 1),
+    "latency-busy": (64, 1, 1),
+    "pipeline": (64, 1, 32),
+    "concurrency": (64, 16, 4),
+    "scaling": (64, 64, 4),
+    "bandwidth": (65536, 4, 4),
+    "efficiency": (64, 16, 4),
+}
 PROFILES = {
-    "smoke": dict(payload=(64,), connections=(1,), in_flight=(1,), warmup=1, duration=3, repeats=1),
-    "standard": dict(payload=(64, 8192), connections=(1, 4, 16), in_flight=(1, 4),
+    "smoke": dict(cases=tuple(LATENCY_FLAVORS), payload=(64,), connections=(1,), in_flight=(1,),
+                  warmup=1, duration=3, repeats=1),
+    "standard": dict(cases=tuple(name for name in CASES if name != "efficiency"),
+                     payload=(64, 8192), connections=(1, 4, 16), in_flight=(1, 4),
                      warmup=2, duration=5, repeats=3),
 }
 
@@ -39,53 +63,100 @@ def settings_for(args) -> Settings:
     if single:
         for key in ("flavor", "workload", "payload", "connections", "in_flight", "rate"):
             if len(getattr(args, key) or []) > 1:
-                raise ValueError(f"run accepts one --{key.replace('_', '-')}; use collect for sweeps")
-    cores = parse_xdp_cores(args.xdp_cores, args.threads, [FLAVORS[name] for name in args.flavor or PRIMARY])
+                raise ValueError(f"run accepts one --{key.replace('_', '-')}; use sweep for multiple values")
     defaults = PROFILES[args.profile]
-    depths = args.in_flight or defaults["in_flight"]
-    if args.rate and args.in_flight is None:
-        depths = (64,) if "echo" in args.workload else (1,)
     settings = Settings(
         profile="single" if single else args.profile, runner="local" if args.local else "ssh",
-        threads=args.threads, payload=tuple(args.payload or defaults["payload"]),
-        connections=tuple(args.connections or defaults["connections"]), in_flight=tuple(depths),
+        threads=args.threads,
         warmup=defaults["warmup"] if args.warmup is None else args.warmup,
         duration=args.duration or defaults["duration"], repeats=args.repeats or defaults["repeats"],
-        rates=tuple(args.rate or ()), xdp_cores=cores, mana_rearm_fix=args.mana_rearm_fix,
+        rates=tuple(args.rate or ()),
         rust_log=args.rust_log if single or args.local else "info", save_logs=not single or args.save_logs,
     )
-    if settings.rates:
-        if "grpc" in args.workload:
-            raise ValueError("--rate supports echo and http1 only")
-        if any(rate > 2**53 for rate in settings.rates):
-            raise ValueError("--rate exceeds the exact integer range of the client report")
-        # Each connection issues sequence n at n * connections / rate, starting at zero.
-        warmup, duration = settings.warmup, settings.duration
-        for count, rate in product(settings.connections, settings.rates):
-            first = (warmup * rate + count - 1) // count
-            if first * count >= (warmup + duration) * rate:
-                raise ValueError(f"--rate {rate} with {count} connections schedules no requests in "
-                                 f"the measurement window [{warmup}, {warmup + duration}) seconds")
-    return settings
+    if args.command == "collect":
+        cases = tuple(args.case or defaults["cases"])
+        if "efficiency" in cases and len(cases) != 1:
+            raise ValueError("run --case efficiency separately from unpaced cases")
+        if cases == ("efficiency",):
+            if len(settings.rates) != 1:
+                raise ValueError("--case efficiency requires exactly one --rate; use sweep for multiple rates")
+        elif settings.rates:
+            raise ValueError("collect --rate requires --case efficiency; use sweep for custom loads")
+        return replace(settings, cases=cases)
+
+    depths = args.in_flight or defaults["in_flight"]
+    if args.rate and "grpc" in args.workload:
+        raise ValueError("--rate supports echo and http1 only")
+    if args.rate and args.in_flight is None:
+        depths = (64,) if "echo" in args.workload else (1,)
+    return replace(settings, payload=tuple(args.payload or defaults["payload"]),
+                   connections=tuple(args.connections or defaults["connections"]), in_flight=tuple(depths))
 
 
-def plan(args) -> tuple[Settings, list[BenchmarkPoint]]:
-    settings = settings_for(args)
-    points = []
+def validate_rate(load: Load):
+    rate = load.target_rps
+    if rate is None:
+        return
+    if rate > 2**53:
+        raise ValueError("--rate exceeds the exact integer range of the client report")
+    # Each connection issues sequence n at n * connections / rate, starting at zero.
+    count, warmup, duration = load.connections, load.warmup, load.duration
+    first = (warmup * rate + count - 1) // count
+    if first * count >= (warmup + duration) * rate:
+        raise ValueError(f"--rate {rate} with {count} connections schedules no requests in "
+                         f"the measurement window [{warmup}, {warmup + duration}) seconds")
+
+
+def loads(args, settings: Settings):
+    if settings.cases:
+        rate = settings.rates[0] if settings.rates else None
+        for name in settings.cases:
+            size, count, depth = CASES[name]
+            yield Load("echo", settings.threads, size, count, depth, settings.warmup, settings.duration, rate, name)
+        return
+
     for workload in args.workload:
-        flavors = [FLAVORS[name] for name in args.flavor or PRIMARY]
         depths = settings.in_flight
         if workload == "http1":
             if args.in_flight is not None and args.in_flight != [1]:
                 raise ValueError("http1 requires --in-flight 1")
             depths = (1,)
-        for size, count, depth, rate, flavor in product(settings.payload, settings.connections,
-                                                        depths, settings.rates or (None,), flavors):
+        for size, count, depth, rate in product(settings.payload, settings.connections, depths, settings.rates or (None,)):
+            yield Load(workload, settings.threads, size, count, depth, settings.warmup, settings.duration, rate)
+
+
+def flavors_for(args, settings: Settings, case: str | None) -> list[Flavor]:
+    if not args.flavor:
+        return [FLAVORS[name] for name in LATENCY_FLAVORS.get(case, PRIMARY)
+                if not args.local or FLAVORS[name].backend not in NIC_BACKENDS]
+
+    flavors = [FLAVORS[name] for name in args.flavor]
+    if case not in LATENCY_FLAVORS:
+        return flavors
+    selected = []
+    for flavor in flavors:
+        target = "latency-busy" if flavor.completion in ("busy", "busy-poll") else "latency"
+        if target not in settings.cases:
+            raise ValueError(f"{flavor.name} requires --case {target} instead of {case}")
+        if target == case:
+            selected.append(flavor)
+    return selected
+
+
+def plan(args) -> tuple[Settings, list[BenchmarkPoint]]:
+    settings = settings_for(args)
+    by_case = {case: flavors_for(args, settings, case) for case in settings.cases or (None,)}
+    flavors = [flavor for group in by_case.values() for flavor in group]
+    settings = replace(settings, cases=tuple(case for case in settings.cases if by_case[case]),
+                       xdp_cores=parse_xdp_cores(args.xdp_cores, settings.threads, flavors))
+    points = []
+    for load in loads(args, settings):
+        validate_rate(load)
+        for flavor in by_case[load.case]:
             backend = BACKENDS[flavor.backend]
-            if not backend.supports(flavor, workload):
+            if not backend.supports(flavor, load.workload):
                 if args.flavor:
-                    raise ValueError(f"{flavor.name} does not support {workload}")
+                    raise ValueError(f"{flavor.name} does not support {load.workload}")
                 continue
-            load = Load(workload, settings.threads, size, count, depth, settings.warmup, settings.duration, rate)
             points.append(backend.plan(flavor, load, settings))
     return settings, points

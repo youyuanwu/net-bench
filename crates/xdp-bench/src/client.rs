@@ -48,8 +48,9 @@ fn main() -> Result<()> {
     })?;
     log_stats(&stats);
     drop(send);
-    group
-        .combine("xdp", receive)?
-        .print(group.load.client.report)?;
+    let mut result = group.combine("xdp", receive)?;
+    result.flavor = Some(device.flavor());
+    result.idle_poll_threshold = device.idle_poll_threshold;
+    result.print(group.load.client.report)?;
     Ok(())
 }

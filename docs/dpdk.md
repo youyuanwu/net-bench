@@ -2,7 +2,7 @@
 
 For [Azure host preparation](../README.md#azure-dpdk-host-preparation) and
 [deployment and collection](../README.md#dpdk-tcp-echo), see the README.
-`dpdk` runs remote TCP echo with a DPDK client and server.
+`dpdk` and `dpdk-adaptive` run remote TCP echo with a DPDK client and server.
 
 ## DPDK client
 
@@ -35,19 +35,44 @@ throughput; do not use these runs for performance comparisons.
 
 ## Azure MANA
 
-Use `dpdk` with a power-of-two `--threads` count.
+Use a power-of-two `--threads` count for both DPDK flavors.
 [Preflight](../bench/preflight.py) checks available cores, RX/TX queues and
 hugepages on each DPDK endpoint. It does not reduce the requested worker count.
 **Counts above two are unverified on hardware.** Check both TCP reply
 placement and ARP ingress before relying on results from a larger configuration.
+
+The [default reservation](../README.md#azure-dpdk-host-preparation) is
+256 MiB per VM. On the F2als_v7 pair with DPDK 25.11.3, sampling free
+2 MiB hugepages every 20 ms showed peak use of 24 MiB with one queue and
+44 MiB with two on each host (64-byte echo, 16 connections, depth 4).
+These are observed values, not limits. Leave ordinary memory available:
+the [NetVSC channel rings](bench/azure-mana-f2als-v7/current/peak-throughput.md#nic-failures-and-recovery)
+need contiguous kernel allocations outside the hugepage pool.
 
 - **Multiple queues:** Use DPDK 25.11.3 on the build controller and DPDK
   hosts. Each endpoint selects the last RX queue to distribute ARP replies.
   With two queues on the tested F2als_v7 pair, replies arrived on queue 1 and both queues
   received TCP traffic. This is not a general NIC steering guarantee. See
   [youyuanwu/rust-dpdk-net#68](https://github.com/youyuanwu/rust-dpdk-net/issues/68).
-- **Interrupt and adaptive polling:** NetVSC 25.11 lacks the independent
-  per-queue RX interrupts required by both modes.
+- **Port discovery:** Both DPDK flavors use the [same device profile](../crates/dpdk-bench/src/lib.rs).
+  Each endpoint enumerates all valid ports, including the VF owned by NetVSC.
+  It identifies `net_netvsc` and `net_mana` by driver and the dedicated data
+  MAC, not by port number. NetVSC handles packet I/O in both modes.
+- **Adaptive polling:** NetVSC forwards RX interrupt configuration to the
+  MANA VF but does not expose the VF's queue descriptors itself. With
+  `dpdk-adaptive` both endpoints recheck the pairing after NetVSC starts
+  the VF and register interrupts on the `net_mana` port. The RX queue counts
+  must match and each queue needs its own interrupt descriptor. Registration
+  or arming failures stop the run rather than switching to busy polling.
+  The pairing must remain stable; hot removal is not supported.
+
+`latency` selects `dpdk-adaptive` with eight consecutive idle reactor turns
+before arming. This is a spin count, not a time budget. After arming, workers
+recheck the queue before sleeping. A 10 ms safety timer covers missed wakes.
+`latency-busy` and the other default DPDK loads keep continuous polling.
+Only single-queue adaptive polling has been tested on this hardware. MANA
+preflight requires DPDK 25.11.3 for adaptive polling even with one queue.
+On a direct port such as mlx5, the data port itself must provide RX interrupts.
 
 ### NIC handoff and recovery
 

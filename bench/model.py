@@ -4,6 +4,8 @@ from dataclasses import asdict, dataclass
 from types import MappingProxyType
 from typing import Iterable, Literal, Mapping
 
+from host_probe import MANA_PROVIDER
+
 Role = Literal["server", "client"]
 Problem = tuple[str, str]
 
@@ -17,24 +19,27 @@ class Settings:
     profile: str
     runner: Literal["local", "ssh"]
     threads: int
-    payload: tuple[int, ...]
-    connections: tuple[int, ...]
-    in_flight: tuple[int, ...]
     warmup: int
     duration: int
     repeats: int
+    cases: tuple[str, ...] = ()
+    payload: tuple[int, ...] = ()
+    connections: tuple[int, ...] = ()
+    in_flight: tuple[int, ...] = ()
     rates: tuple[int, ...] = ()
     xdp_cores: tuple[int, ...] = ()
     rust_log: str = "info"
     save_logs: bool = True
-    mana_rearm_fix: bool = False
     split_networks: bool = False
+    thread_counts: tuple[int, ...] = ()
 
     def archive(self) -> dict:
         data = dict(profile=self.profile, runner=self.runner, threads=self.threads,
-                    payload=list(self.payload), connections=list(self.connections),
-                    in_flight=list(self.in_flight), warmup=self.warmup, duration=self.duration,
-                    repeats=self.repeats)
+                    warmup=self.warmup, duration=self.duration, repeats=self.repeats)
+        if self.cases:
+            data["cases"] = list(self.cases)
+        else:
+            data.update(payload=list(self.payload), connections=list(self.connections), in_flight=list(self.in_flight))
         if self.rates:
             data["rates"] = list(self.rates)
         if self.xdp_cores:
@@ -43,10 +48,10 @@ class Settings:
             data["rust_log"] = self.rust_log
         if self.profile == "single":
             data["save_logs"] = self.save_logs
-        if self.mana_rearm_fix:
-            data["mana_rearm_fix"] = True
         if self.split_networks:
             data["split_networks"] = True
+        if self.thread_counts:
+            data["thread_counts"] = list(self.thread_counts)
         return data
 
 
@@ -60,6 +65,7 @@ class Load:
     warmup: int
     duration: int
     target_rps: int | None
+    case: str | None = None
 
     @property
     def client_timeout(self) -> int:
@@ -73,6 +79,7 @@ class Flavor:
     transport: str
     completion: str | None
     threading: str = "shared"
+    idle_poll_threshold: int | None = None
 
 
 @dataclass(frozen=True)
@@ -98,6 +105,12 @@ class Nic:
 
 
 @dataclass(frozen=True)
+class ManaFix:
+    provider_sha256: str
+    rsocket_sha256: str
+
+
+@dataclass(frozen=True)
 class BenchmarkPoint:
     load: Load
     flavor: Flavor
@@ -107,6 +120,7 @@ class BenchmarkPoint:
     xdp_cores: tuple[int, ...] = ()
     server: Nic | str | None = None
     client: Nic | str | None = None
+    mana: ManaFix | None = None
 
     def nic(self, role: Role) -> Nic:
         binding = self.server if role == "server" else self.client
@@ -120,10 +134,14 @@ class BenchmarkPoint:
                     mode=self.mode, **asdict(self.load))
         if self.load.target_rps is None:
             del data["target_rps"]
+        if self.load.case is None:
+            del data["case"]
         if self.ring_queue_depth:
             data.update(ring_max_msg=self.ring_max_msg, ring_queue_depth=self.ring_queue_depth)
         if f.completion:
             data["poll_mode" if f.transport == "tcp" else "completion_mode"] = f.completion
+        if f.idle_poll_threshold is not None:
+            data["idle_poll_threshold"] = f.idle_poll_threshold
         if f.backend == "xdp":
             data.update(xdp_mode="native", xdp_io="copy")
             if self.xdp_cores:
@@ -132,6 +150,8 @@ class BenchmarkPoint:
             data["api_version"] = "v3"
         if f.backend == "libfabric":
             data["provider"] = "verbs"
+        if self.mana:
+            data["mana_provider"] = MANA_PROVIDER
         for role, binding in (("server", self.server), ("client", self.client)):
             if isinstance(binding, Nic):
                 prefix = ("" if role == "server" else "client_") + f.backend + "_"
@@ -212,7 +232,7 @@ class HostFacts:
     drivers: Mapping[str, str | None]
     memlock_bytes: int | None
     ibverbs_providers: str | None
-    mana_file: str | None
+    mana: ManaFix | None
 
     @classmethod
     def from_discovery(cls, raw: dict, dpdk: NicFacts | None, xdp: NicFacts | None) -> "HostFacts":
@@ -226,7 +246,11 @@ class HostFacts:
                 fields["fabric"] = FabricInfo(**{**info, **flags})
             devices[name] = DeviceLimits(**fields)
         drivers = {name: device.get("driver") for name, device in raw.get("rdma", {}).items()}
+        info = raw.get("mana", {})
+        mana = None
+        if info.get("file") == MANA_PROVIDER:
+            mana = ManaFix(info["sha256"], info["rsocket_sha256"])
         return cls(cores=raw.get("cores"), dpdk=dpdk, xdp=xdp, device=limits.get("device"),
                    libfabric_device=raw.get("libfabric_device"), devices=MappingProxyType(devices),
                    drivers=MappingProxyType(drivers), memlock_bytes=limits.get("memlock_bytes"),
-                   ibverbs_providers=raw.get("ibverbs_providers"), mana_file=raw.get("mana", {}).get("file"))
+                   ibverbs_providers=raw.get("ibverbs_providers"), mana=mana)

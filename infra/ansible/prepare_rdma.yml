@@ -62,8 +62,6 @@
           - "{{ hostvars['vm1'].rdma_ip }}"
           - rdma
         stdin: "{{ lookup('ansible.builtin.file', playbook_dir + '/../../bench/rdma_probe.py') }}"
-      environment:
-        BENCH_MANA_FIX: '0'
       register: probe
       changed_when: false
       check_mode: false
@@ -77,4 +75,8 @@
           - facts.device in facts.devices
           - facts.memlock_bytes == -1 or facts.memlock_bytes >= (limits.stdout_lines[3] | int) * 1024
         success_msg: "{{ facts.device }}; memlock {{ facts.memlock_bytes }} bytes"
+      when: probe is not skipped
+
+    - name: Check provider compatibility before deployment
+      ansible.builtin.import_tasks: probe_mana.yml
       when: probe is not skipped

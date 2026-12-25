@@ -1,0 +1,14 @@
+---
+- name: Identify MANA hosts needing the Ubuntu rdma-core compatibility libraries
+  ansible.builtin.command:
+    argv: [python3, -I, '-', --mana-required]
+    stdin: "{{ lookup('ansible.builtin.file', playbook_dir + '/../../bench/host_probe.py') }}"
+  register: mana_required
+  changed_when: false
+  check_mode: false
+
+- name: Require compatible RDMA deployments on both endpoints
+  ansible.builtin.assert:
+    that: hostvars['vm1'].mana_required.stdout == hostvars['vm2'].mana_required.stdout
+    fail_msg: The two hosts disagree on the required MANA libraries. Check their RDMA devices and package versions.
+    success_msg: "Private MANA libraries required: {{ mana_required.stdout }}"

@@ -23,17 +23,12 @@ NIC_STARTUP = 60
 NIC_RECOVERY = 60
 
 
-def discover(inventory, families, mana_rearm_fix=False, rdma=True):
+def discover(inventory, families, rdma=True):
     with tempfile.TemporaryDirectory() as tmp:
-        extra = {"bench_facts_dir": tmp, "bench_families": families, "bench_mana_fix": mana_rearm_fix,
-                 "bench_rdma": rdma}
+        extra = {"bench_facts_dir": tmp, "bench_families": families, "bench_rdma": rdma}
         subprocess.run(["ansible-playbook", "-i", inventory, PLAYBOOKS / "bench_facts.yml",
                         "-e", json.dumps(extra)], check=True, timeout=120)
-        hosts = {host: json.loads((Path(tmp) / f"{host}.json").read_text())
-                 for host in ("vm1", "vm2")}
-        if mana_rearm_fix and hosts["vm1"]["mana"] != hosts["vm2"]["mana"]:
-            raise ValueError("MANA providers differ between hosts; run just deploy-mana-fix")
-        return hosts
+        return {host: json.loads((Path(tmp) / f"{host}.json").read_text()) for host in ("vm1", "vm2")}
 
 
 def ssh_command(host):
@@ -63,14 +58,14 @@ def client_budget(point):
     return point.load.client_timeout + handoff
 
 
-def endpoint_args(point: BenchmarkPoint, role: Role, address, mana_sha256, rust_log):
+def endpoint_args(point: BenchmarkPoint, role: Role, address, rust_log):
     limit = client_budget(point) + SERVER_GRACE if role == "server" else point.load.client_timeout
-    spec = adapter(point).endpoint(point, role, address, mana_sha256=mana_sha256)
+    spec = adapter(point).endpoint(point, role, address)
     return [role, str(limit), str(MIN_AVAILABLE_MB), "--rust-log", rust_log, *spec.supervisor_args, *spec.arguments]
 
 
-def endpoint_command(point, role, address, mana_sha256, rust_log):
-    args = endpoint_args(point, role, address, mana_sha256, rust_log)
+def endpoint_command(point, role, address, rust_log):
+    args = endpoint_args(point, role, address, rust_log)
     if adapter(point).privileged:
         # Only the installed supervisor and endpoint run privileged, never inline
         # Python or a binary from the benchmark login's writable directory.
@@ -78,7 +73,7 @@ def endpoint_command(point, role, address, mana_sha256, rust_log):
     return ["python3", "-c", SUPERVISOR, *args]
 
 
-def launcher(inventory, mana_sha256=None, rust_log="info"):
+def launcher(inventory, rust_log="info"):
     result = subprocess.run(["ansible-inventory", "-i", inventory, "--list"],
                             text=True, stdout=subprocess.PIPE, check=True, timeout=30)
     hosts = json.loads(result.stdout).get("_meta", {}).get("hostvars", {})
@@ -99,7 +94,7 @@ def launcher(inventory, mana_sha256=None, rust_log="info"):
         limit = client_budget(point)
 
         def command(role):
-            return shlex.join(endpoint_command(point, role, address, mana_sha256, rust_log))
+            return shlex.join(endpoint_command(point, role, address, rust_log))
 
         log = directory / "server.log"
         events = directory / "server.events.log"

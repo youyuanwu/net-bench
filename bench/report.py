@@ -7,6 +7,7 @@ import statistics
 from collections import defaultdict
 
 from backends import BACKENDS, NIC_BACKENDS, RDMA_BACKENDS
+from host_probe import MANA_PROVIDER
 from local import RXE_COUNTERS
 
 LOAD = ("workload", "payload", "connections", "in_flight", "threads", "flavor")
@@ -33,6 +34,7 @@ def read_sample(path, point, *, archived=True):
         expected["backend"] = point["backend"]
         if point["backend"] in NIC_BACKENDS:
             expected["flavor"] = point["flavor"]
+            expected["idle_poll_threshold"] = point.get("idle_poll_threshold")
         elif point["backend"] == "libfabric":
             expected["threading"] = point["threading"]
     for key in ("backend", "threading", "provider", "flavor", "workload"):
@@ -55,11 +57,16 @@ def read_sample(path, point, *, archived=True):
     return data
 
 
+def workload_label(point):
+    return f"{point['workload']} / {point['case']}" if "case" in point else point["workload"]
+
+
 def exclusion(item):
     p = item["point"]
     rate = f", target={p['target_rps']} req/s" if "target_rps" in p else ""
-    return (f"Excluded {p['flavor']} {p['workload']} {p['payload']} B, "
-            f"connections={p['connections']}, depth={p['in_flight']}{rate} "
+    workers = f"threads={p['threads']}, " if p.get("case") == "peak-throughput" else ""
+    return (f"Excluded {p['flavor']} {workload_label(p)} {p['payload']} B, "
+            f"{workers}connections={p['connections']}, depth={p['in_flight']}{rate} "
             f"({item['role']}, {item['kind']}): {item['reason']}")
 
 
@@ -193,11 +200,24 @@ def native_changes(points, rows):
             row["throughput_vs_native_pct"] = percent_change(row["throughput_rps"], native.get(key(point)))
 
 
+def median_row(point, samples):
+    row = {k: point[k] for k in LOAD}
+    if "case" in point:
+        row["case"] = point["case"]
+    for key in METRICS:
+        row[key] = statistics.median(sample[key] for sample in samples)
+    for key in ("p50", "p99"):
+        row[key + "_us"] = statistics.median(sample["latency_us"][key] for sample in samples)
+    return row
+
+
 def summarize(directory, *, compare_rates=False):
     plan = json.loads((directory / "plan.json").read_text())
     if plan.get("schema_version", 1) not in (1, 2):
         raise ValueError(f"{directory}: unsupported benchmark plan version")
     settings = plan["settings"]
+    if settings.get("profile") == "peak":
+        raise ValueError("peak searches select different loads; use sweep for matched baseline comparisons")
     points = plan["points"]
     staged = settings.get("sampling") == "two-stage"
     paired = settings.get("comparison") == "fd-compare"
@@ -226,13 +246,9 @@ def summarize(directory, *, compare_rates=False):
         if confirmed:
             samples.extend(read_sample(directory / "results" / f"{index:05d}-{n}.json", point)
                            for n in range(len(samples) + 1, settings["repeats"] + 1))
-        row = {k: point[k] for k in LOAD}
+        row = median_row(point, samples)
         if staged:
             row.update(stage="confirmed" if confirmed else "discovery", samples=len(samples))
-        for key in METRICS:
-            row[key] = statistics.median(sample[key] for sample in samples)
-        for key in ("p50", "p99"):
-            row[key + "_us"] = statistics.median(sample["latency_us"][key] for sample in samples)
         if rates:
             rate_metrics(row, samples, point["target_rps"], matched or compare_rates)
         if rxe and point["backend"] != "tcp":
@@ -249,13 +265,16 @@ def summarize(directory, *, compare_rates=False):
 
 def archived_family(plan, point, role):
     if plan.get("schema_version", 1) == 1:
-        if point["backend"] == "rsocket":
-            return "rdma"
         if role == "client" and point["backend"] in NIC_BACKENDS and not point["flavor"].endswith("-both"):
             return "rdma"
     if point["backend"] not in BACKENDS:
         raise ValueError(f"unknown archived backend: {point['backend']}")
     return BACKENDS[point["backend"]].family
+
+
+def private_mana(plan):
+    # Older archives recorded an explicit flag instead of resolved provider metadata.
+    return plan["settings"].get("mana_rearm_fix", False) or any("mana_provider" in p for p in plan["points"])
 
 
 def comparison_input(directory):
@@ -278,10 +297,14 @@ def comparison_input(directory):
             digest = host["sha256"].pop(binary, None)
             if family in families and not digest:
                 raise ValueError(f"{directory}: missing hash for {binary}")
-    context = (runner, settings.get("mana_rearm_fix", False), settings.get("rust_log", "info"), env)
+    context = (runner, private_mana(plan), settings.get("rust_log", "info"), env)
     indexed = {}
     for point, row in zip(plan["points"], rows, strict=True):
-        key = archived_family(plan, point, "client"), tuple(sorted(point.items()))
+        if settings.get("mana_rearm_fix") and point["backend"] in RDMA_BACKENDS:
+            point = dict(point, mana_provider=MANA_PROVIDER)
+        # A named case and an identical custom sweep measure the same load.
+        identity = tuple(sorted((k, v) for k, v in point.items() if k != "case"))
+        key = archived_family(plan, point, "client"), identity
         if key in indexed:
             raise ValueError(f"{directory}: duplicate load in plan")
         indexed[key] = row
@@ -302,6 +325,8 @@ def compare(directory, baseline):
         if any(r.get("stage") == "discovery" for r in (prior, row)):
             continue
         result = {k: row[k] for k in LOAD}
+        if "case" in row:
+            result["case"] = row["case"]
         result["target_rps"] = row.get("target_rps")
         for metric in metrics:
             field = "matched_cpu_us_per_op" if metric == "cpu_us_per_op" and "target_rps" in row else metric
@@ -316,8 +341,10 @@ def compare(directory, baseline):
     for label, path, archive in (("Baseline", baseline, previous), ("Current", directory, plan)):
         revisions = ", ".join(f"{k} `{v}`" for k, v in archive["revisions"].items())
         lines.append(f"- {label}: `{path.name}`, {archive['settings']['repeats']} repeat(s). {revisions}")
-    if plan["settings"].get("mana_rearm_fix"):
+    if private_mana(plan):
         lines.append("- Both collections used the private MANA CQ rearm backport (`2e9811b6`).")
+        if any(p["backend"] == "rsocket" for p in plan["points"]):
+            lines.append("- Both collections used the private librdmacm for rsocket only.")
     lines.extend(["", f"{len(rows)} of {len(current)} eligible loads were confirmed in both collections. "
                   "Cells show baseline -> current medians (change). Higher throughput and lower client "
                   "CPU/op and p99 are better."])
@@ -327,7 +354,7 @@ def compare(directory, baseline):
                   "Req/s | CPU us/op | p99 us |",
                   "|---|---:|---:|---:|---:|---|---:|---:|---:|---:|"])
     for row in rows:
-        cells = [row[k] for k in ("workload", "payload", "threads", "connections", "in_flight", "flavor")]
+        cells = [workload_label(row), row["payload"], row["threads"], row["connections"], row["in_flight"], row["flavor"]]
         cells.append(row["target_rps"] or "-")
         for metric, precision in zip(metrics, (1, 3, 1)):
             values = [f"{v:,.{precision}f}" if v is not None else "n/a"
@@ -358,33 +385,47 @@ def generate(directory):
     rxe = any("max_us" in row for row in rows)
     for row in rows:
         if row.get("stage") != "discovery":
-            groups[row["workload"], row["payload"], row["connections"], row["in_flight"]].append(row)
+            groups[workload_label(row), row["payload"], row["connections"], row["in_flight"]].append(row)
 
     lines = ["# Dedicated FD vs SharedFd" if paired else "# Network benchmark", "",
              f"{settings['profile']} / {settings['runner']} / {settings['threads']} worker(s) per endpoint / "
              f"median of {settings['repeats']} run(s). CPU and RSS are client-side.", "",
              "Revisions: " + ", ".join(f"{k} `{v}`" for k, v in plan["revisions"].items())]
+    thresholds = defaultdict(set)
+    if plan.get("schema_version") == 2:
+        for point in points:
+            if "idle_poll_threshold" in point:
+                thresholds[point["backend"]].add(point["idle_poll_threshold"])
     if any(p["backend"] == "dpdk" for p in points):
         pairing = ("DPDK runs on both hosts." if plan.get("schema_version") == 2 else
                    "Only `dpdk-both` uses DPDK on both hosts; other DPDK flavors use the kernel TCP client.")
         lines.extend(["", f"{pairing} Each DPDK worker owns one hardware queue."])
+        for threshold in sorted(thresholds["dpdk"]):
+            lines.append(f"`dpdk-adaptive` arms RX interrupts after {threshold} consecutive idle turns.")
     if any(p["backend"] == "xdp" for p in points):
         cores = settings.get("xdp_cores")
         placement = f"CPU IDs in queue order: `{cores}`." if cores else "Linux schedules the workers."
         pairing = ("AF_XDP runs on both hosts." if plan.get("schema_version") == 2 else
                    "`xdp` uses the kernel TCP client; `xdp-both` uses AF_XDP on both hosts.")
-        lines.extend(["", f"XDP uses native attachment, AF_XDP copy mode and {settings['threads']} busy-polling "
+        lines.extend(["", f"XDP uses native attachment, AF_XDP copy mode and {settings['threads']} "
                       f"queue(s) per XDP endpoint. {placement} {pairing}"])
+        for threshold in sorted(thresholds["xdp"]):
+            lines.append(f"`xdp-adaptive` waits for AF_XDP socket readiness after {threshold} consecutive idle rounds.")
+        if any(p["backend"] == "xdp" and p.get("poll_mode") == "interrupt" for p in points):
+            lines.append("`xdp-interrupt` waits for AF_XDP socket readiness after the first idle round.")
+        if any(p["backend"] == "xdp" and p.get("poll_mode", "busy") == "busy" for p in points):
+            lines.append("`xdp` uses busy polling.")
     if any(p["backend"] == "rdma" for p in points):
         modes = dict.fromkeys(f"`{p['flavor']}`: {p['completion_mode']}" for p in points if p["backend"] == "rdma")
         lines.extend(["", "Native RDMA completion: " + ", ".join(modes) + "."])
     if settings.get("split_networks"):
         lines.extend(["", "The server inventory specifies different addresses for RDMA transports "
                       "(`rdma_ip`) versus TCP, DPDK and XDP (`data_ip`)."])
-    if settings.get("mana_rearm_fix") and any(p["backend"] in RDMA_BACKENDS or p["backend"] == "rsocket"
-                                              for p in points):
+    if private_mana(plan) and any(p["backend"] in RDMA_BACKENDS for p in points):
         lines.extend(["", "RDMA endpoints used the private MANA CQ rearm backport "
                       "(`2e9811b6`), not the system provider."])
+        if any(p["backend"] == "rsocket" for p in points):
+            lines.append("Only rsocket used the private librdmacm with zero inline and initialized control writes.")
     if settings.get("native_ring_sizing") == "adaptive":
         lines.extend(["", "Native rings used adaptive sizing based on payload and in-flight depth. "
                       "Libfabric settings are unchanged; see `plan.json` for each load."])
@@ -435,6 +476,8 @@ def generate(directory):
         lines.extend("- " + exclusion(item) for item in exclusions)
     with (directory / "summary.csv").open("w", newline="") as stream:
         fields = [*LOAD, *METRICS, "p50_us", "p99_us"]
+        if settings.get("cases"):
+            fields.append("case")
         if staged:
             fields.extend(["stage", "samples"])
         if paired:

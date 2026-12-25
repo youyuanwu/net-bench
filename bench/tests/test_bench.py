@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import cli
 import collect
 import grid
+import peak
 import local
 import preflight
 import rdma_probe
@@ -23,7 +24,7 @@ from backends import adapter
 
 
 def plan(*args):
-    return grid.plan(cli.parser().parse_args(["collect", *args]))
+    return grid.plan(cli.parser().parse_args(["sweep", *args]))
 
 
 class FlavorTests(unittest.TestCase):
@@ -39,8 +40,83 @@ class FlavorTests(unittest.TestCase):
             warmup=0, duration=3, target_rps=100, completion_mode="shared-fd", api_version="v3",
             ring_max_msg=4096, ring_queue_depth=43))
 
-    def test_profiles_compare_only_primary_flavors_at_matching_loads(self):
-        for profile, count in (("smoke", 3), ("standard", 36)):
+    def test_collect_matches_named_echo_cases_across_flavors(self):
+        settings, points = grid.plan(cli.parser().parse_args(["collect"]))
+        expected = {"latency": (64, 1, 1), "latency-busy": (64, 1, 1),
+                    "pipeline": (64, 1, 32), "concurrency": (64, 16, 4),
+                    "scaling": (64, 64, 4), "bandwidth": (65536, 4, 4)}
+        regular = ("tcp", "rdma-read", "fabric-read", "rsocket")
+        busy = ("rdma-read-busy", "fabric-read-busy", "rsocket-busy", "dpdk", "xdp")
+        latency = {"latency": (*regular, "dpdk-adaptive", "xdp-adaptive"), "latency-busy": busy}
+        self.assertEqual(settings.archive()["cases"], list(expected))
+        self.assertEqual(len(points) * settings.repeats, 105)
+        self.assertEqual([(p.load.case, p.flavor.name, p.load.payload, p.load.connections, p.load.in_flight)
+                          for p in points],
+                         [(name, flavor, *load) for name, load in expected.items()
+                          for flavor in latency.get(name, (*regular, "dpdk", "xdp"))])
+        self.assertTrue(all(p.load.workload == "echo" and p.load.target_rps is None for p in points))
+        smoke, samples = grid.plan(cli.parser().parse_args(["collect", "--profile", "smoke"]))
+        self.assertEqual([(p.load.case, p.flavor.name) for p in samples],
+                         [(case, flavor) for case, group in latency.items() for flavor in group])
+        self.assertEqual(smoke.repeats, 1)
+
+    def test_local_defaults_omit_remote_only_flavors(self):
+        regular = ["tcp", "rdma-read", "fabric-read", "rsocket"]
+        _, points = grid.plan(cli.parser().parse_args(["collect", "--local", "--profile", "smoke"]))
+        self.assertEqual([p.flavor.name for p in points],
+                         regular + ["rdma-read-busy", "fabric-read-busy", "rsocket-busy"])
+        _, points = plan("--local", "--profile", "smoke")
+        self.assertEqual([p.flavor.name for p in points], regular)
+
+    def test_latency_routes_explicit_flavors_once_and_preserves_selection_order(self):
+        _, points = grid.plan(cli.parser().parse_args(
+            ["collect", "--case", "latency-busy,latency", "--flavor",
+             "rdma-send-fd,xdp,fabric-credit-busy,tcp,rdma-send-busy,dpdk", "--xdp-cores", "1"]))
+        self.assertEqual([(p.load.case, p.flavor.name) for p in points],
+                         [("latency-busy", "xdp"), ("latency-busy", "fabric-credit-busy"),
+                          ("latency-busy", "rdma-send-busy"), ("latency-busy", "dpdk"),
+                          ("latency", "rdma-send-fd"), ("latency", "tcp")])
+        self.assertEqual(points[0].xdp_cores, (1,))
+        settings, (point,) = grid.plan(cli.parser().parse_args(
+            ["collect", "--profile", "smoke", "--flavor", "dpdk"]))
+        self.assertEqual(settings.cases, ("latency-busy",))
+        self.assertEqual(point.archive()["case"], "latency-busy")
+
+    def test_latency_mismatches_fail_before_host_access(self):
+        with patch.object(collect, "prepare") as prepare:
+            for case, flavors in (("latency", "tcp,xdp"), ("latency", "rdma-read-busy"),
+                                  ("latency", "rsocket-busy"), ("latency-busy", "rdma-send-fd"),
+                                  ("latency-busy", "rsocket"), ("latency-busy", "dpdk-adaptive"),
+                                  ("latency-busy", "xdp-interrupt"), ("latency-busy", "xdp-adaptive")):
+                with self.subTest(case=case, flavors=flavors), self.assertRaisesRegex(ValueError, "requires --case"):
+                    cli.main(["collect", "--case", case, "--flavor", flavors, "--preflight"])
+            with self.assertRaisesRegex(ValueError, "requires an XDP flavor"):
+                cli.main(["collect", "--case", "latency", "--flavor", "tcp", "--xdp-cores", "0", "--preflight"])
+            prepare.assert_not_called()
+
+    def test_collect_selection_overrides_smoke_case_but_not_timing(self):
+        settings, points = grid.plan(cli.parser().parse_args(
+            ["collect", "--profile", "smoke", "--case", "bandwidth,pipeline,bandwidth",
+             "--flavor", ",".join(grid.FLAVORS)]))
+        self.assertEqual([(p.archive()["case"], p.flavor.name) for p in points],
+                         [(name, flavor) for name in ("bandwidth", "pipeline") for flavor in grid.FLAVORS])
+        self.assertEqual((settings.warmup, settings.duration, settings.repeats), (1, 3, 1))
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            cli.main(["collect", "--profile", "smoke", "--flavor", "tcp", "--dry-run"])
+        self.assertIn("case=latency payload=64 connections=1 in_flight=1", output.getvalue())
+        self.assertEqual(output.getvalue().count("case="), 1)
+
+    def test_case_and_grid_options_cannot_mix(self):
+        with patch.object(collect, "prepare") as prepare, contextlib.redirect_stderr(io.StringIO()):
+            for command, option, value in (("collect", "--payload", "64"), ("collect", "--rate", "1000,2000"),
+                                           ("collect", "--workload", "grpc"), ("collect", "--case", "unknown"),
+                                           ("sweep", "--case", "latency"), ("run", "--case", "latency")):
+                with self.subTest(command=command, option=option), self.assertRaises(SystemExit):
+                    cli.main([command, "--preflight", option, value])
+            prepare.assert_not_called()
+
+    def test_sweep_profiles_compare_only_primary_flavors_at_matching_loads(self):
+        for profile, count in (("smoke", 6), ("standard", 72)):
             settings, points = plan("--profile", profile, "--threads", "4")
             self.assertEqual(len(points), count)
             self.assertEqual({p.load.threads for p in points}, {4})
@@ -49,12 +125,12 @@ class FlavorTests(unittest.TestCase):
                 load = (p.load.payload, p.load.connections, p.load.in_flight)
                 loads.setdefault(load, []).append(p.flavor.name)
             for flavors in loads.values():
-                self.assertEqual(flavors, ["tcp", "rdma-read", "fabric"])
+                self.assertEqual(flavors, ["tcp", "rdma-read", "fabric-read", "rsocket", "dpdk", "xdp"])
             if profile == "standard":
-                self.assertEqual(settings.repeats * len(points), 108)
+                self.assertEqual(settings.repeats * len(points), 216)
 
     def test_experiments_are_opt_in_and_deduplicated(self):
-        _, points = plan("--profile", "smoke", "--flavor", "fabric,rdma-credit,fabric",
+        _, points = plan("--profile", "smoke", "--flavor", "fabric-read,rdma-credit,fabric-read",
                          "--connections", "4,4")
         shared, credit = points
         self.assertEqual(shared.flavor.threading, "shared")
@@ -64,8 +140,7 @@ class FlavorTests(unittest.TestCase):
         for backend, modes in (("rdma", {"": "shared-fd", "-fd": "fd", "-busy": "busy-poll"}),
                                ("fabric", {"": "fd", "-busy": "busy-poll"})):
             credit = (4096, 7) if backend == "rdma" else (65536, 8)
-            read = "-read" if backend == "rdma" else ""
-            for suffix, transport, ring in ((read, "read-ring", (4096, 43)), ("-send", "send-recv", None),
+            for suffix, transport, ring in (("-read", "read-ring", (4096, 43)), ("-send", "send-recv", None),
                                              ("-credit", "credit-ring", credit)):
                 for mode, completion in modes.items():
                     name = backend + suffix + mode
@@ -81,16 +156,46 @@ class FlavorTests(unittest.TestCase):
                                          tuple(map(str, ring)) if ring else (None, None))
 
     def test_retired_options_fail_before_host_access(self):
-        options = [("--flavor", name) for name in ("rsocket", "rsocket-busy", "fabric-local", "dpdk-both",
-                                                     "xdp-both", "dpdk-interrupt", "dpdk-adaptive",
-                                                     "rdma", "rdma-fd", "rdma-busy")]
+        options = [("--flavor", name) for name in ("fabric-local", "dpdk-both",
+                                                     "xdp-both", "dpdk-interrupt",
+                                                     "rdma", "rdma-fd", "rdma-busy", "fabric", "fabric-busy")]
         options += [("--comparison", "fd-compare"), ("--sampling", "two-stage"),
-                    ("--native-ring-sizing", "adaptive"), ("--profile", "full")]
+                    ("--native-ring-sizing", "adaptive"), ("--profile", "full"), ("--mana-rearm-fix",)]
         with contextlib.redirect_stderr(io.StringIO()), patch.object(collect, "execute") as execute:
             for flags in options:
                 with self.subTest(flags=flags), self.assertRaises(SystemExit):
                     cli.main(["collect", *flags])
             execute.assert_not_called()
+
+    def test_adaptive_result_must_match_the_planned_idle_threshold(self):
+        _, (point,) = plan("--profile", "smoke", "--flavor", "dpdk-adaptive")
+        data = dict(point.archive(), result_version=1, payload_bytes=64, duration_secs=3, errors=0,
+                    total_requests=300, throughput_rps=100, cpu_us_per_op=10, peak_rss_kb=1024,
+                    latency_us=dict(p50=1, p99=2))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "sample.json"
+            for threshold in (None, 64):
+                collect.save(path, dict(data, idle_poll_threshold=threshold))
+                with self.assertRaisesRegex(ValueError, "idle_poll_threshold"):
+                    report.read_sample(path, point.archive(), archived=False)
+
+    def test_rsocket_echo_modes_without_v3_ring_settings(self):
+        for name, completion, threading in (("rsocket", "blocking", "blocking"),
+                                            ("rsocket-busy", "busy-poll", "shared")):
+            _, (point,) = plan("--profile", "smoke", "--flavor", name)
+            self.assertNotIn("api_version", point.archive())
+            self.assertEqual(point.archive()["threading"], threading)
+            for role in ("client", "server"):
+                spec = adapter(point).endpoint(point, role, "192.0.2.1:50051")
+                self.assertEqual(spec.binary, f"rdma-bench-{role}")
+                args = dict(zip(spec.arguments[::2], spec.arguments[1::2], strict=True))
+                self.assertEqual(args["--mode"], "stream-echo")
+                self.assertEqual(args["--transport"], "rsocket")
+                self.assertEqual(args["--completion-mode"], completion)
+                self.assertNotIn("--ring-queue-depth", args)
+            for workload in ("grpc", "http1"):
+                with self.assertRaisesRegex(ValueError, "does not support"):
+                    plan("--workload", workload, "--flavor", name)
 
     def test_busy_streams_use_native_echo_only(self):
         names = "rdma-send-busy,rdma-credit-busy,rdma-read-busy"
@@ -114,7 +219,7 @@ class FlavorTests(unittest.TestCase):
 
     def test_reject_incompatible_combinations_before_host_access(self):
         with patch.object(collect, "execute") as execute:
-            for options in (["--workload", "grpc", "--flavor", "fabric"],
+            for options in (["--workload", "grpc", "--flavor", "fabric-read"],
                             ["--workload", "http1", "--flavor", "dpdk"],
                             ["--flavor", "dpdk", "--threads", "3"],
                             ["--flavor", "dpdk", "--local"],
@@ -123,11 +228,10 @@ class FlavorTests(unittest.TestCase):
                             ["--flavor", "xdp", "--threads", "2", "--xdp-cores", "0,0"],
                             ["--flavor", "tcp", "--xdp-cores", "0"],
                             ["--flavor", "xdp", "--workload", "http1"],
-                            ["--mana-rearm-fix", "--flavor", "tcp,dpdk"],
                             ["--workload", "http1", "--flavor", "rdma-read-busy"],
                             ["--workload", "http1", "--in-flight", "4"]):
                 with self.assertRaises(ValueError):
-                    cli.main(["collect", *options])
+                    cli.main(["sweep", *options])
             with contextlib.redirect_stdout(io.StringIO()):
                 cli.main(["collect", "--dry-run"])
             execute.assert_not_called()
@@ -138,17 +242,6 @@ class FlavorTests(unittest.TestCase):
             env = local.environment(None, 1, False)
             self.assertEqual(env["ip"], "127.0.0.1")
             query.assert_not_called()
-
-    def test_mana_fix_requires_explicit_remote_rdma_collection(self):
-            with patch.object(collect, "execute") as execute:
-                for options in (["--local", "--flavor", "fabric"], ["--flavor", "tcp"]):
-                    with self.assertRaisesRegex(ValueError, "SSH RDMA flavor"):
-                        cli.main(["collect", "--mana-rearm-fix", *options])
-                execute.assert_not_called()
-                cli.main(["collect", "--flavor", "fabric"])
-                self.assertFalse(execute.call_args.args[1].mana_rearm_fix)
-                cli.main(["collect", "--flavor", "fabric", "--mana-rearm-fix"])
-                self.assertTrue(execute.call_args.args[1].mana_rearm_fix)
 
 
 class SingleRunTests(unittest.TestCase):
@@ -175,17 +268,39 @@ class SingleRunTests(unittest.TestCase):
         with patch.object(collect, "prepare") as prepare:
             for key, values in (("flavor", "tcp,rdma-read"), ("workload", "echo,http1"),
                                 ("connections", "1,4"), ("rate", "100,200")):
-                with self.assertRaisesRegex(ValueError, "use collect"):
+                with self.assertRaisesRegex(ValueError, "use sweep"):
                     cli.main(["run", "--preflight", "--" + key, values])
             prepare.assert_not_called()
 
 
 class OfferedRateTests(unittest.TestCase):
+    def test_efficiency_matches_fixed_depth_sweep_across_flavors(self):
+        flavors = ",".join(grid.FLAVORS)
+        settings, points = grid.plan(cli.parser().parse_args(
+            ["collect", "--case", "efficiency", "--flavor", flavors, "--rate", "100000"]))
+        _, sweep = plan("--flavor", flavors, "--payload", "64", "--connections", "16",
+                        "--in-flight", "4", "--rate", "100000")
+        self.assertEqual(settings.archive()["rates"], [100000])
+        self.assertEqual(settings.repeats, 3)
+        self.assertEqual([p.archive() for p in points], [dict(p.archive(), case="efficiency") for p in sweep])
+
+    def test_efficiency_requires_one_feasible_rate_and_no_unpaced_cases(self):
+        with patch.object(collect, "prepare") as prepare:
+            for options, message in ((["--case", "efficiency"], "exactly one"),
+                                     (["--case", "efficiency", "--rate", "10", "--rate", "20"], "exactly one"),
+                                     (["--case", "latency,efficiency", "--rate", "1000"], "separately"),
+                                     (["--rate", "1000"], "requires --case efficiency"),
+                                     (["--case", "efficiency", "--rate", "1"], "schedules no requests"),
+                                     (["--case", "efficiency", "--rate", str(2**53 + 1)], "exact integer")):
+                with self.subTest(options=options), self.assertRaisesRegex(ValueError, message):
+                    cli.main(["collect", "--preflight", *options])
+            prepare.assert_not_called()
+
     def test_schedule_must_have_an_issue_time_in_the_half_open_measurement_window(self):
         with patch.object(collect, "prepare") as prepare:
             for rates in ("1", "16,4"):
                 with self.assertRaisesRegex(ValueError, "schedules no requests"):
-                    cli.main(["collect", "--preflight", "--profile", "smoke", "--flavor", "rdma-read",
+                    cli.main(["sweep", "--preflight", "--profile", "smoke", "--flavor", "rdma-read",
                               "--connections", "1,16", "--rate", rates])
             prepare.assert_not_called()
         for warmup, rate in (("0", "1"), ("1", "5"), ("4", "4")):
@@ -203,7 +318,7 @@ class OfferedRateTests(unittest.TestCase):
             self.assertNotIn("--target-rps", adapter(p).endpoint(p, "server", "127.0.0.1:0").arguments)
             client = adapter(p).endpoint(p, "client", "127.0.0.1:50051")
             self.assertEqual(client.arguments[-2:], ("--target-rps", str(p.load.target_rps)))
-        _, (fabric,) = plan("--profile", "smoke", "--flavor", "fabric", "--rate", "50", "--in-flight", "4")
+        _, (fabric,) = plan("--profile", "smoke", "--flavor", "fabric-read", "--rate", "50", "--in-flight", "4")
         self.assertEqual(fabric.load.in_flight, 4)
         self.assertIn("target=50", report.exclusion(dict(point=fabric.archive(), role="client",
                                                         kind="capacity", reason="test")))
@@ -211,7 +326,7 @@ class OfferedRateTests(unittest.TestCase):
     def test_invalid_combinations_fail_before_discovery(self):
         with patch.object(collect, "prepare") as prepare:
             with self.assertRaisesRegex(ValueError, "--rate"):
-                cli.main(["collect", "--rate", "100", "--preflight", "--workload", "echo,grpc"])
+                cli.main(["sweep", "--rate", "100", "--preflight", "--workload", "echo,grpc"])
             prepare.assert_not_called()
 
     def test_target_and_open_loop_metrics_are_required_before_archiving(self):
@@ -328,7 +443,7 @@ class LegacyFdReportTests(unittest.TestCase):
 
 class PreflightTests(unittest.TestCase):
     def test_multi_queue_xdp_checks_each_native_role_and_keeps_controls(self):
-        args = cli.parser().parse_args(["collect", "--profile", "smoke", "--flavor", "tcp,xdp",
+        args = cli.parser().parse_args(["sweep", "--profile", "smoke", "--flavor", "tcp,xdp",
                                         "--threads", "4", "--xdp-cores", "3,2,1,0", "--connections", "480,481"])
         settings, points = grid.plan(args)
         rss = {"ifname": "ens1d1", "rss-hash-key": list(range(40)), "rss-hash-function": "toeplitz",
@@ -350,7 +465,7 @@ class PreflightTests(unittest.TestCase):
         self.assertIsNone(points[1].client)
         self.assertEqual(native.client.vf, client["vf"])
         for role, device in (("server", server), ("client", client)):
-            cmd = collect.ssh_runner.endpoint_args(native, role, "10.0.2.4:50051", None, "info")
+            cmd = collect.ssh_runner.endpoint_args(native, role, "10.0.2.4:50051", "info")
             self.assertEqual(cmd[cmd.index("--queues") + 1], "4")
             self.assertEqual(cmd[cmd.index("--cores") + 1], "3,2,1,0")
             self.assertEqual(json.loads(cmd[cmd.index("--mana-rss") + 1]), device["rss"])
@@ -369,7 +484,7 @@ class PreflightTests(unittest.TestCase):
                 self.assertEqual([p.flavor.name for p in allowed], ["tcp", "tcp"])
 
     def test_xdp_roles_and_socket_budget_preserve_tcp_controls(self):
-        args = cli.parser().parse_args(["collect", "--profile", "smoke", "--flavor", "tcp,xdp",
+        args = cli.parser().parse_args(["sweep", "--profile", "smoke", "--flavor", "tcp,xdp",
                                         "--connections", "120,121"])
         settings, points = grid.plan(args)
         server = dict(vf="ens1d1", pci="7870:00:00.0", ip="10.0.2.4", mac="00:0d:3a:01:02:03",
@@ -379,10 +494,29 @@ class PreflightTests(unittest.TestCase):
         hosts = {"vm1": {"xdp": server}, "vm2": {"xdp": client}}
         with patch.object(collect.ssh_runner, "discover", return_value=hosts) as discover:
             _, eligible, excluded = collect.prepare(args, settings, points)
-        discover.assert_called_once_with(args.inventory, ["rdma", "xdp"], False, False)
+        discover.assert_called_once_with(args.inventory, ["rdma", "xdp"], rdma=False)
         self.assertEqual([p.flavor.name for p in eligible], ["tcp", "xdp", "tcp"])
         self.assertEqual([s.kind for s in excluded], ["capacity"])
         self.assertEqual(eligible[1].client.vf, client["vf"])
+        _, latency = grid.plan(cli.parser().parse_args(
+            ["collect", "--profile", "smoke", "--flavor", "xdp,xdp-adaptive,xdp-interrupt", "--xdp-cores", "0"]))
+        (adaptive, interrupt, busy), skipped = preflight.partition(latency, hosts, False)
+        self.assertFalse(skipped)
+        self.assertEqual((adaptive.load.case, interrupt.load.case, busy.load.case),
+                         ("latency", "latency", "latency-busy"))
+        self.assertEqual(adaptive.archive()["poll_mode"], "adaptive")
+        self.assertEqual(adaptive.archive()["idle_poll_threshold"], 8)
+        self.assertEqual(interrupt.archive()["poll_mode"], "interrupt")
+        self.assertEqual(busy.archive()["poll_mode"], "busy")
+        for role in ("client", "server"):
+            args = adapter(adaptive).endpoint(adaptive, role, "10.0.2.4:50051").arguments
+            self.assertEqual(args[args.index("--poll-mode") + 1], "adaptive")
+            self.assertEqual(args[args.index("--idle-poll-threshold") + 1], "8")
+            args = adapter(interrupt).endpoint(interrupt, role, "10.0.2.4:50051").arguments
+            self.assertEqual(args[args.index("--poll-mode") + 1], "interrupt")
+            self.assertNotIn("--idle-poll-threshold", args)
+            self.assertEqual(args[args.index("--cores") + 1], "0")
+            self.assertNotIn("--poll-mode", adapter(busy).endpoint(busy, role, "10.0.2.4:50051").arguments)
         with patch.dict(client, pmd="mlx5"):
             allowed, (skip,) = preflight.partition(eligible, hosts, False)
             self.assertEqual(skip.role, "client")
@@ -399,7 +533,7 @@ class PreflightTests(unittest.TestCase):
         hosts = {"vm1": {"dpdk": device}, "vm2": {"dpdk": client}}
         with patch.object(collect.ssh_runner, "discover", return_value=hosts) as discover:
             _, eligible, excluded = collect.prepare(args, settings, points)
-            discover.assert_called_once_with(args.inventory, ["dpdk", "rdma"], False, False)
+            discover.assert_called_once_with(args.inventory, ["dpdk", "rdma"], rdma=False)
         self.assertFalse(excluded)
         tcp, dpdk = eligible
         self.assertEqual(dpdk.server.cores, (1, 4))
@@ -420,7 +554,7 @@ class PreflightTests(unittest.TestCase):
         hosts = {"vm1": {"dpdk": server}, "vm2": {"dpdk": client}}
         with patch.object(collect.ssh_runner, "discover", return_value=hosts) as discover:
             _, (control,), (excluded,) = collect.prepare(args, settings, points)
-        discover.assert_called_once_with(args.inventory, ["dpdk", "rdma"], False, False)
+        discover.assert_called_once_with(args.inventory, ["dpdk", "rdma"], rdma=False)
         self.assertEqual(control.flavor.name, "tcp")
         self.assertIsNone(control.client)
         self.assertEqual(excluded.role, "client")
@@ -432,6 +566,28 @@ class PreflightTests(unittest.TestCase):
                       required_pages=1024, free_pages=1024, pci="7870:00:00.0", mac="00:0d:3a:01:02:03",
                       ip="10.0.2.4", peer="10.0.2.5", management_ip="10.0.1.4", gateway="10.0.2.1")
         return server, dict(server, ip=server["peer"], peer=server["ip"], management_ip="10.0.1.5")
+
+    def test_adaptive_dpdk_selects_matching_latency_and_both_vf_endpoints(self):
+        server, client = self.mana_pair(1)
+        hosts = {"vm1": {"dpdk": server}, "vm2": {"dpdk": client}}
+        _, points = grid.plan(cli.parser().parse_args(
+            ["collect", "--profile", "smoke", "--flavor", "dpdk,dpdk-adaptive"]))
+        (adaptive, busy), skipped = preflight.partition(points, hosts, False)
+        self.assertFalse(skipped)
+        self.assertEqual((adaptive.load.case, busy.load.case), ("latency", "latency-busy"))
+        self.assertEqual(adaptive.archive()["poll_mode"], "adaptive")
+        self.assertEqual(adaptive.archive()["idle_poll_threshold"], 8)
+        self.assertNotIn("idle_poll_threshold", busy.archive())
+        for role in ("client", "server"):
+            spec = adapter(adaptive).endpoint(adaptive, role, "10.0.2.4:50051")
+            self.assertIn("--mana-handoff", spec.supervisor_args)
+            self.assertEqual(spec.arguments[spec.arguments.index("--idle-poll-threshold") + 1], "8")
+            self.assertNotIn("--idle-poll-threshold", adapter(busy).endpoint(busy, role, "10.0.2.4:50051").arguments)
+        with patch.dict(client, version="25.11.2"):
+            allowed, (skip,) = preflight.partition(points, hosts, False)
+            self.assertEqual(allowed, [busy])
+            self.assertEqual(skip.role, "client")
+            self.assertIn("adaptive RX interrupts", skip.reason)
 
     def test_mana_requires_qualified_multi_queue_client_and_keeps_tcp_controls(self):
         device, client = self.mana_pair(2)
@@ -505,7 +661,7 @@ class PreflightTests(unittest.TestCase):
                     mr_mode=["FI_MR_VIRT_ADDR", "FI_MR_LOCAL"])
         for host in self.hosts.values():
             host["limits"]["devices"]["nic"]["fabric"] = info
-        _, points = plan("--profile", "smoke", "--flavor", "fabric-busy", "--connections", "1,170,171,192")
+        _, points = plan("--profile", "smoke", "--flavor", "fabric-read-busy", "--connections", "1,170,171,192")
         points = [replace(p, server="nic", client="nic") for p in points]
         allowed, excluded = preflight.partition(points, self.hosts, False)
         self.assertEqual(allowed, points[:2])
@@ -538,6 +694,28 @@ class PreflightTests(unittest.TestCase):
         self.assertEqual(allowed, points[:1])
         self.assertIn("max_qp: need 258", skip.reason)
 
+    def test_mana_deployment_is_resolved_per_backend_and_must_match(self):
+        settings, points = plan("--profile", "smoke", "--flavor", "tcp,rdma-read,rsocket")
+        self.assertEqual(preflight.partition(points, self.hosts, False), (points, []))
+        for host in self.hosts.values():
+            host.update(rdma={"nic": dict(driver="mana")}, ibverbs_providers="61.0-2ubuntu3")
+        allowed, (skip,) = preflight.partition(points, self.hosts, False)
+        self.assertEqual(allowed, points[:2])
+        self.assertIn("just deploy", skip.reason)
+        info = dict(file="libmana-2e9811b6-rdmav59.so", sha256="provider", rsocket_sha256="library")
+        self.hosts["vm1"]["mana"] = info
+        with self.assertRaisesRegex(ValueError, "differ between hosts"):
+            preflight.partition(points, self.hosts, False)
+        self.hosts["vm2"]["mana"] = dict(info, rsocket_sha256="other")
+        with self.assertRaisesRegex(ValueError, "differ between hosts"):
+            preflight.partition(points, self.hosts, False)
+        self.hosts["vm2"]["mana"] = info
+        eligible, excluded = preflight.partition(points, self.hosts, False)
+        self.assertFalse(excluded)
+        self.assertEqual([p.archive().get("mana_provider") for p in eligible], [None, info["file"], info["file"]])
+        self.assertNotIn("mana_rearm_fix", settings.archive())
+        self.assertTrue(report.private_mana(dict(settings=settings.archive(), points=[p.archive() for p in eligible])))
+
     def test_mana_backport_only_removes_the_fd_exclusion(self):
         _, points = plan("--profile", "smoke", "--flavor", "fabric-send,fabric-send-busy")
         points = [replace(p, server="nic", client="nic") for p in points]
@@ -552,11 +730,13 @@ class PreflightTests(unittest.TestCase):
         self.assertEqual(allowed, points[1:])
         self.assertEqual([e.kind for e in excluded], ["compatibility"])
         for host in self.hosts.values():
-            host["mana"]["file"] = "libmana-2e9811b6-rdmav59.so"
-        self.assertEqual(preflight.partition(points, self.hosts, False), (points, []))
+            host["mana"] = dict(file="libmana-2e9811b6-rdmav59.so", sha256="provider", rsocket_sha256="library")
+        allowed, excluded = preflight.partition(points, self.hosts, False)
+        self.assertFalse(excluded)
+        self.assertEqual([p.mana.provider_sha256 for p in allowed], ["provider", "provider"])
 
     def test_fabric_device_precedence_and_provider_check_are_role_specific(self):
-        _, points = plan("--profile", "smoke", "--flavor", "rdma-read,fabric")
+        _, points = plan("--profile", "smoke", "--flavor", "rdma-read,fabric-read")
         for host in self.hosts.values():
             host.update(libfabric_device="inventory", rdma={
                 "inventory": {"driver": "mana"}, "explicit": {"driver": "mlx5"}})
@@ -564,8 +744,10 @@ class PreflightTests(unittest.TestCase):
         self.assertEqual(allowed, points[:1])
         self.assertEqual((skip.point.server, skip.point.client), ("inventory", "explicit"))
         self.assertEqual((skip.role, skip.kind), ("server", "device"))
-        with self.assertRaisesRegex(ValueError, "vm2: --mana-rearm-fix requires a MANA domain"):
-            preflight.partition(points, self.hosts, False, client_device="explicit", mana_fix=True)
+        for host in self.hosts.values():
+            host["mana"] = dict(file="libmana-2e9811b6-rdmav59.so", sha256="provider", rsocket_sha256="library")
+        with self.assertRaisesRegex(ValueError, "differ between hosts"):
+            preflight.partition(points, self.hosts, False, client_device="explicit")
 
     def test_libfabric_domain_and_queue_depth_apply_to_the_selected_host(self):
         info = rdma_probe.fabric_limits("""fi_info:
@@ -588,7 +770,7 @@ class PreflightTests(unittest.TestCase):
         mr_mode: [ FI_MR_VIRT_ADDR ]
 """)
         self.assertIn("FI_MR_LOCAL", info["mr_mode"])
-        _, points = plan("--profile", "smoke", "--flavor", "fabric,fabric-credit")
+        _, points = plan("--profile", "smoke", "--flavor", "fabric-read,fabric-credit")
         server = self.hosts["vm1"]["limits"]["devices"]["nic"]
         server["fabric"] = info
         self.hosts["vm2"]["limits"]["devices"]["other"] = dict(server, fabric=dict(info, rx=44))
@@ -607,14 +789,106 @@ class PreflightTests(unittest.TestCase):
                 patch.object(collect.ssh_runner, "launcher") as launch:
             with self.assertRaisesRegex(ValueError, "all requested points excluded"):
                 cli.main(["collect", "--output", tmp, "--profile", "smoke",
-                          "--flavor", "rdma-read", "--connections", "64"])
+                          "--flavor", "rdma-read", "--case", "scaling"])
             launch.assert_not_called()
             directory, = Path(tmp).iterdir()
             archive = json.loads((directory / "plan.json").read_text())
             self.assertEqual(archive["points"], [])
             self.assertEqual(archive["exclusions"][0]["point"]["connections"], 64)
+            self.assertIn("echo / scaling", (directory / "report.md").read_text())
             self.assertIn("need 2880, limit 2048", (directory / "report.md").read_text())
             self.assertEqual(len((directory / "summary.csv").read_text().splitlines()), 1)
+
+
+class PeakTests(unittest.TestCase):
+    def test_default_discovery_prefers_busy_paths_and_filters_hardware(self):
+        args = cli.parser().parse_args(["peak"])
+        settings, points = peak.plan(args)
+        records, summary = peak.preview(settings, [p.archive() for p in points])
+        self.assertEqual(len(records), 720)
+        self.assertIn("up to 32 refinement samples", summary)
+        self.assertIn("up to 48 fresh confirmation samples", summary)
+        self.assertEqual({p["flavor"] for p in records}, {
+            "tcp", "rdma-read-busy", "rdma-read-fd", "fabric-read-busy", "fabric-read",
+            "rsocket-busy", "dpdk", "xdp"})
+        self.assertTrue(all(p["payload"] == 64 and "target_rps" not in p for p in records))
+        hosts = {"vm1": {"cores": 1}, "vm2": {"cores": 2}}
+        eligible, excluded = preflight.partition([p for p in points if p.flavor.name == "tcp"], hosts, False)
+        self.assertEqual({p.load.threads for p in eligible}, {1})
+        self.assertEqual({item.point.load.threads for item in excluded}, {2})
+
+    def test_refinement_and_fresh_confirmations_rank_each_flavor_independently(self):
+        calls = []
+        rates = {("tcp", 4): iter([20, 5000, 10]), ("tcp", 2): iter([80, 90, 100]),
+                 ("rsocket-busy", 1): iter([200, 190, 210]), ("rsocket-busy", 2): iter([20, 30, 40])}
+
+        def measure(point, work):
+            load, flavor = point.load, point.flavor.name
+            calls.append((flavor, load.threads, load.connections, load.in_flight, load.duration))
+            if load.duration == 1:
+                # TCP's initial winner is a spike; its midpoint wins confirmation.
+                rate = ({1: 10, 2: 900, 4: 1000} if flavor == "tcp" else {1: 600, 2: 500, 4: 20})[load.connections]
+                if load.threads != (2 if flavor == "tcp" else 1):
+                    rate = 1
+            else:
+                rate = next(rates[flavor, load.connections])
+            collect.save(work / "bench-client.json", dict(
+                point.archive(), result_version=1, payload_bytes=64, duration_secs=load.duration,
+                total_requests=rate * load.duration, throughput_rps=rate, errors=0, cpu_us_per_op=10,
+                peak_rss_kb=1024, latency_us=dict(p50=2, p99=rate)))
+
+        caps = dict(max_qp=2, max_cq=1024, max_cqe=2048, max_qp_wr=2048,
+                    max_mr=8192, max_mr_size=2**32, max_qp_init_rd_atom=16, max_qp_rd_atom=64)
+        host = dict(limits=dict(device="nic", devices={"nic": caps}, memlock_bytes=-1))
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()), \
+                patch.object(collect, "revision", return_value="test"), \
+                patch.object(collect.ssh_runner, "discover", return_value={"vm1": host, "vm2": host}), \
+                patch.object(collect.ssh_runner, "launcher", return_value=measure):
+            args = ["peak", "--flavor", "tcp,rsocket-busy", "--connections", "1,4", "--in-flight", "1"]
+            cli.main([*args, "--output", tmp])
+            root, = Path(tmp).iterdir()
+            self.assertEqual(len(calls), 6 + 2 + 12)
+            self.assertNotIn(("rsocket-busy", 1, 4, 1, 1), calls)
+            self.assertEqual(calls[6:8], [("tcp", 2, 2, 1, 1), ("rsocket-busy", 1, 2, 1, 1)])
+            with (root / "summary.csv").open() as stream:
+                rows = list(csv.DictReader(stream))
+            self.assertEqual([(r["flavor"], r["threads"], r["connections"], r["throughput_rps"]) for r in rows],
+                             [("rsocket-busy", "1", "1", "200"), ("tcp", "2", "2", "90")])
+            original = (root / "report.md").read_text()
+            cli.main(["report", str(root)])
+            self.assertEqual((root / "report.md").read_text(), original)
+            cli.main([*args, "--resume", str(root)])
+            self.assertEqual(len(calls), 20)
+            collect.save(root / "confirmation.json", [])
+            with self.assertRaisesRegex(ValueError, "selection"):
+                cli.main(["report", str(root)])
+
+    def test_failed_probe_stops_and_can_resume_without_repeating_success(self):
+        calls = []
+
+        def measure(point, work):
+            calls.append(point.load.in_flight)
+            if len(calls) == 2:
+                raise RuntimeError("endpoint failed")
+            collect.save(work / "bench-client.json", dict(
+                point.archive(), result_version=1, payload_bytes=64, duration_secs=point.load.duration,
+                total_requests=100, throughput_rps=100, errors=0, cpu_us_per_op=10,
+                peak_rss_kb=1024, latency_us=dict(p50=2, p99=3)))
+
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()), \
+                patch.object(collect, "revision", return_value="test"), \
+                patch.object(collect.ssh_runner, "discover", return_value={"vm1": {}, "vm2": {}}), \
+                patch.object(collect.ssh_runner, "launcher", return_value=measure):
+            args = ["peak", "--flavor", "tcp", "--threads", "1", "--connections", "1", "--in-flight", "1,4"]
+            with self.assertRaisesRegex(RuntimeError, "endpoint failed"):
+                cli.main([*args, "--output", tmp])
+            root, = Path(tmp).iterdir()
+            self.assertEqual(len(list((root / "failures").iterdir())), 1)
+            self.assertFalse((root / "summary.csv").exists())
+            with self.assertRaisesRegex(ValueError, "plan"):
+                cli.main([*args, "--resume", str(root), "--payload", "128"])
+            cli.main([*args, "--resume", str(root)])
+            self.assertEqual(calls, [1, 4, 4, 2, 1, 1, 1, 2, 2, 2])
 
 
 class BaselineTests(unittest.TestCase):
@@ -666,6 +940,23 @@ class BaselineTests(unittest.TestCase):
         for root in (current, baseline):
             self.assertEqual((root / "summary.csv").read_text(), "not a data source")
 
+    def test_named_case_reports_and_matches_equivalent_sweep(self):
+        baseline = self.archive("sweep", {1: [100]})
+        current = self.archive("named", {1: [125]})
+        settings, (point,) = grid.plan(cli.parser().parse_args(
+            ["collect", "--local", "--profile", "smoke", "--flavor", "tcp"]))
+        collect.save(current / "plan.json", dict(settings=settings.archive(), points=[point.archive()], revisions={}))
+        sample = current / "results" / "00000-1.json"
+        collect.save(sample, {**json.loads(sample.read_text()), **point.archive()})
+        with contextlib.redirect_stdout(io.StringIO()):
+            report.generate(current)
+        with (current / "summary.csv").open() as stream:
+            self.assertEqual(next(csv.DictReader(stream))["case"], "latency")
+        self.assertIn("## echo / latency / 64 B", (current / "report.md").read_text())
+        row, = self.compare(current, baseline)
+        self.assertEqual(row["case"], "latency")
+        self.assertEqual(float(row["throughput_rps_change_pct"]), 25)
+
     def test_incompatible_environment_load_or_invalid_baseline_rejected(self):
         baseline = self.archive("before", {1: [100]})
         current = self.archive("after", {1: [100]})
@@ -683,6 +974,29 @@ class BaselineTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "errors"):
             self.compare(current, baseline)
         self.assertFalse((current / "comparison.csv").exists())
+
+    def test_equivalent_legacy_and_deployed_mana_providers_compare_by_hash(self):
+        baseline = self.archive("explicit", {1: [100]})
+        current = self.archive("automatic", {1: [110]})
+        settings, (point,) = plan("--profile", "smoke", "--flavor", "rsocket")
+        info = dict(file="libmana-2e9811b6-rdmav59.so", sha256="provider", rsocket_sha256="library")
+        env = {vm: dict(mana=info, sha256={f"rdma-bench-{role}": "binary"})
+               for vm, role in (("vm1", "server"), ("vm2", "client"))}
+        for root in (baseline, current):
+            cfg, record = settings.archive(), point.archive()
+            if root == baseline:
+                cfg["mana_rearm_fix"] = True
+            else:
+                record["mana_provider"] = info["file"]
+            collect.save(root / "environment.json", env)
+            collect.save(root / "plan.json", dict(schema_version=2, settings=cfg, points=[record], revisions={}))
+            sample = root / "results/00000-1.json"
+            collect.save(sample, {**json.loads(sample.read_text()), **record})
+        self.assertEqual(len(self.compare(current, baseline)), 1)
+        info["rsocket_sha256"] = "different"
+        collect.save(current / "environment.json", env)
+        with self.assertRaisesRegex(ValueError, "environment"):
+            self.compare(current, baseline)
 
     def test_excluded_binary_drift_is_ignored_but_required_hashes_and_libraries_are_checked(self):
         baseline = self.archive("before", {1: [100]})
@@ -816,7 +1130,7 @@ class ArchiveTests(unittest.TestCase):
                 report.generate(root)
 
     def test_regeneration_groups_matched_loads_and_rejects_mislabeled_results(self):
-        settings, points = plan("--profile", "smoke", "--flavor", "fabric,fabric-busy",
+        settings, points = plan("--profile", "smoke", "--flavor", "fabric-read,fabric-read-busy",
                                 "--payload", "64,8192", "--repeats", "3")
         settings = replace(settings, split_networks=True)
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
@@ -838,7 +1152,7 @@ class ArchiveTests(unittest.TestCase):
             self.assertIn("different addresses", markdown)
             self.assertNotIn("separate data NIC", markdown)
             self.assertEqual(markdown.count("## echo"), 2)
-            self.assertEqual(markdown.count("| fabric-busy |"), 2)
+            self.assertEqual(markdown.count("| fabric-read-busy |"), 2)
             cli.main(["report", tmp])
             self.assertEqual((directory / "report.md").read_text(), markdown)
             collect.save(path, {**json.loads(path.read_text()), "threading": "local"})
@@ -846,7 +1160,7 @@ class ArchiveTests(unittest.TestCase):
                 report.generate(directory)
 
     def test_failed_or_wrong_binary_never_becomes_a_sample(self):
-        settings, (point,) = plan("--profile", "smoke", "--flavor", "fabric")
+        settings, (point,) = plan("--profile", "smoke", "--flavor", "fabric-read")
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "results").mkdir()

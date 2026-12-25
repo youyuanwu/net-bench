@@ -259,12 +259,15 @@ Here handle and tasks are clones reserved for the factory. The supervisor retain
 |---|---|---|
 | `tcp` | Kernel sockets with Tokio | Echo, gRPC, HTTP/1.1 |
 | `rdma-read` | Native v3 read ring, SharedFd | Echo, gRPC, HTTP/1.1 |
-| `fabric` | Libfabric read ring, shared Tokio scheduling | Echo |
+| `fabric-read` | Libfabric read ring, shared Tokio scheduling | Echo |
+| `rsocket` | librdmacm rsockets, blocking polling driver | Echo |
+| `dpdk` | DPDK TCP, busy polling | Echo (remote) |
+| `xdp` | AF_XDP TCP, busy polling | Echo (remote) |
 
 > Shared Tokio scheduling and native SharedFd are different choices.
 
 Note:
-These are the default paths for echo. Both endpoints must agree. A net-bench workload restriction is not a statement about what the underlying library supports.
+The latency case uses the first four paths plus dpdk-adaptive and xdp-adaptive. After eight idle turns, DPDK arms RX interrupts and XDP waits for socket readiness. The latency-busy case uses rdma-read-busy, fabric-read-busy, rsocket-busy, DPDK and XDP at the same load. Other echo cases default to the six paths in the table. Local runs omit DPDK and XDP. On affected MANA hosts, both rsocket modes need the CQ rearm backport and the patched librdmacm.
 
 ---
 
@@ -275,13 +278,13 @@ These are the default paths for echo. Both endpoints must agree. A net-bench wor
 Use one worker per endpoint to compare shared and dedicated completion queues.
 
 ```sh
-just bench collect --local --device rxe0 --threads 1 \
-  --flavor rdma-read,rdma-read-fd,fabric --payload 64 \
+just bench sweep --local --device rxe0 --threads 1 \
+  --flavor rdma-read,rdma-read-fd,fabric-read --payload 64 \
   --connections 4 --in-flight 4
 ```
 
 - **rdma-read** shares a completion queue pair across connections.
-- **fabric** can schedule both on the worker pool. It requires a thread-safe provider.
+- **fabric-read** can schedule both on the worker pool. It requires a thread-safe provider.
 - **rdma-read-fd** is the native dedicated FD read-ring control at the same load.
 
 Note:
@@ -318,13 +321,14 @@ just inventory-refresh
 just prepare-rdma
 just rping-test
 just deploy
-just bench collect --profile smoke --preflight
+just bench collect --profile smoke --preflight \
+  --flavor tcp,rdma-read,fabric-read,rsocket
 ```
 
-> Check the exclusion list. On affected MANA providers, libfabric FD needs an explicit rearm backport.
+> Check the exclusions. On affected MANA hosts, `just deploy` automatically stages and verifies the RDMA libraries.
 
 Note:
-Set AZURE_RESOURCE_GROUP first. Preparation and deployment change the guests. Use --dry-run for a fully offline plan. Never mix private and stock provider results.
+Set AZURE_RESOURCE_GROUP first. Preparation checks provider compatibility. Deployment builds the required libraries on the controller and verifies them on both hosts. Discovery only reads the deployment. Only rsocket uses the private librdmacm. Use --dry-run for a fully offline plan.
 
 ---
 
@@ -356,7 +360,7 @@ This is a timing illustration, not measured speedup. At saturation, total outsta
 > A fast TCP run at a different load is not a matched control.
 
 Note:
-The collector repeats every eligible load. Compare medians at matching loads.
+Use `collect` for named echo cases or `sweep` for custom loads. Smoke runs both latency cases. Standard adds pipeline, concurrency, scaling and bandwidth. Run `efficiency` separately at one explicit rate. Compare medians at matching loads. Use `peak` to search for each flavor's best load instead; only fresh confirmation runs count toward the ranking.
 
 ---
 
@@ -365,7 +369,7 @@ The collector repeats every eligible load. Compare medians at matching loads.
 ## Run a matched-rate experiment
 
 ```sh
-just bench collect --workload echo --flavor tcp,rdma-read-fd,rdma-read \
+just bench sweep --workload echo --flavor tcp,rdma-read-fd,rdma-read \
   --threads 1 --payload 64 --connections 4 --in-flight 4 \
   --rate 1000 --repeats 3
 ```
@@ -392,6 +396,7 @@ Use --dry-run to preview. A missed target is not a zero-cost result. For several
 Azure MANA · stock provider · median of 3 runs · 23 Dec 2026
 
 Historical labels: `rdma` used dedicated FD and `rdma-shared-fd` used SharedFd.
+`fabric-busy` is now `fabric-read-busy`.
 
 ```csv
 workload,payload,connections,in_flight,threads,flavor,throughput_rps,cpu_us_per_op,p99_us

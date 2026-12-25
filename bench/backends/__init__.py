@@ -3,12 +3,13 @@
 from model import BenchmarkPoint
 from .base import Backend, Tcp
 from .nic import Dpdk, Xdp
-from .verbs import Libfabric, Rdma
+from .verbs import Libfabric, Rdma, Rsocket
 
 BACKENDS: dict[str, Backend] = {
     "tcp": Tcp(),
     "rdma": Rdma(),
     "libfabric": Libfabric(),
+    "rsocket": Rsocket(),
     "dpdk": Dpdk(),
     "xdp": Xdp(),
 }

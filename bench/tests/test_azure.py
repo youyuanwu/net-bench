@@ -117,13 +117,45 @@ class HostProbeTests(unittest.TestCase):
         self.assertEqual(facts["dpdk"], dict(vf="ens1d1", cpus=[1, 2, 4], version="25.11.3",
                                              required_pages=512, free_pages=1024))
 
-    def test_mana_backport_requires_a_matching_device_and_provider(self):
-        with self.assertRaisesRegex(ValueError, "requires a MANA device"):
-            host_probe.mana_provider({"rxe0": {"driver": "rdma_rxe"}}, True)
-        with patch.object(host_probe.shutil, "which", return_value="dpkg-query"), \
-                patch.object(subprocess, "check_output", return_value="61.0-2ubuntu3\nother\n"), \
-                self.assertRaisesRegex(ValueError, "requires Ubuntu rdma-core"):
-            host_probe.mana_provider({"nic": {"driver": "mana"}}, True)
+    def test_only_affected_mana_packages_require_private_libraries(self):
+        with patch.object(subprocess, "check_output", return_value="61.0-2ubuntu3") as query:
+            self.assertFalse(host_probe.needs_mana_libraries(host_probe.mana_packages({"rxe0": {"driver": "rdma_rxe"}})))
+            self.assertFalse(host_probe.needs_mana_libraries(dict(ibverbs_providers="other")))
+            query.assert_not_called()
+            packages = dict(ibverbs_providers="61.0-2ubuntu3", libibverbs="61.0-2ubuntu3")
+            self.assertTrue(host_probe.needs_mana_libraries(packages))
+            with self.assertRaisesRegex(ValueError, "matching Ubuntu"):
+                host_probe.needs_mana_libraries(dict(packages, libibverbs="other"))
+
+    def test_only_verified_deployment_activates_mana_libraries(self):
+        devices = {"nic": {"driver": "mana"}}
+        packages = dict(ibverbs_providers="61.0-2ubuntu3", libibverbs="61.0-2ubuntu3")
+        with tempfile.TemporaryDirectory() as tmp, patch.object(Path, "home", return_value=Path(tmp)), \
+                patch.dict(host_probe.os.environ, RDMAV_DRIVERS="", IBV_DRIVERS=""), \
+                patch.object(host_probe, "mana_packages", return_value=packages.copy()), \
+                patch.object(subprocess, "check_output", return_value="61.0-2ubuntu3"):
+            directory = Path(tmp) / "bin"
+            library = directory / "mana-rsocket/librdmacm.so.1"
+            library.parent.mkdir(parents=True)
+            library.write_bytes(b"patched")
+            provider = directory / host_probe.MANA_PROVIDER
+            provider.write_bytes(b"backport")
+            info = dict(file=provider.name, sha256=host_probe.digest(provider),
+                        rsocket_sha256=host_probe.digest(library))
+            self.assertNotEqual(host_probe.mana_provider(devices, "client").get("mana"), info)
+            manifest = directory / "mana-libraries.json"
+            for key in ("sha256", "rsocket_sha256"):
+                manifest.write_text(json.dumps({**info, key: "changed"}))
+                with self.assertRaisesRegex(ValueError, "deployment manifest"):
+                    host_probe.mana_provider(devices, "client")
+            manifest.write_text(json.dumps(info))
+            with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "nic", "")), \
+                    patch.object(subprocess, "check_output", side_effect=[
+                        "61.0-2ubuntu3", f"librdmacm.so.1 => {library} (0x123)", "rsocket"]):
+                self.assertEqual(host_probe.mana_provider(devices, "client")["mana"], info)
+            library.unlink()
+            with self.assertRaisesRegex(ValueError, "Incomplete MANA"):
+                host_probe.mana_provider(devices, "client")
 
 
 class NicProbeTests(unittest.TestCase):
