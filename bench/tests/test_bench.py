@@ -21,6 +21,7 @@ import preflight
 import rdma_probe
 import report
 from backends import adapter
+from model import Nic
 
 
 def plan(*args):
@@ -187,11 +188,10 @@ class FlavorTests(unittest.TestCase):
                 self.assertEqual(args["--transport"], "rsocket")
                 self.assertEqual(args["--completion-mode"], completion)
                 self.assertNotIn("--ring-queue-depth", args)
-            for workload in ("grpc", "http1"):
-                with self.assertRaisesRegex(ValueError, "does not support"):
-                    plan("--workload", workload, "--flavor", name)
+            with self.assertRaisesRegex(ValueError, "does not support"):
+                plan("--workload", "http1", "--flavor", name)
 
-    def test_busy_streams_use_native_echo_only(self):
+    def test_busy_streams_use_native_echo(self):
         names = "rdma-send-busy,rdma-credit-busy,rdma-read-busy"
         _, points = plan("--profile", "smoke", "--flavor", names)
         for point, transport in zip(points, ("send-recv", "credit-ring", "read-ring"), strict=True):
@@ -202,18 +202,45 @@ class FlavorTests(unittest.TestCase):
             self.assertEqual(args[args.index("--transport") + 1], transport)
             self.assertEqual(args[args.index("--completion-mode") + 1], "busy-poll")
             self.assertEqual(point.archive()["api_version"], "v3")
-            for workload in ("grpc", "http1"):
-                with self.assertRaisesRegex(ValueError, "does not support"):
-                    plan("--workload", workload, "--flavor", point.flavor.name)
+            with self.assertRaisesRegex(ValueError, "does not support"):
+                plan("--workload", "http1", "--flavor", point.flavor.name)
+
+    def test_grpc_all_flavors_use_tls_on_both_endpoints(self):
+        _, points = plan("--profile", "smoke", "--workload", "grpc", "--flavor", ",".join(grid.FLAVORS),
+                         "--connections", "2", "--in-flight", "4")
+        self.assertEqual([p.flavor.name for p in points], list(grid.FLAVORS))
+        for point in points:
+            backend = adapter(point)
+            if backend.privileged:
+                server = Nic("10.0.2.4", "10.0.2.5", "10.0.1.4", "10.0.2.1", "7870:00:00.0",
+                             "00:0d:3a:01:02:03", "mana", cores=(0,), vf="ens1d1")
+                point = replace(point, server=server, client=replace(server, ip=server.peer, peer=server.ip))
+            for role in ("server", "client"):
+                with self.subTest(flavor=point.flavor.name, role=role):
+                    options = {} if backend.privileged else dict(cert_dir="/tmp/tls", local_device="rxe0")
+                    spec = backend.endpoint(point, role, "10.0.2.4:50051", **options)
+                    args = dict(zip(spec.arguments[::2], spec.arguments[1::2], strict=True))
+                    cert_dir = "/usr/local/libexec/net-bench" if backend.privileged else "/tmp/tls"
+                    self.assertEqual(args["--cert"], f"{cert_dir}/cert.pem")
+                    self.assertEqual(args.get("--key"), f"{cert_dir}/key.pem" if role == "server" else None)
+                    self.assertEqual(args["--mode"], "rh2" if backend.uses_rdma else "tcp")
+                    if role == "client":
+                        self.assertEqual((args["--connections"], args["--in-flight"]), ("2", "4"))
+                    if point.flavor.completion == "adaptive":
+                        self.assertEqual(args["--idle-poll-threshold"], "8")
 
     def test_default_tls_comparisons_and_http_depth(self):
         _, points = plan("--workload", "grpc,http1", "--connections", "1", "--payload", "64")
-        self.assertEqual([(p.mode, p.load.in_flight) for p in points],
-                         [("tcp", 1), ("rh2", 1), ("tcp", 4), ("rh2", 4), ("tcp1", 1), ("rh1", 1)])
+        self.assertEqual([(p.flavor.name, p.load.in_flight) for p in points if p.load.workload == "grpc"],
+                         [(flavor, depth) for depth in (1, 4) for flavor in grid.PRIMARY])
+        self.assertEqual([(p.mode, p.load.in_flight) for p in points if p.load.workload == "http1"],
+                         [("tcp1", 1), ("rh1", 1)])
+        _, local_points = plan("--local", "--workload", "grpc", "--profile", "smoke")
+        self.assertEqual([p.flavor.name for p in local_points], list(grid.REGULAR))
 
     def test_reject_incompatible_combinations_before_host_access(self):
         with patch.object(collect, "execute") as execute:
-            for options in (["--workload", "grpc", "--flavor", "fabric-read"],
+            for options in (["--workload", "http1", "--flavor", "fabric-read"],
                             ["--workload", "http1", "--flavor", "dpdk"],
                             ["--flavor", "dpdk", "--threads", "3"],
                             ["--flavor", "dpdk", "--local"],

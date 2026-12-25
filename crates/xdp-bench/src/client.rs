@@ -1,5 +1,5 @@
 use anyhow::Result;
-use bench_common::echo::client::{Group, Load};
+use bench_common::queue::{Group, Load};
 use clap::Parser;
 use std::{net::Ipv4Addr, sync::mpsc};
 use tokio_util::compat::FuturesAsyncReadCompatExt;
@@ -7,7 +7,7 @@ use xdp_net::tcp::TcpStream;
 use xdp_net_bench::{DeviceArgs, drain, log_stats, options};
 
 #[derive(Parser)]
-#[command(about = "Native AF_XDP TCP echo client on a dedicated data interface")]
+#[command(about = "Native AF_XDP TCP echo or TLS gRPC client on a dedicated data interface")]
 struct Args {
     #[command(flatten)]
     device: DeviceArgs,

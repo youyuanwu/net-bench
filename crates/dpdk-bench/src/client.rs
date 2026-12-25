@@ -1,4 +1,4 @@
-use bench_common::echo::client::{Group, Load, Sample};
+use bench_common::queue::{Group, Load, Sample};
 use clap::Parser;
 use dpdk_net::api::Errno;
 use dpdk_net::api::rte::eth::{EthDev, RSS_KEY_40, rss_hf};
@@ -13,7 +13,7 @@ use std::time::Duration;
 use tokio_util::compat::FuturesAsyncReadCompatExt;
 
 #[derive(Parser)]
-#[command(about = "DPDK TCP echo client for a dedicated Azure data NIC")]
+#[command(about = "DPDK TCP echo or TLS gRPC client for a dedicated Azure data NIC")]
 struct Args {
     #[command(flatten)]
     device: DeviceArgs,
@@ -109,7 +109,7 @@ fn main() -> dpdk_net::Result<()> {
         async move {
             let sample = measure(&ctx.reactor, &group, ctx.queue_id)
                 .await
-                .expect("DPDK echo client failed");
+                .expect("DPDK client failed");
             if ctx.queue_id == 0 {
                 check_vf(vf).expect("MANA VF counters");
             }
@@ -159,12 +159,38 @@ fn netvsc_requires_round_robin_tcp_rss_across_all_queues() {
 }
 
 #[test]
-fn ring_client_measures_pipelined_echo() -> dpdk_net::Result<()> {
+fn ring_client_measures_pipelined_echo_and_grpc() -> dpdk_net::Result<()> {
+    use bench_common::queue::{Mode, ServerArgs};
     use dpdk_net::api::rte::eal::EalBuilder;
-    use dpdk_net_util::DpdkApp;
-    use std::sync::atomic::AtomicUsize;
-    use tokio_util::sync::CancellationToken;
 
+    let dir = tempfile::tempdir()?;
+    let cert = dir.path().join("cert.pem");
+    let key = dir.path().join("key.pem");
+    let output = std::process::Command::new("openssl")
+        .current_dir(dir.path())
+        .args([
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            "key.pem",
+            "-out",
+            "cert.pem",
+            "-days",
+            "1",
+            "-subj",
+            "/CN=rdma-bench",
+            "-addext",
+            "subjectAltName=DNS:rdma-bench",
+        ])
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let status = std::fs::read_to_string("/proc/thread-self/status")?;
     let cpu = status
         .lines()
@@ -178,8 +204,36 @@ fn ring_client_measures_pipelined_echo() -> dpdk_net::Result<()> {
         .arg("--no-telemetry")
         .arg(format!("--lcores=0@{cpu}"))
         .vdev("net_ring0")
+        .vdev("net_ring1")
         .init()?;
+    let grpc = ServerArgs::try_parse_from([
+        "server",
+        "--mode",
+        "tcp",
+        "--cert",
+        cert.to_str().unwrap(),
+        "--key",
+        key.to_str().unwrap(),
+    ])?
+    .server()?;
+    ring_sample(0, Mode::Echo, Default::default(), Default::default())?;
+    ring_sample(1, Mode::Grpc, cert, grpc)
+}
+
+#[cfg(test)]
+fn ring_sample(
+    port: u16,
+    mode: bench_common::queue::Mode,
+    cert: std::path::PathBuf,
+    server: bench_common::queue::Server,
+) -> dpdk_net::Result<()> {
+    use dpdk_net_util::DpdkApp;
+    use std::sync::atomic::AtomicUsize;
+    use tokio_util::sync::CancellationToken;
+
     let load = Load {
+        mode,
+        cert,
         connect: "192.0.2.4:50051".parse()?,
         connections: 2.try_into()?,
         in_flight: 4.try_into()?,
@@ -192,6 +246,7 @@ fn ring_client_measures_pipelined_echo() -> dpdk_net::Result<()> {
     let shared = group.clone();
     let (send, receive) = mpsc::channel();
     DpdkApp::new()
+        .eth_dev(port)
         .ip(*group.load.connect.ip())
         .gateway(Ipv4Addr::new(192, 0, 2, 1))
         .mbufs_per_queue(1024)
@@ -201,6 +256,7 @@ fn ring_client_measures_pipelined_echo() -> dpdk_net::Result<()> {
             let handle = ctx.reactor.clone();
             let group = shared.clone();
             let send = send.clone();
+            let server = server.clone();
             async move {
                 let stop = CancellationToken::new();
                 let server = dpdk_net_bench::serve(
@@ -208,13 +264,19 @@ fn ring_client_measures_pipelined_echo() -> dpdk_net::Result<()> {
                     group.load.connect,
                     Arc::new(AtomicUsize::new(1)),
                     stop.clone(),
+                    server,
                 );
                 let client = async {
                     let result = measure(&handle, &group, 0).await;
                     stop.cancel();
                     result
                 };
-                let (_, sample) = tokio::try_join!(biased; server, client).unwrap();
+                let (_, sample) = tokio::time::timeout(Duration::from_secs(10), async {
+                    tokio::try_join!(biased; server, client)
+                })
+                .await
+                .unwrap()
+                .unwrap();
                 send.send(sample).unwrap();
             }
         });

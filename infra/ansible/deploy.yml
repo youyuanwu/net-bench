@@ -7,6 +7,8 @@
     endpoint: "{{ 'server' if inventory_hostname == 'vm1' else 'client' }}"
     xdp_endpoint: "{{ deploy_xdp | default(false) | bool }}"
     nic_family: "{{ 'xdp' if xdp_endpoint else 'dpdk' }}"
+    libexec: /usr/local/libexec/net-bench
+    cert_dirs: "{{ ['~/certs'] + ([libexec] if xdp_endpoint or deploy_dpdk | default(false) | bool else []) }}"
     families: "{{ ['rdma'] if xdp_endpoint or deploy_dpdk | default(false) | bool else ['rdma', 'libfabric'] }}"
   tasks:
     - name: Require dedicated data NICs before DPDK deployment
@@ -97,8 +99,6 @@
     - name: Install the privileged NIC endpoint and supervisor outside the login directory
       when: xdp_endpoint or deploy_dpdk | default(false) | bool
       become: true
-      vars:
-        libexec: /usr/local/libexec/net-bench
       block:
         - name: Create root-owned endpoint directory
           ansible.builtin.file:
@@ -128,6 +128,8 @@
           changed_when: false
 
     - name: Create the benchmark certificate and keep its private key on the server
+      become: "{{ item == libexec }}"
+      loop: "{{ cert_dirs }}"
       ansible.builtin.command:
         argv:
           - openssl
@@ -137,9 +139,9 @@
           - rsa:2048
           - -nodes
           - -keyout
-          - certs/key.pem
+          - "{{ item }}/key.pem"
           - -out
-          - certs/cert.pem
+          - "{{ item }}/cert.pem"
           - -days
           - '365'
           - -subj
@@ -148,18 +150,24 @@
           - subjectAltName=DNS:rdma-bench
           - -addext
           - basicConstraints=critical,CA:FALSE
-        creates: certs/cert.pem
+        creates: "{{ item }}/cert.pem"
       when: inventory_hostname == 'vm1'
 
     - name: Read the server public certificate
+      become: "{{ item == libexec }}"
+      loop: "{{ cert_dirs }}"
       ansible.builtin.slurp:
-        src: ~/certs/cert.pem
+        src: "{{ item }}/cert.pem"
       register: certificate
       when: inventory_hostname == 'vm1'
 
     - name: Trust the benchmark server on the client
+      become: "{{ item == libexec }}"
+      loop: "{{ cert_dirs }}"
+      loop_control:
+        index_var: cert_index
       ansible.builtin.copy:
-        content: "{{ hostvars['vm1'].certificate.content | b64decode }}"
-        dest: ~/certs/cert.pem
+        content: "{{ hostvars['vm1'].certificate.results[cert_index].content | b64decode }}"
+        dest: "{{ item }}/cert.pem"
         mode: '0600'
       when: inventory_hostname == 'vm2'

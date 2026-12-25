@@ -68,7 +68,7 @@ class Rsocket(Verbs):
 
     def endpoint(self, point: BenchmarkPoint, role: Role, address: str, *,
                  local_device: str | None = None, cert_dir: str = "certs") -> EndpointSpec:
-        spec = super().endpoint(point, role, address)
+        spec = super().endpoint(point, role, address, cert_dir=cert_dir)
         if not point.mana:
             return spec
         return replace(spec, supervisor_args=(*spec.supervisor_args, "--mana-rsocket", point.mana.rsocket_sha256))
@@ -85,7 +85,7 @@ class Rdma(Verbs):
     family = "rdma"
 
     def supports(self, flavor: Flavor, workload: str) -> bool:
-        return workload == "echo" or flavor.completion != "busy-poll"
+        return super().supports(flavor, workload) or (workload == "http1" and flavor.completion != "busy-poll")
 
     def requirements(self, point: BenchmarkPoint, host, role: Role, local: bool, caps: DeviceLimits, checks):
         # Count persistent registrations, not temporary tokens or provider overhead.
@@ -191,7 +191,7 @@ class Libfabric(Verbs):
 
     def endpoint(self, point: BenchmarkPoint, role: Role, address: str, *,
                  local_device: str | None = None, cert_dir: str = "certs") -> EndpointSpec:
-        spec = super().endpoint(point, role, address)
+        spec = super().endpoint(point, role, address, cert_dir=cert_dir)
         device = local_device or (point.server if role == "server" else point.client)
         if not isinstance(device, str) or not device:
             raise ValueError(f"missing {role} libfabric domain")

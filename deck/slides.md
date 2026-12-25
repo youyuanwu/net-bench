@@ -133,7 +133,7 @@ Here the arrows show who issues each operation. On the right, the READ request g
 > For a controlled experiment, change only the completion mode. Keep the transport, load and worker budget fixed.
 
 Note:
-FD means file descriptor. An event tells the driver to check its completion queue; it is not itself a completion. Busy-poll is an echo-only experiment in net-bench.
+FD means file descriptor. An event tells the driver to check its completion queue; it is not itself a completion. Busy polling supports echo and gRPC.
 
 ---
 
@@ -259,10 +259,10 @@ Here handle and tasks are clones reserved for the factory. The supervisor retain
 |---|---|---|
 | `tcp` | Kernel sockets with Tokio | Echo, gRPC, HTTP/1.1 |
 | `rdma-read` | Native v3 read ring, SharedFd | Echo, gRPC, HTTP/1.1 |
-| `fabric-read` | Libfabric read ring, shared Tokio scheduling | Echo |
-| `rsocket` | librdmacm rsockets, blocking polling driver | Echo |
-| `dpdk` | DPDK TCP, busy polling | Echo (remote) |
-| `xdp` | AF_XDP TCP, busy polling | Echo (remote) |
+| `fabric-read` | Libfabric read ring, shared Tokio scheduling | Echo, gRPC |
+| `rsocket` | librdmacm rsockets, blocking polling driver | Echo, gRPC |
+| `dpdk` | DPDK TCP, busy polling | Echo, gRPC (remote) |
+| `xdp` | AF_XDP TCP, busy polling | Echo, gRPC (remote) |
 
 > Shared Tokio scheduling and native SharedFd are different choices.
 
@@ -351,7 +351,7 @@ This is a timing illustration, not measured speedup. At saturation, total outsta
 
 ## Keep the comparison fair
 
-1. **Choose a workload.** Echo measures complete byte replies. gRPC and HTTP/1.1 add framing and TLS on both the TCP and native paths.
+1. **Choose a workload.** Echo measures complete byte replies. gRPC adds HTTP/2 and TLS on all paths. HTTP/1.1 uses TLS on kernel TCP and non-busy native RDMA.
 
 2. **Hold the load constant.** Match payload, connections, depth, workers and provider. Use the same warmup and measurement window.
 

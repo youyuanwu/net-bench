@@ -1,11 +1,8 @@
-pub mod greeter {
-    tonic::include_proto!("greeter");
-}
+pub use bench_common::{grpc::greeter, metrics};
 
 pub mod common;
 pub mod echo;
 pub mod grpc;
 pub mod h1;
-pub mod metrics;
 pub mod streams;
 pub mod tls_common;

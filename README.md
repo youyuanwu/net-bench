@@ -16,7 +16,9 @@ Rust and the build dependencies listed in [rdma-io](rdma-io/README.md) and
 [libfabric-io](libfabric-io/README.md). Local runs use `taskset`, `openssl`
 for TLS, and `rdma` and `ip` from iproute2 plus `ibv_devinfo` (`ibverbs-utils`) for RXE.
 Libfabric runs also need `fi_info` (`libfabric-bin`). The Python CLI needs only
-the standard library for previews, local execution and reports.
+the standard library for previews, local execution and reports. All endpoint
+builds need `protoc` and the OpenSSL development headers (`protobuf-compiler`
+and `libssl-dev` on Ubuntu).
 
 ```sh
 just init                         # git submodule update --init --recursive
@@ -39,7 +41,7 @@ Local builds with rustup and CI use the Rust version pinned in
 [rust-toolchain.toml](rust-toolchain.toml).
 
 [CI](.github/workflows/ci.yml) builds the entire workspace in release mode on
-Ubuntu 26.04, runs Clippy with warnings denied, and runs shared echo, DPDK
+Ubuntu 26.04, runs Clippy with warnings denied, and runs shared echo and TLS gRPC, DPDK
 virtual-ring and XDP tests plus a one-second TCP loopback smoke test. These tests require no
 physical NIC or hugepages.
 
@@ -58,14 +60,14 @@ cargo test --locked --release -j 2 --workspace
 ```
 
 - [rdma-bench](crates/rdma-bench) builds `rdma-bench-{client,server}` for
-  native RDMA, TCP and rsocket. Native RDMA and TCP also support TLS gRPC and HTTP/1.1.
+  native RDMA, TCP and rsocket.
 - [libfabric-bench](crates/libfabric-bench) builds `libfabric-bench-{client,server}`
-  for verbs echo with shared Tokio scheduling.
+  for verbs streams with shared Tokio scheduling.
 - [dpdk-bench](crates/dpdk-bench) builds `dpdk-bench-{client,server}` for
-  raw TCP echo over DPDK.
+  userspace TCP over DPDK.
 - [xdp-bench](crates/xdp-bench) builds `xdp-bench-{client,server}` for
-  AF_XDP TCP echo.
-- [bench-common](crates/bench-common) shares the stream echo loop, request
+  userspace TCP over AF_XDP.
+- [bench-common](crates/bench-common) shares the stream echo and TLS gRPC loops, request
   schedule, histogram, client CPU/RSS sampler, pacing and report arguments,
   [result format](crates/bench-common/src/report.rs) and
   [server lifecycle events](crates/bench-common/src/lifecycle.rs).
@@ -123,16 +125,16 @@ just bench collect --case latency,latency-busy --flavor rdma-read,rdma-read-busy
 ```
 
 Both endpoints always use the same backend. Echo is the default workload.
-`efficiency` and remote echo `sweep` use these six default flavors:
+`efficiency` and remote echo and gRPC `sweep` use these six default flavors:
 
 | Flavor | Path | Workloads |
 |---|---|---|
 | `tcp` | Tokio TCP | echo, grpc, http1 |
 | `rdma-read` | rdma-io v3 read-ring, SharedFd | echo, grpc, http1 |
-| `fabric-read` | libfabric verbs read-ring, shared Tokio scheduling, dedicated FD | echo |
-| `rsocket` | librdmacm rsockets, blocking polling driver | echo |
-| `dpdk` | DPDK TCP, busy polling | echo |
-| `xdp` | AF_XDP TCP, busy polling | echo |
+| `fabric-read` | libfabric verbs read-ring, shared Tokio scheduling, dedicated FD | echo, grpc |
+| `rsocket` | librdmacm rsockets, blocking polling driver | echo, grpc |
+| `dpdk` | DPDK TCP, busy polling | echo, grpc |
+| `xdp` | AF_XDP TCP, busy polling | echo, grpc |
 
 **DPDK and XDP require dedicated data NICs on both hosts.** For a single-NIC
 RDMA pair, use `--flavor tcp,rdma-read,fabric-read,rsocket`. Local defaults
@@ -150,7 +152,7 @@ write failures](https://github.com/youyuanwu/rust-rdma-io/issues/116).
 
 Select other polling modes and transports explicitly:
 
-| Transport | SharedFd | Dedicated FD | Busy-poll (echo only) |
+| Transport | SharedFd | Dedicated FD | Busy-poll |
 |---|---|---|---|
 | Native read-ring | `rdma-read` | `rdma-read-fd` | `rdma-read-busy` |
 | Native SEND/RECV | `rdma-send` | `rdma-send-fd` | `rdma-send-busy` |
@@ -159,13 +161,14 @@ Select other polling modes and transports explicitly:
 | Libfabric SEND/RECV | — | `fabric-send` | `fabric-send-busy` |
 | Libfabric credit-ring | — | `fabric-credit` | `fabric-credit-busy` |
 
-Native FD and SharedFd support all three workloads. Libfabric is echo-only;
-its shared Tokio scheduling is distinct from native SharedFd.
+All flavors support echo and TLS gRPC. HTTP/1.1 is limited to kernel TCP
+and native RDMA FD and SharedFd. Libfabric's shared Tokio scheduling is
+distinct from native SharedFd.
 Both read-ring implementations use fixed 4096-byte
 WRITEs and depth 43. Credit-ring limits differ: 4096/7 for rdma-io versus
 65536/8 for libfabric. These are end-to-end comparisons.
 
-The remote-only TCP echo flavors have additional requirements:
+The remote-only TCP flavors have additional requirements:
 
 - [DPDK](#dpdk-tcp-echo): `dpdk` and `dpdk-adaptive` require a power-of-two
   worker count. Multiple queues require NetVSC/MANA client steering on DPDK
@@ -188,7 +191,9 @@ just bench collect --flavor rdma-read-fd,fabric-read
 just bench collect --flavor rdma-read,rdma-send,rdma-credit
 just bench sweep --local --device rxe0 --flavor rdma-read,rdma-read-fd,fabric-read \
     --threads 1 --payload 64 --connections 1 --in-flight 4
-just bench sweep --workload grpc,http1 --payload 8192 --connections 1,4
+just bench sweep --workload grpc,http1 --flavor tcp,rdma-read --payload 8192 --connections 1,4
+just bench sweep --profile smoke --workload grpc \
+    --flavor tcp,rdma-read-busy,fabric-read-busy,rsocket-busy,dpdk --connections 4 --in-flight 4
 just bench sweep --threads 4 --connections 1,4,16,64 --in-flight 1,4,16
 ```
 
@@ -201,6 +206,18 @@ Explicit lists replace defaults. Without `--flavor`,
 each workload uses its supported primary flavors. HTTP/1.1 always runs at
 depth one. Explicit unsupported combinations fail before running any point.
 Override timing with `--warmup`, `--duration` and `--repeats`.
+
+`--workload grpc` runs the same unary [Greeter](crates/bench-common/proto/greeter.proto)
+over OpenSSL TLS and HTTP/2 on both endpoints. `--payload` sets the number
+of bytes in the request name; the reply prefixes it with `Hello `.
+`--in-flight` sets concurrent RPCs per connection, not the number of sockets.
+The client establishes TLS before warmup. TCP, native RDMA, rsocket and
+libfabric use Tonic channels. DPDK and XDP use the same generated Tonic
+service and client with queue-local Hyper HTTP/2 connections so sockets
+never move between workers. No kernel TCP relay is involved.
+Use `run` or `sweep` without `--rate`; `collect` and `peak` remain echo-only.
+On MANA kernels affected by [#15](https://github.com/youyuanwu/net-bench/issues/15),
+select flavors explicitly to omit XDP.
 
 For `run`, `collect` and `sweep`, `--threads` is the worker count per endpoint,
 default 1. On a DPDK server each worker owns one hardware queue and runs on
@@ -420,7 +437,10 @@ The default inventory is `build/inventory.json`. `--inventory` overrides it
 for `run`, `collect` and `sweep`. `just deploy` builds locally, installs runtime packages on
 the Ubuntu VMs with Ansible privilege escalation, copies role-specific
 binaries to `~/bin`, and sets up a self-signed test certificate. The private
-key stays on `vm1`. Use hosts compatible with the controller's binaries.
+key stays on `vm1`. `just deploy-dpdk` and `just deploy-xdp` also provision
+a separate root-owned certificate pair under `/usr/local/libexec/net-bench`
+for the privileged NIC endpoints. Only the public certificate goes to `vm2`.
+Use hosts compatible with the controller's binaries.
 Deployment does not provision VMs or configure RDMA. For libfabric, the
 per-role device flags override inventory `libfabric_device`. Otherwise the
 planner matches the server address and client route to active RDMA links.

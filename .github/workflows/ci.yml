@@ -53,7 +53,7 @@ jobs:
       - name: Clippy
         run: cargo clippy --locked --release --workspace --all-targets -- -D warnings
 
-      - name: Shared echo, DPDK virtual-ring and XDP tests
+      - name: Shared echo and gRPC, DPDK virtual-ring and XDP tests
         run: cargo test --locked --release -p bench-common -p dpdk-net-bench -p xdp-net-bench
         timeout-minutes: 3
 

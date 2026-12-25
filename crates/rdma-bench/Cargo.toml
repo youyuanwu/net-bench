@@ -25,7 +25,6 @@ http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 openssl.workspace = true
-prost.workspace = true
 rdma-io.workspace = true
 rdma-io-rsocket.workspace = true
 rdma-io-tonic.workspace = true
@@ -34,10 +33,6 @@ tokio = { workspace = true, features = ["full"] }
 tokio-openssl.workspace = true
 tokio-util.workspace = true
 tonic.workspace = true
-tonic-prost.workspace = true
 tonic-tls.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-
-[build-dependencies]
-tonic-prost-build.workspace = true

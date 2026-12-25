@@ -1,6 +1,6 @@
-use bench_common::ClientArgs;
+use bench_common::{ClientArgs, grpc};
 use clap::Parser;
-use libfabric_io_bench::{DRAIN, Options, Result, SETUP, drain, measure, run};
+use libfabric_io_bench::{DRAIN, Options, Result, SETUP, Stream, drain, measure, run};
 use std::net::SocketAddr;
 use std::num::NonZeroU64;
 use std::time::Duration;
@@ -22,6 +22,11 @@ struct Args {
     client: ClientArgs,
 }
 
+enum Workload {
+    Echo(Vec<Stream>),
+    Grpc(grpc::Channels),
+}
+
 async fn preflight(stream: &mut (impl AsyncReadExt + AsyncWriteExt + Unpin)) -> Result {
     stream.write_all(b"x").await?;
     if stream.read_u8().await? != b'x' {
@@ -35,6 +40,9 @@ fn main() -> Result {
     let opts = args.opts;
     opts.validate()?;
     let target_rps = args.client.target_rps.map(NonZeroU64::get);
+    if opts.mode == "rh2" && target_rps.is_some() {
+        return Err("gRPC does not support --target-rps".into());
+    }
     let limit = Duration::from_secs(args.warmup)
         .checked_add(Duration::from_secs(args.duration))
         .and_then(|d| d.checked_add(DRAIN))
@@ -53,20 +61,38 @@ fn main() -> Result {
             streams.push(opts.start(ep, &mut drivers)?);
         }
 
-        // Ring setup runs in the drivers. Finish it before starting the clock,
-        // even when the requested warmup is zero.
-        timeout(SETUP, async {
-            for stream in &mut streams {
-                preflight(stream).await?;
-            }
-            Result::Ok(())
-        })
-        .await??;
-        let (report, ()) = timeout(limit, async {
-            tokio::try_join!(
-                measure(streams, &opts, args.warmup, args.duration, target_rps),
-                drain(&mut drivers)
+        // Establish the full cohort before TLS: the server accepts synchronously.
+        let ready = if opts.mode == "rh2" {
+            let budget = SETUP + Duration::from_secs(opts.connections as u64);
+            Workload::Grpc(
+                timeout(budget, grpc::channels(streams, args.connect, &opts.cert)).await??,
             )
+        } else {
+            // Finish ring setup before starting the clock, even without warmup.
+            timeout(SETUP, async {
+                for stream in &mut streams {
+                    preflight(stream).await?;
+                }
+                Result::Ok(())
+            })
+            .await??;
+            Workload::Echo(streams)
+        };
+        let workload = async {
+            match ready {
+                Workload::Grpc(clients) => {
+                    let measurement = clients
+                        .measure(opts.payload, opts.in_flight, args.warmup, args.duration)
+                        .await?;
+                    Ok(opts.report(measurement))
+                }
+                Workload::Echo(streams) => {
+                    measure(streams, &opts, args.warmup, args.duration, target_rps).await
+                }
+            }
+        };
+        let (report, ()) = timeout(limit, async {
+            tokio::try_join!(workload, drain(&mut drivers))
         })
         .await??;
         report.print(args.client.report)?;

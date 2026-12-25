@@ -6,7 +6,7 @@ import json
 import nic_probe
 from model import (BenchmarkPoint, EndpointSpec, Flavor, HostFacts, Load, Nic, NicFacts,
                    Problem, Role, Settings, cpu_list)
-from .base import Backend, client_args, load_args, server_address
+from .base import Backend, client_args, load_args, server_address, tls_args
 
 
 def parse_xdp_cores(value: str | None, threads: int, flavors: list[Flavor]) -> tuple[int, ...]:
@@ -45,13 +45,15 @@ class NicBackend(Backend):
         raise NotImplementedError
 
     def endpoint(self, point: BenchmarkPoint, role: Role, address: str, *,
-                 local_device: str | None = None, cert_dir: str = "certs") -> EndpointSpec:
+                 local_device: str | None = None, cert_dir: str = "/usr/local/libexec/net-bench") -> EndpointSpec:
         server, device = point.nic("server"), point.nic(role)
         if address != server_address(server.ip):
             raise ValueError(f"{self.family.upper()} server address changed after data NIC discovery")
         if role == "client" and (device.peer != server.ip or server.peer != device.ip):
             raise ValueError(f"{self.family.upper()} client and server data routes disagree")
         handoff, args = self.device_args(point, device, address if role == "server" else device.ip)
+        if point.load.workload == "grpc":
+            args.extend(["--mode", point.mode, *tls_args(role, cert_dir)])
         if point.flavor.idle_poll_threshold is not None:
             args.extend(["--idle-poll-threshold", str(point.flavor.idle_poll_threshold)])
         if role == "client":
