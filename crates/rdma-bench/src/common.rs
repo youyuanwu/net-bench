@@ -2,7 +2,7 @@
 
 use crate::streams::{self, PollMode};
 use bench_common::{Measurement, Report};
-use rdma_io::v3::stream::DEFAULT_RING_MAX_MESSAGE_SIZE;
+use rdma_io::v3::stream::{DEFAULT_RING_CAPACITY, DEFAULT_RING_MAX_MESSAGE_SIZE};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -27,9 +27,12 @@ pub struct EndpointArgs {
     pub payload: usize,
     #[arg(long, default_value_t = DEFAULT_RING_MAX_MESSAGE_SIZE)]
     ring_max_msg: usize,
-    /// Read-ring pipeline (43) or credit-ring window (7).
+    /// Read-ring pipeline (43) or credit-ring window (32).
     #[arg(long, default_value_t = 0)]
     ring_queue_depth: usize,
+    /// Require the native ring capacity expected by the controller.
+    #[arg(long)]
+    ring_capacity: Option<usize>,
     #[arg(long, default_value = "build/certs/cert.pem")]
     pub cert: PathBuf,
     #[arg(long, default_value = "build/certs/key.pem")]
@@ -41,6 +44,15 @@ impl EndpointArgs {
         &self,
         threads: usize,
     ) -> Result<tokio::runtime::Runtime, Box<dyn std::error::Error>> {
+        if let Some(capacity) = self.ring_capacity
+            && (!matches!(self.transport.as_str(), "read-ring" | "credit-ring")
+                || capacity != DEFAULT_RING_CAPACITY)
+        {
+            return Err(format!(
+                "--ring-capacity requires a {DEFAULT_RING_CAPACITY}-byte native ring"
+            )
+            .into());
+        }
         streams::validate(
             &self.mode,
             &self.transport,

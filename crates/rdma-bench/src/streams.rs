@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use rdma_io::v3::stream::{
-    CreditRingConfig, CreditRingStream, ReadRingConfig, ReadRingStream, SendRecvConfig,
-    SendRecvStream, StreamAbort, StreamRole,
+    CreditRingConfig, CreditRingStream, DEFAULT_RING_MAX_MESSAGE_SIZE, ReadRingConfig,
+    ReadRingStream, SendRecvConfig, SendRecvStream, StreamAbort, StreamRole,
 };
 use rdma_io::v3::{CompletionMode, DriverHandle, QueueDepths, RdmaDriver, TokioReactor};
 use rdma_io_rsocket::{RSocketDriver, RSocketDriverMode, RSocketHandle};
@@ -24,9 +24,6 @@ use crate::common::{ClientOpts, ServerOpts};
 use crate::{echo, grpc, h1};
 
 type BenchResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
-const READ_DEPTH: usize = 43;
-const CREDIT_WINDOW: usize = 7;
-const RING_MESSAGE_SIZE: usize = 4096;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum, serde::Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -50,7 +47,7 @@ pub fn validate(
             return Err("rsocket requires --mode stream-echo or rh2".into());
         }
         completion.unwrap_or_default().rsocket_mode()?;
-        if queue != 0 || size != RING_MESSAGE_SIZE {
+        if queue != 0 || size != DEFAULT_RING_MAX_MESSAGE_SIZE {
             return Err("rsocket does not use ring settings".into());
         }
         return Ok(());
@@ -73,16 +70,16 @@ pub fn validate(
     if !matches!(transport, "send-recv" | "read-ring" | "credit-ring") {
         return Err("v3 streams require an RDMA transport".into());
     }
-    if transport != "send-recv" && size != RING_MESSAGE_SIZE {
+    if transport != "send-recv" && size != DEFAULT_RING_MAX_MESSAGE_SIZE {
         return Err("v3 rings require --ring-max-msg 4096".into());
     }
     let expected = match transport {
-        "read-ring" => READ_DEPTH,
-        "credit-ring" => CREDIT_WINDOW,
+        "read-ring" => ReadRingConfig::default().send_pipeline,
+        "credit-ring" => CreditRingConfig::default().send_window,
         _ => 0,
     };
     if queue != 0 && queue != expected {
-        return Err("read-ring uses depth 43 and credit-ring uses depth 7".into());
+        return Err(format!("{transport} requires --ring-queue-depth {expected}").into());
     }
     Ok(())
 }
@@ -102,24 +99,6 @@ fn send_recv_config(mode: &str, depth: usize, payload: usize) -> rdma_io::Result
         config.recv.buffer_size = size;
     }
     Ok(config)
-}
-
-fn read_config() -> ReadRingConfig {
-    ReadRingConfig {
-        max_message_size: RING_MESSAGE_SIZE,
-        send_pipeline: READ_DEPTH,
-        recv_pipeline: READ_DEPTH,
-        ..Default::default()
-    }
-}
-
-fn credit_config() -> CreditRingConfig {
-    CreditRingConfig {
-        max_message_size: RING_MESSAGE_SIZE,
-        send_window: CREDIT_WINDOW,
-        recv_window: CREDIT_WINDOW,
-        ..Default::default()
-    }
 }
 
 impl PollMode {
@@ -153,11 +132,11 @@ impl PollMode {
                 (slots.send as usize, slots.recv as usize)
             }
             "read-ring" => {
-                let pipeline = READ_DEPTH;
-                (pipeline + 1, pipeline + 2)
+                let ring = ReadRingConfig::default();
+                (ring.send_pipeline + 1, ring.recv_pipeline + 2)
             }
             "credit-ring" => {
-                let qp = credit_config().queue_depths()?;
+                let qp = CreditRingConfig::default().queue_depths()?;
                 (qp.send as usize, qp.recv as usize)
             }
             _ => return Err(format!("unsupported v3 transport: {transport}").into()),
@@ -538,7 +517,7 @@ pub async fn run_stream_client(opts: &ClientOpts, mode: &str, transport: &str) -
                     client(open, opts, mode, transport, &supervisor).await
                 }
                 "read-ring" => {
-                    let config = read_config();
+                    let config = ReadRingConfig::default();
                     let open = move |addr| {
                         let driver = handle.clone();
                         let protocols = protocols.clone();
@@ -552,7 +531,7 @@ pub async fn run_stream_client(opts: &ClientOpts, mode: &str, transport: &str) -
                     client(open, opts, mode, transport, &supervisor).await
                 }
                 "credit-ring" => {
-                    let config = credit_config();
+                    let config = CreditRingConfig::default();
                     let open = move |addr| {
                         let driver = handle.clone();
                         let protocols = protocols.clone();
@@ -718,7 +697,7 @@ pub async fn run_stream_server(
                     serve(streams, opts, mode, shutdown, &supervisor).await
                 }
                 "read-ring" => {
-                    let config = read_config();
+                    let config = ReadRingConfig::default();
                     let streams = RdmaIncoming::fail_fast(move || {
                         let l = listener.clone();
                         let protocols = protocols.clone();
@@ -731,7 +710,7 @@ pub async fn run_stream_server(
                     serve(streams, opts, mode, shutdown, &supervisor).await
                 }
                 "credit-ring" => {
-                    let config = credit_config();
+                    let config = CreditRingConfig::default();
                     let streams = RdmaIncoming::fail_fast(move || {
                         let l = listener.clone();
                         let protocols = protocols.clone();
@@ -820,8 +799,8 @@ mod tests {
             (StreamRole::Acceptor, "send-recv", 8, 36, 72),
             (StreamRole::Connector, "read-ring", 1, 176, 180),
             (StreamRole::Acceptor, "read-ring", 32, 176, 180),
-            (StreamRole::Connector, "credit-ring", 1, 64, 68),
-            (StreamRole::Acceptor, "credit-ring", 32, 64, 68),
+            (StreamRole::Connector, "credit-ring", 1, 132, 268),
+            (StreamRole::Acceptor, "credit-ring", 32, 132, 268),
         ] {
             assert_eq!(
                 PollMode::SharedFd
@@ -952,7 +931,7 @@ mod tests {
     #[test]
     fn reject_invalid_v3_ring_settings_before_listening() {
         let check = |transport, size, queue| validate("rh2", transport, size, queue, None);
-        for (transport, depth) in [("read-ring", 43), ("credit-ring", 7)] {
+        for (transport, depth) in [("read-ring", 43), ("credit-ring", 32)] {
             assert!(check(transport, 8192, depth).is_err());
             assert!(check(transport, 4096, 16).is_err());
             check(transport, 4096, 0).unwrap();
