@@ -2,6 +2,7 @@
 
 | Date (UTC) | Report | Samples |
 |---|---|---:|
+| 2026-12-26 | [Rsocket and native RDMA read rings](ring-posting.md) | Matched study: 135 echo and 30 TLS gRPC measurements, 18 sustained echo confirmations and ten response-checked smokes. [Supporting experiments](ring-posting.md#what-the-controlled-experiments-established) reported separately. |
 | 2026-12-25 | [Peak gRPC payload bandwidth: 64 KiB](grpc-peak-bandwidth.md) | 310 accepted in seven completed searches |
 | 2026-12-25 | [Peak gRPC throughput: 64 B](grpc-peak-throughput.md) | 325 accepted in seven completed searches |
 | 2026-12-25 | [Client CPU efficiency: fixed-rate unary gRPC over TLS](grpc-efficiency.md) | 72/72 matched |
@@ -72,7 +73,10 @@ control writes.
 
 ## Measured software
 
-All studies used the same hosts and RDMA runtime libraries. The gRPC
+All studies used the same hosts and RDMA runtime libraries. The
+[native ring experiments](ring-posting.md) used newer endpoints and
+record their revisions and hashes separately. The tables below describe
+the December 24-25 studies. The gRPC
 latency study used release builds of all three endpoint pairs from the
 sources committed in `65504e8`. The gRPC efficiency study kept those
 servers and updated only the three clients for pacing. Both gRPC peak
