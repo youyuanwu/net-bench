@@ -121,6 +121,7 @@ class BenchmarkPoint:
     server: Nic | str | None = None
     client: Nic | str | None = None
     mana: ManaFix | None = None
+    ring_capacity: int = 0
 
     def nic(self, role: Role) -> Nic:
         binding = self.server if role == "server" else self.client
@@ -138,6 +139,8 @@ class BenchmarkPoint:
             del data["case"]
         if self.ring_queue_depth:
             data.update(ring_max_msg=self.ring_max_msg, ring_queue_depth=self.ring_queue_depth)
+        if self.ring_capacity:
+            data["ring_capacity"] = self.ring_capacity
         if f.completion:
             data["poll_mode" if f.transport == "tcp" else "completion_mode"] = f.completion
         if f.idle_poll_threshold is not None:

@@ -164,9 +164,17 @@ Select other polling modes and transports explicitly:
 All flavors support echo and TLS gRPC. HTTP/1.1 is limited to kernel TCP
 and native RDMA FD and SharedFd. Libfabric's shared Tokio scheduling is
 distinct from native SharedFd.
-Both read-ring implementations use fixed 4096-byte
-WRITEs and depth 43. Credit-ring limits differ: 4096/7 for rdma-io versus
-65536/8 for libfabric. These are end-to-end comparisons.
+Both read-ring implementations use a 4096-byte WRITE limit and depth 43.
+Native read-ring and credit-ring each use 128 KiB of receive space and
+128 KiB of send storage per connection, matching rsocket's default payload
+buffers. Native credit-ring uses 32 credits of up to 4096 bytes each;
+libfabric retains its 65536-byte limit and eight credits.
+These are end-to-end comparisons, not wire-compatible transports.
+
+**Upgrade both native endpoints together.** The larger rings require new
+setup tags and doorbells. Rebuild and redeploy before running remote
+native ring benchmarks. The controller passes `--ring-capacity 131072`
+to both endpoints and records `ring_capacity` in the archive.
 
 The remote-only TCP flavors have additional requirements:
 
@@ -404,7 +412,9 @@ Native dedicated FD uses one CQ pair per connection. Shared FD and busy
 polling reserve the aggregate depth in one pair; busy polling is also
 capped at 1,024 entries per direction. For example, the read-ring receive
 depth is 43 + 2, so 64 shared connections need 2,880 entries, exceeding a
-device limit of 2,048. Memory checks use lower bounds for persistent buffers,
+device limit of 2,048. Native credit-ring reserves 33 send and 67 receive
+entries per connection, so a 1,024-entry busy-poll CQ fits 15 connections.
+Memory checks use lower bounds for persistent buffers,
 not a prediction of provider overhead or currently free resources.
 With local registration, a libfabric read-ring connection needs at least
 48 regions: two published regions, 44 notification receives, a READ sample

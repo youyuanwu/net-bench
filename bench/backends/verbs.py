@@ -15,11 +15,14 @@ FRAME = 65536
 
 class Verbs(Backend):
     uses_rdma = True
-    credit_limits = (4096, 7)
+    credit_limits = (4096, 32)
+    ring_capacity = 0
 
     def plan(self, flavor: Flavor, load: Load, settings: Settings) -> BenchmarkPoint:
         sizes = {"send-recv": (0, 0), "rsocket": (0, 0), "read-ring": (4096, 43), "credit-ring": self.credit_limits}
-        return BenchmarkPoint(load, flavor, STREAM_MODES[load.workload], *sizes[flavor.transport])
+        size, queue = sizes[flavor.transport]
+        return BenchmarkPoint(load, flavor, STREAM_MODES[load.workload], size, queue,
+                              ring_capacity=self.ring_capacity if queue else 0)
 
     def device(self, point: BenchmarkPoint, host: HostFacts, role: Role, local: bool) -> str | None:
         return host.device
@@ -83,6 +86,7 @@ def read_limits(caps: DeviceLimits, checks, role: Role, transport: str):
 
 class Rdma(Verbs):
     family = "rdma"
+    ring_capacity = 128 * 1024
 
     def supports(self, flavor: Flavor, workload: str) -> bool:
         return super().supports(flavor, workload) or (workload == "http1" and flavor.completion != "busy-poll")
@@ -99,9 +103,9 @@ class Rdma(Verbs):
             read_limits(caps, checks, role, transport)
             queue = point.ring_queue_depth
             if transport == "read-ring":
-                depth, regions = queue + 2, [FRAME, FRAME]
+                depth, regions = queue + 2, [point.ring_capacity, point.ring_capacity]
             else:
-                depth, regions = max(16, 2 * queue + 3), [FRAME, queue * point.ring_max_msg]
+                depth, regions = max(16, 2 * queue + 3), [point.ring_capacity, queue * point.ring_max_msg]
         mode = point.flavor.completion
         shared = mode in ("shared-fd", "busy-poll")
         cq_limit = min(caps.max_cqe, 1024) if mode == "busy-poll" else caps.max_cqe

@@ -39,7 +39,7 @@ class FlavorTests(unittest.TestCase):
             flavor="rdma-read", workload="echo", backend="rdma", transport="read-ring", threading="shared",
             mode="stream-echo", threads=1, payload=64, connections=1, in_flight=64,
             warmup=0, duration=3, target_rps=100, completion_mode="shared-fd", api_version="v3",
-            ring_max_msg=4096, ring_queue_depth=43))
+            ring_max_msg=4096, ring_queue_depth=43, ring_capacity=131072))
 
     def test_collect_matches_named_echo_cases_across_flavors(self):
         regular = ("tcp", "rdma-read", "fabric-read", "rsocket", "dpdk-adaptive", "xdp-adaptive")
@@ -128,12 +128,12 @@ class FlavorTests(unittest.TestCase):
                          "--connections", "4,4")
         shared, credit = points
         self.assertEqual(shared.flavor.threading, "shared")
-        self.assertEqual(credit.ring_queue_depth, 7)
+        self.assertEqual(credit.ring_queue_depth, 32)
 
     def test_stream_matrix_maps_to_explicit_completion_and_fixed_ring_sizes(self):
         for backend, modes in (("rdma", {"": "shared-fd", "-fd": "fd", "-busy": "busy-poll"}),
                                ("fabric", {"": "fd", "-busy": "busy-poll"})):
-            credit = (4096, 7) if backend == "rdma" else (65536, 8)
+            credit = (4096, 32) if backend == "rdma" else (65536, 8)
             for suffix, transport, ring in (("-read", "read-ring", (4096, 43)), ("-send", "send-recv", None),
                                              ("-credit", "credit-ring", credit)):
                 for mode, completion in modes.items():
@@ -146,6 +146,7 @@ class FlavorTests(unittest.TestCase):
                         self.assertEqual(flags["--transport"], transport)
                         self.assertEqual(flags["--completion-mode"], completion)
                         self.assertNotIn("--threading", flags)
+                        self.assertEqual(flags.get("--ring-capacity"), "131072" if backend == "rdma" and ring else None)
                         self.assertEqual((flags.get("--ring-max-msg"), flags.get("--ring-queue-depth")),
                                          tuple(map(str, ring)) if ring else (None, None))
 
@@ -677,6 +678,20 @@ class PreflightTests(unittest.TestCase):
                           ("rdma-read", 46), ("rdma-read-busy", 46)])
         self.assertEqual(len(allowed), 8)
         self.assertIn("need 2070, limit 2048", excluded[2].reason)
+
+    def test_native_ring_memory_and_credit_cq_boundaries(self):
+        _, rings = plan("--profile", "smoke", "--flavor", "rdma-read,rdma-credit")
+        client = self.hosts["vm2"]["limits"]
+        client["memlock_bytes"] = 256 * 1024
+        self.assertEqual(len(preflight.partition(rings, self.hosts, False)[0]), 2)
+        client["memlock_bytes"] -= 1
+        self.assertEqual([e.kind for e in preflight.partition(rings, self.hosts, False)[1]],
+                         ["capacity", "capacity"])
+        client["memlock_bytes"] = -1
+        _, credit = plan("--profile", "smoke", "--flavor", "rdma-credit-busy", "--connections", "15,16")
+        allowed, (excluded,) = preflight.partition(credit, self.hosts, False)
+        self.assertEqual(allowed[0].load.connections, 15)
+        self.assertIn("need 1072, limit 1024", excluded.reason)
 
     def test_libfabric_read_ring_counts_registered_notification_sample_and_write_slots(self):
         info = dict(tx=128, rx=128, threading="FI_THREAD_SAFE", max_msg_size=65536, cq_data_size=4,
