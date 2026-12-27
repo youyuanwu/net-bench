@@ -8,8 +8,8 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use rdma_io::v3::stream::{
     CreditRingConfig, CreditRingStream, DEFAULT_RING_MAX_MESSAGE_SIZE, ReadRingConfig,
-    ReadRingStream, RrsocketConfig, RrsocketStream, SendRecvConfig, SendRecvStream, StreamAbort,
-    StreamRole,
+    ReadRingStream, RrsocketConfig, RrsocketDriver, RrsocketStream, SendRecvConfig, SendRecvStream,
+    StreamAbort, StreamRole,
 };
 use rdma_io::v3::{CompletionMode, DriverHandle, QueueDepths, RdmaDriver, TokioReactor};
 use rdma_io_rsocket::{RSocketDriver, RSocketDriverMode, RSocketHandle};
@@ -171,6 +171,25 @@ impl PollMode {
 
 const GRACE: Duration = Duration::from_secs(4);
 
+async fn drain_rrsocket(
+    progress: impl Future<Output = rdma_io::Result<()>>,
+    released: impl Future<Output = std::time::Instant>,
+) -> rdma_io::Result<()> {
+    tokio::pin!(progress);
+    let deadline = tokio::select! {
+        biased;
+        at = released => Instant::from_std(at) + GRACE,
+        result = &mut progress => return result,
+    };
+    // timeout_at polls progress first. Never accept late success, but keep
+    // a concrete transport error. Dropping an unfinished driver aborts its QP.
+    match timeout_at(deadline, &mut progress).await {
+        Ok(Err(error)) => Err(error),
+        Ok(Ok(())) if Instant::now() < deadline => Ok(()),
+        _ => Err(rdma_io::Error::Timeout("rrsocket gRPC drain after release")),
+    }
+}
+
 pub(crate) struct Protocols {
     limit: usize,
     failed: CancellationToken,
@@ -226,6 +245,22 @@ impl Protocols {
                     .expect("supervisor owns the deadline");
             }
         }
+    }
+
+    fn drive_rrsocket(
+        &self,
+        target: StreamAbort,
+        connection: RrsocketDriver,
+        drain: bool,
+    ) -> rdma_io::Result<()> {
+        if !drain {
+            return self.drive(target, connection);
+        }
+        let released = connection.released();
+        self.drive(
+            target,
+            drain_rrsocket(connection.drain_on_release(true), released),
+        )
     }
 
     fn drive(
@@ -567,8 +602,7 @@ pub async fn run_stream_client(opts: &ClientOpts, mode: &str, transport: &str) -
                         async move {
                             let (stream, connection) =
                                 RrsocketStream::connect(&driver, addr, config).await?;
-                            protocols
-                                .drive(stream.abort_handle(), connection.drain_on_release(drain))?;
+                            protocols.drive_rrsocket(stream.abort_handle(), connection, drain)?;
                             Ok(stream)
                         }
                     };
@@ -760,8 +794,7 @@ pub async fn run_stream_server(
                         let protocols = protocols.clone();
                         async move {
                             let (stream, connection) = RrsocketStream::accept(&l, config).await?;
-                            protocols
-                                .drive(stream.abort_handle(), connection.drain_on_release(drain))?;
+                            protocols.drive_rrsocket(stream.abort_handle(), connection, drain)?;
                             Ok(stream)
                         }
                     });
@@ -894,6 +927,49 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), expired)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn stalled_rrsocket_drain_fails_supervision_from_the_release_timestamp() {
+        let protocols = Protocols::new(1);
+        let dropped = CancellationToken::new();
+        let guard = dropped.clone().drop_guard();
+        let stalled = async move {
+            let _guard = guard;
+            std::future::pending().await
+        };
+        let released = std::time::Instant::now() - GRACE;
+        protocols
+            .spawn(drain_rrsocket(stalled, async move { released }))
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), protocols.failed.cancelled())
+            .await
+            .unwrap();
+        assert!(dropped.is_cancelled());
+        assert!(protocols.deadline.borrow().is_none());
+        let error = Protocols::finish(&mut protocols.stop()).await.unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<rdma_io::Error>(),
+            Some(rdma_io::Error::Timeout(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn rrsocket_drain_accepts_only_timely_success_and_preserves_errors() {
+        use std::future::{pending, ready};
+
+        drain_rrsocket(ready(Ok(())), pending()).await.unwrap();
+        let now = std::time::Instant::now();
+        drain_rrsocket(ready(Ok(())), ready(now)).await.unwrap();
+        assert!(matches!(
+            drain_rrsocket(ready(Ok(())), ready(now - GRACE)).await,
+            Err(rdma_io::Error::Timeout(_))
+        ));
+        let fault = rdma_io::Error::ConnectionFault("failed close");
+        assert!(matches!(
+            drain_rrsocket(ready(Err(fault)), ready(now - GRACE)).await,
+            Err(rdma_io::Error::ConnectionFault("failed close"))
+        ));
     }
 
     #[tokio::test]

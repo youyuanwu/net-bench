@@ -244,8 +244,11 @@ service and client with queue-local Hyper HTTP/2 connections so sockets
 never move between workers. No kernel TCP relay is involved.
 For native `rrsocket` gRPC, both connection drivers
 [drain after Tonic releases the stream](rdma-io/docs/design/rdma-io-v3/rrsocket.md#grpc-connection-release)
-under the benchmark shutdown deadline. This avoids a competing DISCONNECT
-after write shutdown. Per-connection TLS shutdown remains unobserved.
+to avoid a competing DISCONNECT after write shutdown. Each connection has
+four seconds from release to retire, even while the server is still accepting
+connections. A timeout aborts the connection and fails the run. This does not
+extend the benchmark shutdown deadline. Per-connection TLS shutdown remains
+unobserved.
 
 Use `run` or `sweep` with an optional [fixed rate](#fixed-rates-and-loaded-latency);
 use `peak --workload grpc` for unpaced peak discovery. `collect` remains echo-only.
