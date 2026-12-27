@@ -2,6 +2,7 @@
 
 | Date (UTC) | Report | Samples |
 |---|---|---:|
+| 2026-12-27 | [rrsocket busy polling](ring-posting.md#rrsocket-busy-polling) | 64 timed echo runs and four separate profiling runs |
 | 2026-12-27 | [Two-region credit ring experiment](ring-posting.md#two-region-credit-ring) | 87 echo measurements and nine patterned smokes |
 | 2026-12-27 | [Send depth and receive coverage](ring-posting.md#send-depth-and-receive-coverage) | 107 instrumented echo measurements, 26 confirmations and 12 response-checked smokes |
 | 2026-12-26 | [Rsocket and native RDMA read rings](ring-posting.md) | Matched study: 135 echo and 30 TLS gRPC measurements, 18 sustained echo confirmations and ten response-checked smokes. [Supporting experiments](ring-posting.md#what-the-controlled-experiments-established) reported separately. |

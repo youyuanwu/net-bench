@@ -1,6 +1,6 @@
 # Rsocket and native RDMA rings on Azure MANA
 
-2026-12-26 to 27 UTC | [Test environment](README.md#test-environment) | [Read rings](#rsocket-versus-native-read-rings) | [Pipelines](#send-depth-and-receive-coverage) | [Credit rings](#two-region-credit-ring) | [Open questions](#open-questions)
+2026-12-26 to 27 UTC | [Test environment](README.md#test-environment) | [Read rings](#rsocket-versus-native-read-rings) | [Pipelines](#send-depth-and-receive-coverage) | [Credit rings](#two-region-credit-ring) | [rrsocket](#rrsocket-busy-polling) | [Open questions](#open-questions)
 
 ## Consistent findings
 
@@ -374,6 +374,50 @@ It does not implement rsocket's adaptive transfer sizing or wire format.
   at least two WRITEs and credits. A larger window reduced the penalty
   but did not eliminate it. These measurements do not isolate the
   individual contributions of storage, credit batching and region reuse.
+
+## rrsocket busy polling
+
+**Keep one CQ sweep per driver turn.** Neither experiment consistently
+improved both payload sizes. These tests used native Rust `rrsocket-busy`
+at both ends, not the librdmacm `rsocket` reference or the custom rings.
+The baseline was net-bench `a799fe5` with rdma-io `761cc92` and FIFO
+send-buffer leases. Each probe changed only the native driver:
+
+- **Wake flag:** Recheck setup, device and CM readiness on notification
+  rather than on every busy turn. Still sweep the CQs every turn.
+- **Four sweeps:** Keep the original readiness checks. After an empty
+  receive/send CQ sweep, retry up to three times within the same turn.
+  Yield after the first nonempty sweep.
+
+Each experiment alternated the baseline and probe order across four pairs
+per load. Two connections, one second warmup, three seconds measured,
+one or two Tokio workers per endpoint. Changes compare medians against
+each experiment's own baseline. Lower client CPU per echo and p99 are
+better. Wins count pairs with higher probe throughput.
+
+| Probe | Bytes / depth | Workers | Echoes/s, baseline to probe | Rate change | CPU/echo change | p99 change | Wins |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Wake flag | 64 / 256 | 1 | 1,230,821 to 1,206,429 | -2.0% | +2.1% | -2.9% | 1/4 |
+| Wake flag | 64 / 256 | 2 | 1,272,464 to 1,294,101 | +1.7% | -0.9% | -2.6% | 3/4 |
+| Wake flag | 65536 / 4 | 1 | 9,542 to 9,150 | -4.1% | +4.3% | +7.6% | 2/4 |
+| Wake flag | 65536 / 4 | 2 | 9,242 to 8,667 | -6.2% | +10.1% | +0.8% | 1/4 |
+| Four sweeps | 64 / 256 | 1 | 1,231,979 to 1,242,238 | +0.8% | -0.8% | -12.0% | 3/4 |
+| Four sweeps | 64 / 256 | 2 | 1,313,663 to 1,265,783 | -3.6% | +1.0% | +4.9% | 1/4 |
+| Four sweeps | 65536 / 4 | 1 | 8,476 to 9,631 | +13.6% | -11.8% | -4.7% | 3/4 |
+| Four sweeps | 65536 / 4 | 2 | 8,896 to 9,289 | +4.4% | -14.9% | -4.3% | 4/4 |
+
+Four separate two-worker runs sampled both endpoints with `perf` at
+997 Hz (`cpu-clock:u`). At 64 KiB, Tokio readiness polling accounted for
+10.9% of client and 15.4% of server baseline samples. Neither profile
+showed samples there with the wake flag, but the client still used
+more CPU per echo in all four unprofiled pairs. Removing a hot function
+from a busy loop did not reduce its overall cost.
+
+Four sweeps reduced two-worker client CPU at 64 KiB from 216 to 184 us
+per echo, but raised two-worker 64-byte p99 from 412 to 432 us. Four
+short pairs per load on one VM pair do not justify changing the shared
+driver default for all transports. The 64 timed runs completed 121,743,723
+echoes without reported errors. Neither probe was retained.
 
 ## Open questions
 
