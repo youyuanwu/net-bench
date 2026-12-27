@@ -263,7 +263,7 @@ where
     let mut tasks = tokio::task::JoinSet::new();
     let depth = opts.in_flight;
     let rate = per_conn_rate(opts.target_rps, opts.connections);
-    let wait_for_eof = transport == "rrsocket";
+    let wait_for_eof = matches!(transport, "rrsocket" | "rsocket");
     for mut stream in streams {
         let payload = payload.clone();
         tasks.spawn(async move {
