@@ -8,7 +8,8 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use rdma_io::v3::stream::{
     CreditRingConfig, CreditRingStream, DEFAULT_RING_MAX_MESSAGE_SIZE, ReadRingConfig,
-    ReadRingStream, SendRecvConfig, SendRecvStream, StreamAbort, StreamRole,
+    ReadRingStream, RrsocketConfig, RrsocketStream, SendRecvConfig, SendRecvStream, StreamAbort,
+    StreamRole,
 };
 use rdma_io::v3::{CompletionMode, DriverHandle, QueueDepths, RdmaDriver, TokioReactor};
 use rdma_io_rsocket::{RSocketDriver, RSocketDriverMode, RSocketHandle};
@@ -59,11 +60,20 @@ pub fn validate(
         return Err("busy-poll requires --mode stream-echo or rh2".into());
     }
     if !matches!(mode, "rh1" | "rh2" | "stream-echo") {
+        if transport == "rrsocket" {
+            return Err("rrsocket requires --mode stream-echo, rh1 or rh2".into());
+        }
         if mode == "echo" && transport != "tcp" {
             return Err("raw RDMA echo was retired; use --mode stream-echo".into());
         }
         if completion.is_some() {
             return Err("--completion-mode requires rh1, rh2 or stream-echo".into());
+        }
+        return Ok(());
+    }
+    if transport == "rrsocket" {
+        if queue != 0 || size != DEFAULT_RING_MAX_MESSAGE_SIZE {
+            return Err("rrsocket does not use fixed ring message or queue settings".into());
         }
         return Ok(());
     }
@@ -137,6 +147,10 @@ impl PollMode {
             }
             "credit-ring" => {
                 let qp = CreditRingConfig::default().queue_depths()?;
+                (qp.send as usize, qp.recv as usize)
+            }
+            "rrsocket" => {
+                let qp = RrsocketConfig::default().queue_depths()?;
                 (qp.send as usize, qp.recv as usize)
             }
             _ => return Err(format!("unsupported v3 transport: {transport}").into()),
@@ -544,6 +558,20 @@ pub async fn run_stream_client(opts: &ClientOpts, mode: &str, transport: &str) -
                     };
                     client(open, opts, mode, transport, &supervisor).await
                 }
+                "rrsocket" => {
+                    let config = RrsocketConfig::default();
+                    let open = move |addr| {
+                        let driver = handle.clone();
+                        let protocols = protocols.clone();
+                        async move {
+                            let (stream, connection) =
+                                RrsocketStream::connect(&driver, addr, config).await?;
+                            protocols.drive(stream.abort_handle(), connection)?;
+                            Ok(stream)
+                        }
+                    };
+                    client(open, opts, mode, transport, &supervisor).await
+                }
                 _ => Err(format!("unsupported v3 transport: {transport}").into()),
             }
         },
@@ -722,6 +750,19 @@ pub async fn run_stream_server(
                     });
                     serve(streams, opts, mode, shutdown, &supervisor).await
                 }
+                "rrsocket" => {
+                    let config = RrsocketConfig::default();
+                    let streams = RdmaIncoming::fail_fast(move || {
+                        let l = listener.clone();
+                        let protocols = protocols.clone();
+                        async move {
+                            let (stream, connection) = RrsocketStream::accept(&l, config).await?;
+                            protocols.drive(stream.abort_handle(), connection)?;
+                            Ok(stream)
+                        }
+                    });
+                    serve(streams, opts, mode, shutdown, &supervisor).await
+                }
                 _ => Err(format!("unsupported v3 transport: {transport}").into()),
             }
         },
@@ -767,7 +808,13 @@ mod tests {
     #[test]
     fn busy_poll_supports_echo_and_grpc_only() {
         use PollMode::*;
-        for transport in ["send-recv", "read-ring", "credit-ring", "rsocket"] {
+        for transport in [
+            "send-recv",
+            "read-ring",
+            "credit-ring",
+            "rrsocket",
+            "rsocket",
+        ] {
             validate("stream-echo", transport, 4096, 0, Some(BusyPoll)).unwrap();
             validate("rh2", transport, 4096, 0, Some(BusyPoll)).unwrap();
             assert!(validate("rh1", transport, 4096, 0, Some(BusyPoll)).is_err());
@@ -801,6 +848,8 @@ mod tests {
             (StreamRole::Acceptor, "read-ring", 32, 176, 180),
             (StreamRole::Connector, "credit-ring", 1, 132, 268),
             (StreamRole::Acceptor, "credit-ring", 32, 132, 268),
+            (StreamRole::Connector, "rrsocket", 1, 1536, 1552),
+            (StreamRole::Acceptor, "rrsocket", 256, 1536, 1552),
         ] {
             assert_eq!(
                 PollMode::SharedFd

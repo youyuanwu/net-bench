@@ -2,7 +2,7 @@
 
 use crate::streams::{self, PollMode};
 use bench_common::{Measurement, Report};
-use rdma_io::v3::stream::{DEFAULT_RING_CAPACITY, DEFAULT_RING_MAX_MESSAGE_SIZE};
+use rdma_io::v3::stream::{DEFAULT_RING_CAPACITY, DEFAULT_RING_MAX_MESSAGE_SIZE, RrsocketConfig};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -16,7 +16,7 @@ pub struct EndpointArgs {
     /// V3: shared-fd (default), fd or busy-poll. Rsocket: blocking (default) or busy-poll.
     #[arg(long, value_enum, default_value_if("transport", "rsocket", "blocking"))]
     pub completion_mode: Option<PollMode>,
-    #[arg(long, default_value = "send-recv", value_parser = ["tcp", "send-recv", "read-ring", "credit-ring", "rsocket"])]
+    #[arg(long, default_value = "send-recv", value_parser = ["tcp", "send-recv", "read-ring", "credit-ring", "rrsocket", "rsocket"])]
     pub transport: String,
     #[arg(long, default_value_t = 2)]
     pub connections: usize,
@@ -33,6 +33,12 @@ pub struct EndpointArgs {
     /// Require the native ring capacity expected by the controller.
     #[arg(long)]
     ring_capacity: Option<usize>,
+    /// Require the rrsocket SQ depth expected by the controller.
+    #[arg(long)]
+    rrsocket_send_depth: Option<u16>,
+    /// Require the advertised rrsocket DATA window, excluding control slots.
+    #[arg(long)]
+    rrsocket_recv_window: Option<u16>,
     #[arg(long, default_value = "build/certs/cert.pem")]
     pub cert: PathBuf,
     #[arg(long, default_value = "build/certs/key.pem")]
@@ -44,7 +50,23 @@ impl EndpointArgs {
         &self,
         threads: usize,
     ) -> Result<tokio::runtime::Runtime, Box<dyn std::error::Error>> {
-        if let Some(capacity) = self.ring_capacity
+        if self.transport == "rrsocket" {
+            let config = RrsocketConfig::default();
+            if self
+                .ring_capacity
+                .is_some_and(|n| n != config.send_capacity || n != config.receive_capacity)
+                || self
+                    .rrsocket_send_depth
+                    .is_some_and(|n| n != config.send_depth)
+                || self
+                    .rrsocket_recv_window
+                    .is_some_and(|n| n != config.recv_window)
+            {
+                return Err(format!("rrsocket requires the native defaults: {config:?}").into());
+            }
+        } else if self.rrsocket_send_depth.is_some() || self.rrsocket_recv_window.is_some() {
+            return Err("rrsocket queue settings require --transport rrsocket".into());
+        } else if let Some(capacity) = self.ring_capacity
             && (!matches!(self.transport.as_str(), "read-ring" | "credit-ring")
                 || capacity != DEFAULT_RING_CAPACITY)
         {
