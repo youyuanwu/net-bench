@@ -2,6 +2,8 @@
 
 | Date (UTC) | Report | Samples |
 |---|---|---:|
+| 2026-12-27 | [Two-region credit ring experiment](ring-posting.md#two-region-credit-ring) | 87 echo measurements and nine patterned smokes |
+| 2026-12-27 | [Send depth and receive coverage](ring-posting.md#send-depth-and-receive-coverage) | 107 instrumented echo measurements, 26 confirmations and 12 response-checked smokes |
 | 2026-12-26 | [Rsocket and native RDMA read rings](ring-posting.md) | Matched study: 135 echo and 30 TLS gRPC measurements, 18 sustained echo confirmations and ten response-checked smokes. [Supporting experiments](ring-posting.md#what-the-controlled-experiments-established) reported separately. |
 | 2026-12-25 | [Peak gRPC payload bandwidth: 64 KiB](grpc-peak-bandwidth.md) | 310 accepted in seven completed searches |
 | 2026-12-25 | [Peak gRPC throughput: 64 B](grpc-peak-throughput.md) | 325 accepted in seven completed searches |

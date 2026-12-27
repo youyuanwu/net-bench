@@ -1,6 +1,6 @@
-# Rsocket and native RDMA read rings on Azure MANA
+# Rsocket and native RDMA rings on Azure MANA
 
-2026-12-26 UTC | [Test environment](README.md#test-environment) | [Matched results](#rsocket-versus-native-read-rings) | [Open questions](#open-questions)
+2026-12-26 to 27 UTC | [Test environment](README.md#test-environment) | [Read rings](#rsocket-versus-native-read-rings) | [Pipelines](#send-depth-and-receive-coverage) | [Credit rings](#two-region-credit-ring) | [Open questions](#open-questions)
 
 ## Consistent findings
 
@@ -12,6 +12,9 @@ second without addressing the first.
   and depth 256, rsocket completed 3.88 million echoes/s versus 0.78 million
   for the default read ring. The native client kept about 42 requests
   outstanding per connection, even when the application allowed 256.
+  [Increasing the send pipeline](#send-depth-and-receive-coverage)
+  closed most of the gap at depth 64, but not at depth 254, where
+  some connections made almost no progress.
 - **Native can win on bandwidth without winning on cost or latency.**
   Enlarged rings beat rsocket at eight connections with 64 KiB echoes.
   At 12 connections with 32 KiB echoes, native needed adaptive flow control
@@ -25,6 +28,10 @@ second without addressing the first.
   doubled native bandwidth at some echo loads, but six of 12 sustained
   adaptive runs ended below 15 Gbit/s. Neither TLS gRPC size showed a
   consistent advantage over rsocket.
+- **Returning credit-ring space in halves changed latency more than
+  throughput.** At 64 KiB and depth four, [the prototype](#two-region-credit-ring)
+  cut median p99 from 1376 to 754 us at nearly the same rate. Deeper
+  credit windows helped small echoes but did not catch rsocket.
 
 The evidence does not justify changing the default ring size, enabling
 adaptation by default, or choosing one endpoint to control all workloads.
@@ -240,13 +247,141 @@ during measurement without classifying any attempt as a retry. Even
 correctly detected retries can fail: the slowest long 64 KiB client run
 recorded 16 drains, including 13 retries.
 
+## Send depth and receive coverage
+
+**At eight connections and application depth 64, a native pipeline of
+64 reached 96.6% of rsocket throughput. At depth 254, even a pipeline
+of 254 reached only half.** The remaining problem includes severe
+differences in progress between connections, even without RNRs.
+
+The December 27 follow-up held native rings at 128 KiB and WRITEs at
+4 KiB maximum. Two busy-poll workers per endpoint ran unpaced 64-byte
+echo with two seconds of warmup and six measured seconds. Send is the
+configured send pipeline. Posted is the number of notification receives
+per connection, including the FIN slot but excluding the setup token.
+The reported application depth is per connection, not a queue size.
+
+### Separating the two limits
+
+Eight connections, depth 64, 1024-entry completion queues (CQs). Medians
+of three interleaved runs, except RNRs, which are totals. Active is the
+time average of outstanding requests per connection, integrating each
+request from first accepted byte to completed reply within the measurement
+window. Pipeline blocks count client admission attempts rejected by the
+local send guard per 1000 accepted requests, including warmup and drain.
+One stall can produce many retries.
+
+| Send | Posted | Echoes/s | Active | Pipeline blocks/1000 | RNRs |
+|---:|---:|---:|---:|---:|---:|
+| 43 | 44 | 927,336 | 42.0 | 1499.3 | 32 |
+| 43 | 127 | 940,504 | 42.2 | 1494.8 | 0 |
+| 64 | 65 | 1,445,350 | 62.4 | 434.4 | 0 |
+| 64 | 127 | 1,427,088 | 62.4 | 423.0 | 0 |
+| 126 | 127 | 1,473,033 | 63.0 | 0.1 | 0 |
+
+More receives alone removed RNRs but barely changed concurrency.
+With 127 receives fixed, increasing send depth from 43 to 64 raised
+throughput 52%. Increasing it again to 126 nearly eliminated pipeline
+blocks but added only 3% throughput. The extra capacity has a cost:
+the standard CQ admits 22, 15 or 8 connections at 44, 65 or 127 posts.
+
+Across all 94 accepted timed native 64-byte runs, none of the 44 with
+at least one posted receive per possible outstanding request recorded
+RNRs. Of the other 50, 42 recorded 490 RNRs. All 33 runs with maximum
+latency above 100 ms recorded RNRs; their maxima were 657-662 ms.
+This association is not proof of the delay mechanism. The coverage
+rule is specific to these one-WRITE requests, not arbitrary streams.
+
+### Confirmation without hot-path instrumentation
+
+Fresh runs removed the per-WRITE counters and extra timing, retaining
+only each connection's completed count after shutdown. Each row shows
+medians of three accepted runs unless noted. Percentages compare median
+rates at the same load. The deeper loads used a separate build with
+2048-entry native CQs, checked against both devices' limits.
+
+| Connections / depth | Send / posted | Echoes/s | vs rsocket | Client CPU us/echo | p99 us |
+|---|---|---:|---:|---:|---:|
+| 8 / 64 | Rsocket | 1,520,262 | 100% | 0.994 | 402 |
+| 8 / 64 | 43 / 44 | 943,942 | 62.1% | 1.960 | 434 |
+| 8 / 64 | 64 / 65 | 1,468,950 | 96.6% | 1.313 | 524 |
+| 8 / 64 | 126 / 127 | 1,466,831 | 96.5% | 1.266 | 519 |
+| 4 / 256 | Rsocket | 2,484,567 | 100% | 0.551 | 496 |
+| 4 / 256 | 254 / 256 | 1,952,819 | 78.6% | 1.020 | 654 |
+| 8 / 254 | Rsocket | 3,886,510 | 100% | 0.463 | 719 |
+| 8 / 254 | 126 / 255 | 1,912,446 | 49.2% | 1.040 | 664 |
+| 8 / 254 | 254 / 255 (2 runs) | 1,934,286 | 49.8% | 1.026 | 688 |
+
+At depth 64, pipeline 64 beat the default in all three pairs and cut
+client CPU per echo by 33%, but p99 rose from 434 to 524 us. Separate
+instrumented controls at eight connections found little change moving
+from 43/44 to 126/127 at depth 16 (384,225 vs 393,472 echoes/s) or for
+64 KiB echo at depth four (12.398 vs 12.686 Gbit/s).
+
+At eight connections and depth 254, both deeper native configurations
+used about 1.99 client cores. With 254/255, the slowest connection
+completed only **150 and 136 echoes/s** in the two accepted runs while
+the fastest completed 639,950 and 633,124. The third attempt had a
+connection with zero measured completions and was rejected. No RNRs
+were recorded in any of the three. Rsocket's slowest connection exceeded
+429,000 echoes/s in every repeat. Aggregate p99 excludes time waiting
+to start a request and gives little weight to a starved connection.
+
+## Two-region credit ring
+
+The December 27 credit-ring comparison used the same busy-poll echo
+workload, two workers per host and 128 KiB send and receive buffers.
+Each cell is the median of three interleaved five-second measurements
+after two seconds of warmup, in **echoes/s**.
+
+Tag 7 was an experiment, not an upgrade. The benchmark retained tag 5.
+In the table, **Old** denotes tag 5 and **New** denotes tag 7.
+
+The baseline (tag 5) reclaims individual records and reserves
+one 4 KiB send slot per credit. The prototype (tag 7) advertises
+the inbound notification window and uses two 64 KiB regions. It batches
+credit returns at half the window or a completed region. Credits can
+return before the corresponding bytes are reusable. The sender leases
+only the bytes needed for each WRITE from a registered ring, so more
+credits no longer require a larger payload buffer.
+
+Both native versions retain the 4 KiB WRITE limit. Unlike rsocket,
+tag 7 grants both regions at setup and infers reuse from an ordered
+record acknowledgement rather than transmitting another descriptor.
+It does not implement rsocket's adaptive transfer sizing or wire format.
+
+| Bytes | Connections | Depth | Old 32 | New 32 | New 62 | Rsocket |
+|---:|---:|---:|---:|---:|---:|---:|
+| 64 | 8 | 16 | 389,595 | 399,679 | 394,542 | 396,563 |
+| 64 | 8 | 64 | 425,653 | 400,397 | 783,707 | 1,532,068 |
+| 64 | 4 | 256 | 203,906 | 215,629 | 389,994 | 2,353,381 |
+| 4096 | 8 | 16 | 384,556 | 380,114 | 379,988 | 367,362 |
+| 4097 | 8 | 16 | 204,404 | 197,252 | 269,978 | 359,793 |
+| 65536 | 8 | 1 | 17,757 | 18,658 | 18,248 | 18,418 |
+| 65536 | 8 | 4 | 25,259 | 25,338 | 25,454 | 37,322 |
+
+- **Same window:** New 32 beat rsocket in all three 64 KiB depth-one
+  pairs, but the median advantage was only 1.3%. Rsocket used less
+  client CPU per echo in all 21 comparisons with New 32. At depth four,
+  New 32 improved p99 over Old 32 in every pair but trailed rsocket
+  (754 vs 528 us). Unpaced latency excludes time before first admission.
+- **Larger windows:** At 64 bytes and depth 64, New 32 lost 5.9% versus
+  Old 32. Raising the new window to 62 almost doubled its throughput.
+  At four connections and depth 256, a separate 126-credit variant
+  reached 845,492 echoes/s. A 1024-entry CQ admits only four connections
+  at 126 credits (`2 * 126 + 3` entries each), versus eight at 62.
+- **Fragmentation remains:** One extra byte above 4096 still requires
+  at least two WRITEs and credits. A larger window reduced the penalty
+  but did not eliminate it. These measurements do not isolate the
+  individual contributions of storage, credit batching and region reuse.
+
 ## Open questions
 
-1. **What limits small-message concurrency?** Vary send pipeline and
-   receive replenishment independently at fixed ring capacity. Measure
-   accepted WRITEs, outstanding echoes, RNRs and CPU while respecting
-   completion queue limits. Can native approach rsocket's depth without
-   sacrificing connection capacity?
+1. **Why do some connections stop progressing?** At eight connections
+   and depth 254, measure per-connection time between application polls,
+   completion dispatch and ordered WRITE retirement. Compare bounded
+   work per turn with the existing driver before increasing queues
+   further. Track the slowest connection as well as aggregate throughput.
 2. **What causes the shared 14 Gbit/s rate?** Compare one-way and duplex
    traffic and measure time between completion polls. A different VM
    bandwidth allocation or host-side telemetry could help distinguish
@@ -258,6 +393,9 @@ recorded 16 drains, including 13 retries.
 4. **Which results transfer?** These tests used one VM pair and busy
    polling. Repeat on other providers and completion modes, and compare
    CPU at equal achieved rates before recommending library defaults.
+5. **What still limits credit-ring throughput?** Measure time waiting
+   for record credits versus region reuse and local WRITE retirement.
+   Vary WRITE sizing separately from the window to isolate fragmentation.
 
 ## Method and source identity
 
@@ -303,3 +441,38 @@ patches. Supporting controls are in `receive-depth/`, `doorbell-batching/`,
 `write-sizing/`, `window-geometry/`, `reply-sizing/`, `write-bursts/`,
 `request-pacing/`, `scaling-cliff/`, `rsocket-depth/`, `echo-priority/`,
 `mana-signals/`, `window-transfer/`, `window-recovery/` and `placement-sweep/`.
+
+### Pipeline follow-up run record
+
+The December 27 probes used net-bench `73333df` and rdma-io `ef4db7f`.
+The local `build/bench/small-pipeline/` archive includes source patches,
+binary identities, plans, logs and results. There were 107 instrumented
+timed runs, 26 confirmations and 12 patterned smokes accepted, totaling
+1,248,337,423 echoes. Four other attempts had a connection with no
+measured requests, all at eight connections with 254/255: one smoke
+and two timed attempts at depth 256, and one confirmation at depth 254.
+The smoke passed on retry; the failed timed repeat at 256 failed again
+and was not replaced. One accepted 43/44 trial recorded a requester
+timeout. Both hosts returned to idle with installed hashes unchanged.
+
+| Pipeline probe | Server SHA-256 | Client SHA-256 |
+|---|---|---|
+| 1024-entry CQ | `806fce2465f24417637b8e4222270e7eb665a186b271a67ba8ab484e54fc9b71` | `f3f64e42d1507ad83f56311015cc4e9a6f0d0911c19770f491fb0d4380b5b49d` |
+| 2048-entry CQ | `dc323439ccdd8f0da35b3a2968580fcbd1344888f4d86a4a05882fcd9622462f` | `d325e3d24722dfa9d6cca844fa7a1ee2c4d92a55c788c6456bb9889e69d719c5` |
+| Confirmation | `c5085cc59d2a3fb36bd3b7d145c37e6a9473bae72a12f718dbb1ef76eb31d207` | `5f2e1adf0dc1c336146720556cdbd93a5cf8daeb2600c33970bab28e3034668c` |
+
+### Credit-ring run record
+
+The local `build/bench/credit-regions/` archive contains the common
+window override and response checks (`probe.patch` on net-bench
+`73333df`), tag 7 changes (`library.patch` on rdma-io `ef4db7f`),
+`20261227T014243Z` (nine patterned smokes) and `20261227T014430Z`
+(87 timed trials). The ordinary CLI uses 32 credits, not the probe's
+larger windows. All 96 samples completed 173,764,276 echoes without
+reported errors or monitored counter increments. Both hosts returned
+to idle with installed binaries unchanged.
+
+| Credit comparison | Server SHA-256 | Client SHA-256 |
+|---|---|---|
+| Tag 5 and rsocket | `738bf8cf1ce016c081dc602c391ade62879ea8c557c9171a04ec94006c0574c1` | `ea5bfc1c7deec40c15154a9d9a56285b8c44e8b0bdf2efd4fbe387e98ef9c67f` |
+| Tag 7 | `e77a2f4fa9deb60fb8d0b7d688b7156631dbb462a033c2df701a28da042419a9` | `d0e9553573b1c5688c7f99c851fc7e8b872a4f8374f1a0cb0560e1f1d58e9324` |

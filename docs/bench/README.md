@@ -9,6 +9,8 @@ Their commands and defaults are not instructions for the standalone runner.
 
 | Date (UTC) | Environment | Case | Coverage |
 |---|---|---|---|
+| 2026-12-27 | [Azure MANA, Standard_F2als_v7](azure-mana-f2als-v7/current/README.md) | [Two-region credit ring](azure-mana-f2als-v7/current/ring-posting.md#two-region-credit-ring) | Tag 5 baseline, experimental tag 7 windows and matched rsocket echoes |
+| 2026-12-27 | [Azure MANA, Standard_F2als_v7](azure-mana-f2als-v7/current/README.md) | [Send depth and receive coverage](azure-mana-f2als-v7/current/ring-posting.md#send-depth-and-receive-coverage) | Small echo pipeline stalls, RNRs, CPU and per-connection progress versus rsocket |
 | 2026-12-26 | [Azure MANA, Standard_F2als_v7](azure-mana-f2als-v7/current/README.md) | [Rsocket and native RDMA read rings](azure-mana-f2als-v7/current/ring-posting.md) | Matched echo and TLS gRPC, deep pipelines, the 14 Gbit/s slowdown, adaptive flow control and [open questions](azure-mana-f2als-v7/current/ring-posting.md#open-questions) |
 | 2026-12-25 | [Azure MANA, Standard_F2als_v7](azure-mana-f2als-v7/current/README.md) | [Peak gRPC payload bandwidth](azure-mana-f2als-v7/current/grpc-peak-bandwidth.md) | TLS, 64 KiB request name, seven flavors, 42 fresh confirmations |
 | 2026-12-25 | [Azure MANA, Standard_F2als_v7](azure-mana-f2als-v7/current/README.md) | [Peak gRPC throughput](azure-mana-f2als-v7/current/grpc-peak-throughput.md) | TLS, 64 B request name, seven flavors, 42 fresh confirmations |
