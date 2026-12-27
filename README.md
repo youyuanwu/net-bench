@@ -177,7 +177,13 @@ implement the rsocket v1 stream protocol in Rust over native v3 RC QPs.
 They use 128 KiB per direction, adaptive WRITEs up to 64 KiB, and the system
 librdmacm for connection management, not its rsocket API. On MANA only the
 reference `rsocket` flavors load the private librdmacm. Rebuild both endpoints
-before comparing the implementations. Each sample uses the same flavor on both ends:
+before comparing the implementations. After draining replies and shutting
+down writes, the rrsocket echo client waits for server EOF within the drain
+deadline. This avoids racing the server's DISCONNECT with a second close
+WRITE. The [observed MANA error](rdma-io/docs/design/rdma-io-v3/rrsocket.md#mana-close-race-versus-cm-failure)
+was a failed WRITE completion, not a reported CM disconnect failure.
+Extra bytes or a missing EOF fail the sample. Each sample uses the same
+flavor on both ends:
 
 ```sh
 just bench sweep --profile smoke --workload echo,grpc \
