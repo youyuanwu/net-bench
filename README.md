@@ -242,6 +242,11 @@ The client establishes TLS before warmup. TCP, native RDMA, rsocket and
 libfabric use Tonic channels. DPDK and XDP use the same generated Tonic
 service and client with queue-local Hyper HTTP/2 connections so sockets
 never move between workers. No kernel TCP relay is involved.
+For native `rrsocket` gRPC, both connection drivers
+[drain after Tonic releases the stream](rdma-io/docs/design/rdma-io-v3/rrsocket.md#grpc-connection-release)
+under the benchmark shutdown deadline. This avoids a competing DISCONNECT
+after write shutdown. Per-connection TLS shutdown remains unobserved.
+
 Use `run` or `sweep` with an optional [fixed rate](#fixed-rates-and-loaded-latency);
 use `peak --workload grpc` for unpaced peak discovery. `collect` remains echo-only.
 On MANA kernels affected by [#15](https://github.com/youyuanwu/net-bench/issues/15),

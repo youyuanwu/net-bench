@@ -560,13 +560,15 @@ pub async fn run_stream_client(opts: &ClientOpts, mode: &str, transport: &str) -
                 }
                 "rrsocket" => {
                     let config = RrsocketConfig::default();
+                    let drain = mode == "rh2";
                     let open = move |addr| {
                         let driver = handle.clone();
                         let protocols = protocols.clone();
                         async move {
                             let (stream, connection) =
                                 RrsocketStream::connect(&driver, addr, config).await?;
-                            protocols.drive(stream.abort_handle(), connection)?;
+                            protocols
+                                .drive(stream.abort_handle(), connection.drain_on_release(drain))?;
                             Ok(stream)
                         }
                     };
@@ -752,12 +754,14 @@ pub async fn run_stream_server(
                 }
                 "rrsocket" => {
                     let config = RrsocketConfig::default();
+                    let drain = mode == "rh2";
                     let streams = RdmaIncoming::fail_fast(move || {
                         let l = listener.clone();
                         let protocols = protocols.clone();
                         async move {
                             let (stream, connection) = RrsocketStream::accept(&l, config).await?;
-                            protocols.drive(stream.abort_handle(), connection)?;
+                            protocols
+                                .drive(stream.abort_handle(), connection.drain_on_release(drain))?;
                             Ok(stream)
                         }
                     });
