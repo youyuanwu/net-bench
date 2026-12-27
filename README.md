@@ -190,6 +190,9 @@ just bench sweep --profile smoke --workload echo,grpc \
     --flavor rrsocket,rsocket,rrsocket-busy,rsocket-busy --connections 1,2
 ```
 
+See the [matched Azure MANA comparison](docs/bench/azure-mana-f2als-v7/current/rrsocket.md)
+for latency, throughput, client CPU and shutdown results.
+
 **Upgrade both native endpoints together.** The larger rings require new
 setup tags and doorbells. Rebuild and redeploy before running remote
 native ring benchmarks. The controller passes `--ring-capacity 131072`

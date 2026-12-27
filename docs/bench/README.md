@@ -9,6 +9,7 @@ Their commands and defaults are not instructions for the standalone runner.
 
 | Date (UTC) | Environment | Case | Coverage |
 |---|---|---|---|
+| 2026-12-27 | [Azure MANA, Standard_F2als_v7](azure-mana-f2als-v7/current/README.md) | [Native rrsocket vs librdmacm rsocket](azure-mana-f2als-v7/current/rrsocket.md) | Matched echo and TLS gRPC latency, throughput, client CPU, FIFO send storage and shutdown qualification |
 | 2026-12-27 | [Azure MANA, Standard_F2als_v7](azure-mana-f2als-v7/current/README.md) | [rrsocket busy polling](azure-mana-f2als-v7/current/ring-posting.md#rrsocket-busy-polling) | Control wakeups and bounded empty CQ sweeps against the FIFO baseline |
 | 2026-12-27 | [Azure MANA, Standard_F2als_v7](azure-mana-f2als-v7/current/README.md) | [Two-region credit ring](azure-mana-f2als-v7/current/ring-posting.md#two-region-credit-ring) | Tag 5 baseline, experimental tag 7 windows and matched rsocket echoes |
 | 2026-12-27 | [Azure MANA, Standard_F2als_v7](azure-mana-f2als-v7/current/README.md) | [Send depth and receive coverage](azure-mana-f2als-v7/current/ring-posting.md#send-depth-and-receive-coverage) | Small echo pipeline stalls, RNRs, CPU and per-connection progress versus rsocket |
