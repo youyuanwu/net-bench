@@ -88,6 +88,20 @@ class Rdma(Verbs):
     family = "rdma"
     ring_capacity = 128 * 1024
 
+    def plan(self, flavor: Flavor, load: Load, settings: Settings) -> BenchmarkPoint:
+        if flavor.transport == "rrsocket":
+            return BenchmarkPoint(load, flavor, STREAM_MODES[load.workload], ring_capacity=self.ring_capacity,
+                                  rrsocket_send_depth=384, rrsocket_recv_window=384)
+        return super().plan(flavor, load, settings)
+
+    def endpoint(self, point: BenchmarkPoint, role: Role, address: str, *,
+                 local_device: str | None = None, cert_dir: str = "certs") -> EndpointSpec:
+        spec = super().endpoint(point, role, address, cert_dir=cert_dir)
+        if point.flavor.transport != "rrsocket":
+            return spec
+        return replace(spec, arguments=(*spec.arguments, "--rrsocket-send-depth", str(point.rrsocket_send_depth),
+                                       "--rrsocket-recv-window", str(point.rrsocket_recv_window)))
+
     def supports(self, flavor: Flavor, workload: str) -> bool:
         return super().supports(flavor, workload) or (workload == "http1" and flavor.completion != "busy-poll")
 
@@ -99,6 +113,16 @@ class Rdma(Verbs):
             recv = max(2 * load.in_flight, 8) + (3 if role == "client" else 2)
             size = min(load.payload, FRAME) if load.workload == "echo" else FRAME
             depth, regions = max(send, recv), [send * size, recv * size]
+        elif transport == "rrsocket":
+            if caps.max_sge is None:
+                return ("device", "missing max_sge for rrsocket wrapped WRITEs"), []
+            checks.append(("max_sge", 2, caps.max_sge))
+            # SGL and CTRL consume physical receives but not advertised DATA credits.
+            controls = 4
+            recv = point.rrsocket_recv_window + controls
+            depth = max(point.rrsocket_send_depth, recv)
+            # Send/receive storage, peer descriptor table, control pool and notifications.
+            regions = [point.ring_capacity, point.ring_capacity, 2 * 16, controls * 16, recv]
         else:
             read_limits(caps, checks, role, transport)
             queue = point.ring_queue_depth

@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -103,7 +104,7 @@ def verify_mana_libraries(devices, role, expected):
     libs = subprocess.check_output(["ldd", binary], text=True, env=dict(os.environ, LD_LIBRARY_PATH=str(directory)))
     if f"librdmacm.so.1 => {library} (" not in libs or "not found" in libs:
         raise ValueError(f"{binary} cannot load the private MANA rsocket library")
-    if "rsocket" not in subprocess.check_output([binary, "--help"], text=True):
+    if not re.search(r"\brsocket\b", subprocess.check_output([binary, "--help"], text=True)):
         raise ValueError(f"{binary} lacks rsocket support; run just deploy")
     return actual
 

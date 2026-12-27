@@ -153,6 +153,11 @@ class HostProbeTests(unittest.TestCase):
                     patch.object(subprocess, "check_output", side_effect=[
                         "61.0-2ubuntu3", f"librdmacm.so.1 => {library} (0x123)", "rsocket"]):
                 self.assertEqual(host_probe.mana_provider(devices, "client")["mana"], info)
+            with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "nic", "")), \
+                    patch.object(subprocess, "check_output", side_effect=[
+                        "61.0-2ubuntu3", f"librdmacm.so.1 => {library} (0x123)", "rrsocket"]), \
+                    self.assertRaisesRegex(ValueError, "lacks rsocket support"):
+                host_probe.mana_provider(devices, "client")
             library.unlink()
             with self.assertRaisesRegex(ValueError, "Incomplete MANA"):
                 host_probe.mana_provider(devices, "client")

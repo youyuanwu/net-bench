@@ -122,6 +122,8 @@ class BenchmarkPoint:
     client: Nic | str | None = None
     mana: ManaFix | None = None
     ring_capacity: int = 0
+    rrsocket_send_depth: int = 0
+    rrsocket_recv_window: int = 0
 
     def nic(self, role: Role) -> Nic:
         binding = self.server if role == "server" else self.client
@@ -141,6 +143,8 @@ class BenchmarkPoint:
             data.update(ring_max_msg=self.ring_max_msg, ring_queue_depth=self.ring_queue_depth)
         if self.ring_capacity:
             data["ring_capacity"] = self.ring_capacity
+        if f.transport == "rrsocket":
+            data.update(rrsocket_send_depth=self.rrsocket_send_depth, rrsocket_recv_window=self.rrsocket_recv_window)
         if f.completion:
             data["poll_mode" if f.transport == "tcp" else "completion_mode"] = f.completion
         if f.idle_poll_threshold is not None:
@@ -220,6 +224,7 @@ class DeviceLimits:
     max_qp_rd_atom: int
     max_qp_init_rd_atom: int
     fabric: FabricInfo | None = None
+    max_sge: int | None = None
 
 
 @dataclass(frozen=True)

@@ -13,6 +13,8 @@ def verbs_limits(text):
     fields = ("max_qp", "max_qp_wr", "max_cq", "max_cqe", "max_mr", "max_mr_size",
               "max_qp_rd_atom", "max_qp_init_rd_atom")
     values = dict(re.findall(r"^\s*(\w+):\s*(0x[0-9a-fA-F]+|\d+)\s*$", text, re.M))
+    if "max_sge" in values:
+        fields += ("max_sge",)
     missing = set(fields) - values.keys()
     if missing:
         raise ValueError(f"ibv_devinfo missing limits: {sorted(missing)}")

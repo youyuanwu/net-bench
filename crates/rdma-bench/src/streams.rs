@@ -8,7 +8,8 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use rdma_io::v3::stream::{
     CreditRingConfig, CreditRingStream, DEFAULT_RING_MAX_MESSAGE_SIZE, ReadRingConfig,
-    ReadRingStream, SendRecvConfig, SendRecvStream, StreamAbort, StreamRole,
+    ReadRingStream, RrsocketConfig, RrsocketDriver, RrsocketStream, SendRecvConfig, SendRecvStream,
+    StreamAbort, StreamRole,
 };
 use rdma_io::v3::{CompletionMode, DriverHandle, QueueDepths, RdmaDriver, TokioReactor};
 use rdma_io_rsocket::{RSocketDriver, RSocketDriverMode, RSocketHandle};
@@ -59,11 +60,20 @@ pub fn validate(
         return Err("busy-poll requires --mode stream-echo or rh2".into());
     }
     if !matches!(mode, "rh1" | "rh2" | "stream-echo") {
+        if transport == "rrsocket" {
+            return Err("rrsocket requires --mode stream-echo, rh1 or rh2".into());
+        }
         if mode == "echo" && transport != "tcp" {
             return Err("raw RDMA echo was retired; use --mode stream-echo".into());
         }
         if completion.is_some() {
             return Err("--completion-mode requires rh1, rh2 or stream-echo".into());
+        }
+        return Ok(());
+    }
+    if transport == "rrsocket" {
+        if queue != 0 || size != DEFAULT_RING_MAX_MESSAGE_SIZE {
+            return Err("rrsocket does not use fixed ring message or queue settings".into());
         }
         return Ok(());
     }
@@ -139,6 +149,10 @@ impl PollMode {
                 let qp = CreditRingConfig::default().queue_depths()?;
                 (qp.send as usize, qp.recv as usize)
             }
+            "rrsocket" => {
+                let qp = RrsocketConfig::default().queue_depths()?;
+                (qp.send as usize, qp.recv as usize)
+            }
             _ => return Err(format!("unsupported v3 transport: {transport}").into()),
         };
         let budget = |slots: usize| {
@@ -156,6 +170,25 @@ impl PollMode {
 }
 
 const GRACE: Duration = Duration::from_secs(4);
+
+async fn drain_rrsocket(
+    progress: impl Future<Output = rdma_io::Result<()>>,
+    released: impl Future<Output = std::time::Instant>,
+) -> rdma_io::Result<()> {
+    tokio::pin!(progress);
+    let deadline = tokio::select! {
+        biased;
+        at = released => Instant::from_std(at) + GRACE,
+        result = &mut progress => return result,
+    };
+    // timeout_at polls progress first. Never accept late success, but keep
+    // a concrete transport error. Dropping an unfinished driver aborts its QP.
+    match timeout_at(deadline, &mut progress).await {
+        Ok(Err(error)) => Err(error),
+        Ok(Ok(())) if Instant::now() < deadline => Ok(()),
+        _ => Err(rdma_io::Error::Timeout("rrsocket gRPC drain after release")),
+    }
+}
 
 pub(crate) struct Protocols {
     limit: usize,
@@ -212,6 +245,22 @@ impl Protocols {
                     .expect("supervisor owns the deadline");
             }
         }
+    }
+
+    fn drive_rrsocket(
+        &self,
+        target: StreamAbort,
+        connection: RrsocketDriver,
+        drain: bool,
+    ) -> rdma_io::Result<()> {
+        if !drain {
+            return self.drive(target, connection);
+        }
+        let released = connection.released();
+        self.drive(
+            target,
+            drain_rrsocket(connection.drain_on_release(true), released),
+        )
     }
 
     fn drive(
@@ -544,6 +593,21 @@ pub async fn run_stream_client(opts: &ClientOpts, mode: &str, transport: &str) -
                     };
                     client(open, opts, mode, transport, &supervisor).await
                 }
+                "rrsocket" => {
+                    let config = RrsocketConfig::default();
+                    let drain = mode == "rh2";
+                    let open = move |addr| {
+                        let driver = handle.clone();
+                        let protocols = protocols.clone();
+                        async move {
+                            let (stream, connection) =
+                                RrsocketStream::connect(&driver, addr, config).await?;
+                            protocols.drive_rrsocket(stream.abort_handle(), connection, drain)?;
+                            Ok(stream)
+                        }
+                    };
+                    client(open, opts, mode, transport, &supervisor).await
+                }
                 _ => Err(format!("unsupported v3 transport: {transport}").into()),
             }
         },
@@ -722,6 +786,20 @@ pub async fn run_stream_server(
                     });
                     serve(streams, opts, mode, shutdown, &supervisor).await
                 }
+                "rrsocket" => {
+                    let config = RrsocketConfig::default();
+                    let drain = mode == "rh2";
+                    let streams = RdmaIncoming::fail_fast(move || {
+                        let l = listener.clone();
+                        let protocols = protocols.clone();
+                        async move {
+                            let (stream, connection) = RrsocketStream::accept(&l, config).await?;
+                            protocols.drive_rrsocket(stream.abort_handle(), connection, drain)?;
+                            Ok(stream)
+                        }
+                    });
+                    serve(streams, opts, mode, shutdown, &supervisor).await
+                }
                 _ => Err(format!("unsupported v3 transport: {transport}").into()),
             }
         },
@@ -767,7 +845,13 @@ mod tests {
     #[test]
     fn busy_poll_supports_echo_and_grpc_only() {
         use PollMode::*;
-        for transport in ["send-recv", "read-ring", "credit-ring", "rsocket"] {
+        for transport in [
+            "send-recv",
+            "read-ring",
+            "credit-ring",
+            "rrsocket",
+            "rsocket",
+        ] {
             validate("stream-echo", transport, 4096, 0, Some(BusyPoll)).unwrap();
             validate("rh2", transport, 4096, 0, Some(BusyPoll)).unwrap();
             assert!(validate("rh1", transport, 4096, 0, Some(BusyPoll)).is_err());
@@ -801,6 +885,8 @@ mod tests {
             (StreamRole::Acceptor, "read-ring", 32, 176, 180),
             (StreamRole::Connector, "credit-ring", 1, 132, 268),
             (StreamRole::Acceptor, "credit-ring", 32, 132, 268),
+            (StreamRole::Connector, "rrsocket", 1, 1536, 1552),
+            (StreamRole::Acceptor, "rrsocket", 256, 1536, 1552),
         ] {
             assert_eq!(
                 PollMode::SharedFd
@@ -841,6 +927,49 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), expired)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn stalled_rrsocket_drain_fails_supervision_from_the_release_timestamp() {
+        let protocols = Protocols::new(1);
+        let dropped = CancellationToken::new();
+        let guard = dropped.clone().drop_guard();
+        let stalled = async move {
+            let _guard = guard;
+            std::future::pending().await
+        };
+        let released = std::time::Instant::now() - GRACE;
+        protocols
+            .spawn(drain_rrsocket(stalled, async move { released }))
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), protocols.failed.cancelled())
+            .await
+            .unwrap();
+        assert!(dropped.is_cancelled());
+        assert!(protocols.deadline.borrow().is_none());
+        let error = Protocols::finish(&mut protocols.stop()).await.unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<rdma_io::Error>(),
+            Some(rdma_io::Error::Timeout(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn rrsocket_drain_accepts_only_timely_success_and_preserves_errors() {
+        use std::future::{pending, ready};
+
+        drain_rrsocket(ready(Ok(())), pending()).await.unwrap();
+        let now = std::time::Instant::now();
+        drain_rrsocket(ready(Ok(())), ready(now)).await.unwrap();
+        assert!(matches!(
+            drain_rrsocket(ready(Ok(())), ready(now - GRACE)).await,
+            Err(rdma_io::Error::Timeout(_))
+        ));
+        let fault = rdma_io::Error::ConnectionFault("failed close");
+        assert!(matches!(
+            drain_rrsocket(ready(Err(fault)), ready(now - GRACE)).await,
+            Err(rdma_io::Error::ConnectionFault("failed close"))
+        ));
     }
 
     #[tokio::test]

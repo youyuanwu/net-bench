@@ -193,9 +193,9 @@ class FlavorTests(unittest.TestCase):
                 plan("--workload", "http1", "--flavor", name)
 
     def test_busy_streams_use_native_echo(self):
-        names = "rdma-send-busy,rdma-credit-busy,rdma-read-busy"
+        names = "rdma-send-busy,rdma-credit-busy,rdma-read-busy,rrsocket-busy"
         _, points = plan("--profile", "smoke", "--flavor", names)
-        for point, transport in zip(points, ("send-recv", "credit-ring", "read-ring"), strict=True):
+        for point, transport in zip(points, ("send-recv", "credit-ring", "read-ring", "rrsocket"), strict=True):
             spec = adapter(point).endpoint(point, "server", "127.0.0.1:0")
             args = spec.arguments
             self.assertEqual(spec.binary, "rdma-bench-server")
@@ -652,7 +652,7 @@ class PreflightTests(unittest.TestCase):
         self.hosts = {}
         for name in ("vm1", "vm2"):
             caps = dict(max_qp=256, max_cq=1024, max_cqe=2048, max_qp_wr=2048,
-                        max_mr=8192, max_mr_size=2**32, max_qp_init_rd_atom=16, max_qp_rd_atom=64)
+                        max_mr=8192, max_mr_size=2**32, max_qp_init_rd_atom=16, max_qp_rd_atom=64, max_sge=2)
             self.hosts[name] = dict(limits=dict(device="nic", devices={"nic": caps}, memlock_bytes=-1))
 
     def test_bound_server_address_selects_active_network_device_not_first_adapter(self):
@@ -692,6 +692,49 @@ class PreflightTests(unittest.TestCase):
         allowed, (excluded,) = preflight.partition(credit, self.hosts, False)
         self.assertEqual(allowed[0].load.connections, 15)
         self.assertIn("need 1072, limit 1024", excluded.reason)
+
+    def test_rrsocket_reserves_control_receives_and_two_sges_but_no_reads(self):
+        for host in self.hosts.values():
+            host["limits"]["devices"]["nic"].update(max_qp_init_rd_atom=0, max_qp_rd_atom=0)
+        _, points = plan("--profile", "smoke", "--flavor", "rrsocket,rrsocket-fd,rrsocket-busy",
+                         "--connections", "2,3,5,6", "--in-flight", "256")
+        allowed, excluded = preflight.partition(points, self.hosts, False)
+        self.assertEqual(len(allowed), 8)
+        self.assertEqual([(e.point.flavor.name, e.point.load.connections) for e in excluded],
+                         [("rrsocket-busy", 3), ("rrsocket-busy", 5), ("rrsocket", 6), ("rrsocket-busy", 6)])
+        self.assertIn("need 1164, limit 1024", excluded[0].reason)
+        self.assertIn("need 2328, limit 2048", excluded[2].reason)
+        caps = self.hosts["vm2"]["limits"]["devices"]["nic"]
+        for resource, need in (("max_qp_wr", 388), ("max_sge", 2), ("max_mr", 10)):
+            with patch.dict(caps, {resource: need - 1}):
+                _, (skip,) = preflight.partition(points[:1], self.hosts, False)
+                self.assertEqual(skip.role, "client")
+                self.assertIn(f"{resource}: need {need}", skip.reason)
+
+    def test_rrsocket_plan_matches_both_native_endpoints_and_registered_storage(self):
+        for host in self.hosts.values():
+            host.update(rdma={"nic": dict(driver="mana")},
+                        mana=dict(file="libmana-2e9811b6-rdmav59.so", sha256="provider", rsocket_sha256="library"))
+        _, points = plan("--profile", "smoke", "--flavor", "rrsocket,rrsocket-fd", "--workload", "http1")
+        client = self.hosts["vm2"]["limits"]
+        client["memlock_bytes"] = 2 * 131072 + 32 + 64 + 388
+        allowed, excluded = preflight.partition(points, self.hosts, False)
+        self.assertFalse(excluded)
+        for point, mode in zip(allowed, ("shared-fd", "fd"), strict=True):
+            record = point.archive()
+            self.assertEqual(record["api_version"], "v3")
+            self.assertNotIn("ring_max_msg", record)
+            for role in ("client", "server"):
+                spec = adapter(point).endpoint(point, role, "192.0.2.1:50051")
+                self.assertEqual(spec.supervisor_args, ("--mana-provider", "provider"))
+                args = dict(zip(spec.arguments[::2], spec.arguments[1::2], strict=True))
+                self.assertEqual((args["--transport"], args["--mode"], args["--completion-mode"]),
+                                 ("rrsocket", "rh1", mode))
+                for key in ("ring_capacity", "rrsocket_send_depth", "rrsocket_recv_window"):
+                    self.assertEqual(args["--" + key.replace("_", "-")], str(record[key]))
+                self.assertNotIn("--ring-queue-depth", args)
+        client["memlock_bytes"] -= 1
+        self.assertIn("memlock bytes", preflight.partition(points, self.hosts, False)[1][0].reason)
 
     def test_libfabric_read_ring_counts_registered_notification_sample_and_write_slots(self):
         info = dict(tx=128, rx=128, threading="FI_THREAD_SAFE", max_msg_size=65536, cq_data_size=4,

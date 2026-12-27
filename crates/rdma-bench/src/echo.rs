@@ -261,15 +261,20 @@ where
     let end = warmup + Duration::from_secs(opts.duration);
     let sampler = spawn_resource_sampler(warmup, end);
     let mut tasks = tokio::task::JoinSet::new();
-    for stream in streams {
-        tasks.spawn(stream_client_conn(
-            stream,
-            payload.clone(),
-            opts.in_flight,
-            warmup,
-            end,
-            per_conn_rate(opts.target_rps, opts.connections),
-        ));
+    let depth = opts.in_flight;
+    let rate = per_conn_rate(opts.target_rps, opts.connections);
+    let wait_for_eof = matches!(transport, "rrsocket" | "rsocket");
+    for mut stream in streams {
+        let payload = payload.clone();
+        tasks.spawn(async move {
+            let hist = stream_client_conn(&mut stream, payload, depth, warmup, end, rate).await?;
+            if wait_for_eof {
+                // After SHUTDOWN, let the echo server send DISCONNECT before
+                // dropping our reader would request a competing DISCONNECT.
+                expect_echo_eof(&mut stream, end + Duration::from_secs(3)).await?;
+            }
+            Ok(hist)
+        });
     }
     let merged = merge_connections(tasks).await?;
     let measurement = Measurement::from_histogram(
@@ -281,6 +286,46 @@ where
         sampler.await??,
     );
     Ok(opts.result("stream-echo", transport, opts.in_flight, measurement))
+}
+
+async fn expect_echo_eof(
+    stream: &mut (impl AsyncRead + Unpin),
+    deadline: Instant,
+) -> std::io::Result<()> {
+    let mut byte = [0];
+    if tokio::time::timeout_at(deadline.into(), stream.read(&mut byte)).await?? != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "unexpected bytes after final echo reply",
+        ));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn echo_eof_requires_a_clean_peer_close_before_the_deadline() {
+    use std::io::ErrorKind;
+
+    let (mut client, mut server) = tokio::io::duplex(1);
+    client.shutdown().await.unwrap();
+    assert_eq!(
+        expect_echo_eof(&mut client, Instant::now())
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::TimedOut
+    );
+    server.write_u8(1).await.unwrap();
+    server.shutdown().await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    assert_eq!(
+        expect_echo_eof(&mut client, deadline)
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidData
+    );
+    expect_echo_eof(&mut client, deadline).await.unwrap();
 }
 
 #[tokio::test]

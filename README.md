@@ -157,6 +157,7 @@ Select other polling modes and transports explicitly:
 | Native read-ring | `rdma-read` | `rdma-read-fd` | `rdma-read-busy` |
 | Native SEND/RECV | `rdma-send` | `rdma-send-fd` | `rdma-send-busy` |
 | Native credit-ring | `rdma-credit` | `rdma-credit-fd` | `rdma-credit-busy` |
+| Native Rust rsocket | `rrsocket` | `rrsocket-fd` | `rrsocket-busy` |
 | Libfabric read-ring | — | `fabric-read` | `fabric-read-busy` |
 | Libfabric SEND/RECV | — | `fabric-send` | `fabric-send-busy` |
 | Libfabric credit-ring | — | `fabric-credit` | `fabric-credit-busy` |
@@ -169,7 +170,28 @@ Native read-ring and credit-ring each use 128 KiB of receive space and
 128 KiB of send storage per connection, matching rsocket's default payload
 buffers. Native credit-ring uses 32 credits of up to 4096 bytes each;
 libfabric retains its 65536-byte limit and eight credits.
-These are end-to-end comparisons, not wire-compatible transports.
+The custom rings are not wire-compatible with rsocket.
+
+The opt-in [rrsocket](rdma-io/docs/design/rdma-io-v3/rrsocket.md) flavors
+implement the rsocket v1 stream protocol in Rust over native v3 RC QPs.
+They use 128 KiB per direction, adaptive WRITEs up to 64 KiB, and the system
+librdmacm for connection management, not its rsocket API. On MANA only the
+reference `rsocket` flavors load the private librdmacm. Rebuild both endpoints
+before comparing the implementations. After draining replies and shutting
+down writes, both `rrsocket` and `rsocket` echo clients wait for server EOF within the drain
+deadline. This avoids racing the server's DISCONNECT with a second close
+WRITE. The [observed MANA error](rdma-io/docs/design/rdma-io-v3/rrsocket.md#mana-close-race-versus-cm-failure)
+was a failed WRITE completion, not a reported CM disconnect failure.
+Extra bytes or a missing EOF fail the sample. Each sample uses the same
+flavor on both ends:
+
+```sh
+just bench sweep --profile smoke --workload echo,grpc \
+    --flavor rrsocket,rsocket,rrsocket-busy,rsocket-busy --connections 1,2
+```
+
+See the [matched Azure MANA comparison](docs/bench/azure-mana-f2als-v7/current/rrsocket.md)
+for latency, throughput, client CPU and shutdown results.
 
 **Upgrade both native endpoints together.** The larger rings require new
 setup tags and doorbells. Rebuild and redeploy before running remote
@@ -223,6 +245,14 @@ The client establishes TLS before warmup. TCP, native RDMA, rsocket and
 libfabric use Tonic channels. DPDK and XDP use the same generated Tonic
 service and client with queue-local Hyper HTTP/2 connections so sockets
 never move between workers. No kernel TCP relay is involved.
+For native `rrsocket` gRPC, both connection drivers
+[drain after Tonic releases the stream](rdma-io/docs/design/rdma-io-v3/rrsocket.md#grpc-connection-release)
+to avoid a competing DISCONNECT after write shutdown. Each connection has
+four seconds from release to retire, even while the server is still accepting
+connections. A timeout aborts the connection and fails the run. This does not
+extend the benchmark shutdown deadline. Per-connection TLS shutdown remains
+unobserved.
+
 Use `run` or `sweep` with an optional [fixed rate](#fixed-rates-and-loaded-latency);
 use `peak --workload grpc` for unpaced peak discovery. `collect` remains echo-only.
 On MANA kernels affected by [#15](https://github.com/youyuanwu/net-bench/issues/15),
@@ -414,8 +444,14 @@ capped at 1,024 entries per direction. For example, the read-ring receive
 depth is 43 + 2, so 64 shared connections need 2,880 entries, exceeding a
 device limit of 2,048. Native credit-ring reserves 33 send and 67 receive
 entries per connection, so a 1,024-entry busy-poll CQ fits 15 connections.
+Rrsocket requires two send SGEs for wrapped WRITEs. Each connection reserves
+384 send entries and 388 receives (384 advertised DATA credits plus four
+control slots). This fits two busy-poll connections or five SharedFd
+connections on a device with a 2,048-entry CQ. Use `rrsocket-fd` for larger
+cohorts. The controller records and checks `ring_capacity`, `rrsocket_send_depth`
+and `rrsocket_recv_window` independently of application `--in-flight`.
 Memory checks use lower bounds for persistent buffers,
-not a prediction of provider overhead or currently free resources.
+not a prediction of page rounding, provider overhead or currently free resources.
 With local registration, a libfabric read-ring connection needs at least
 48 regions: two published regions, 44 notification receives, a READ sample
 and one WRITE buffer. More concurrent WRITEs can allocate additional buffers.
