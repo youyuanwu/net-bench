@@ -3,7 +3,9 @@
 mod echo;
 
 pub use echo::{measure, stream_echo_conn};
-use libfabric_io::{ByteStream, Fabric, FabricInfo, Listener, Shared, StreamDriver};
+use libfabric_io::{
+    ByteStream, Fabric, FabricInfo, Listener, SendRecvConfig, Shared, StreamDriver,
+};
 use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::task::JoinSet;
@@ -76,6 +78,9 @@ impl Options {
         if self.threads == 0 || self.connections == 0 || self.in_flight == 0 || self.payload == 0 {
             return Err("threads, connections, in-flight and payload must be positive".into());
         }
+        if self.transport == "send-recv" {
+            self.send_recv_config()?;
+        }
         if self.ring_recv_window.is_some_and(|window| {
             self.transport != "read-ring" || window != libfabric_io::READ_RING_WINDOW
         }) {
@@ -125,12 +130,22 @@ impl Options {
         self.completion_mode == PollMode::Fd
     }
 
+    fn send_recv_config(&self) -> libfabric_io::Result<SendRecvConfig> {
+        let mut config = SendRecvConfig::for_depth(self.in_flight)?;
+        if self.mode == "stream-echo" {
+            let size = self.payload.min(config.send.buffer_size);
+            config.send.buffer_size = size;
+            config.recv.buffer_size = size;
+        }
+        Ok(config)
+    }
+
     pub fn connect(&self, fabric: &Fabric, tasks: &mut JoinSet<Result>) -> Result<Stream> {
         let connection = match (self.transport.as_str(), self.fd()) {
             ("read-ring", true) => fabric.connect_read_ring_fd(SETUP)?,
             ("read-ring", false) => fabric.connect_read_ring(SETUP)?,
-            ("send-recv", true) => fabric.connect_stream_fd(SETUP)?,
-            ("send-recv", false) => fabric.connect_stream(SETUP)?,
+            ("send-recv", true) => fabric.connect_stream_fd(SETUP, self.send_recv_config()?)?,
+            ("send-recv", false) => fabric.connect_stream(SETUP, self.send_recv_config()?)?,
             ("credit-ring", true) => fabric.connect_fd(SETUP)?.into_shared_credit_ring()?,
             ("credit-ring", false) => fabric.connect(SETUP)?.into_shared_credit_ring()?,
             _ => return Err("unsupported libfabric stream".into()),
@@ -142,8 +157,8 @@ impl Options {
         let connection = match (self.transport.as_str(), self.fd()) {
             ("read-ring", true) => listener.accept_read_ring_fd(SETUP)?,
             ("read-ring", false) => listener.accept_read_ring(SETUP)?,
-            ("send-recv", true) => listener.accept_stream_fd(SETUP)?,
-            ("send-recv", false) => listener.accept_stream(SETUP)?,
+            ("send-recv", true) => listener.accept_stream_fd(SETUP, self.send_recv_config()?)?,
+            ("send-recv", false) => listener.accept_stream(SETUP, self.send_recv_config()?)?,
             ("credit-ring", true) => listener.accept_fd(SETUP)?.into_shared_credit_ring()?,
             ("credit-ring", false) => listener.accept(SETUP)?.into_shared_credit_ring()?,
             _ => return Err("unsupported libfabric stream".into()),
