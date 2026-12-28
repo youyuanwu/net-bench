@@ -2,6 +2,7 @@
 
 | Date (UTC) | Report | Samples |
 |---|---|---:|
+| 2026-12-28 | [SEND/RECV readiness and pipeline sizing](send-recv.md) | 12 echo and four TLS gRPC pairs; no RNRs observed with depth-sized pools |
 | 2026-12-28 | [Native depth-32 balanced repeat](read-ring-scaling.md#native-depth-32-balanced-repeat) | Eight timing and eight diagnostic pairs; earlier loss did not reproduce |
 | 2026-12-28 | [Integrated tag 8 and LFR2](read-ring-scaling.md#integrated-read-ring-comparison) | 36 pairs; no new-protocol RNRs or long stalls, 11/12 throughput targets met |
 | 2026-12-28 | [Libfabric token preposting](read-ring-scaling.md#libfabric-token-preposting) | Eight prototype runs, one failed baseline attempt; [128 LFR1 connections](read-ring-scaling.md#lfr1-verification) without RNRs or retries |
