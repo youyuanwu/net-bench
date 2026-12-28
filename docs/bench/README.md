@@ -9,6 +9,8 @@ Their commands and defaults are not instructions for the standalone runner.
 
 | Date (UTC) | Environment | Case | Coverage |
 |---|---|---|---|
+| 2026-12-28 | [Azure MANA, Standard_F2als_v7](azure-mana-f2als-v7/current/README.md) | [Interrupted 23-flavor rerun](azure-mana-f2als-v7/current/matched-echo.md#partial-rerun) | 11 depth-4 echo samples; DPDK client VMBus ring allocation failed before traffic on attempt 12 |
+| 2026-12-28 | [Azure MANA, Standard_F2als_v7](azure-mana-f2als-v7/current/README.md) | [Matched 64-byte echo](azure-mana-f2als-v7/current/matched-echo.md#completed-five-flavor-study) | 30 trials at depths 4 and 32 across TCP and native/libfabric SEND/RECV and read-ring |
 | 2026-12-28 | [Azure MANA, Standard_F2als_v7](azure-mana-f2als-v7/current/README.md) | [SEND/RECV readiness and pipeline sizing](azure-mana-f2als-v7/current/send-recv.md) | 16 libfabric sizing pairs across echo and TLS gRPC, plus a separate native echo check |
 | 2026-12-28 | [Azure MANA, Standard_F2als_v7](azure-mana-f2als-v7/current/README.md) | [Native depth-32 balanced repeat](azure-mana-f2als-v7/current/read-ring-scaling.md#native-depth-32-balanced-repeat) | Eight timing and eight feedback diagnostic pairs; earlier loss did not reproduce |
 | 2026-12-28 | [Azure MANA, Standard_F2als_v7](azure-mana-f2als-v7/current/README.md) | [Integrated read-ring comparison](azure-mana-f2als-v7/current/read-ring-scaling.md#integrated-read-ring-comparison) | 36 pairs; native 64 B echo at depth 32 missed the throughput target |

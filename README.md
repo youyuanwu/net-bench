@@ -5,6 +5,9 @@ combining backend, provider, polling and threading flags. The collector owns
 planning, execution and reports. The [Rust workspace](Cargo.toml) owns all
 four endpoint pairs.
 
+The [64-byte echo report](docs/bench/azure-mana-f2als-v7/current/matched-echo.md)
+separates a completed five-flavor comparison from the expanded rerun
+that stopped on a DPDK startup failure.
 See the [matched Azure scoreboard](docs/bench/azure-mana-f2als-v7/current/matched.md)
 for echo and TLS gRPC latency and worker scaling across six transport families.
 See [benchmark results and methodology](docs/bench/README.md) for the

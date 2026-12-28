@@ -48,6 +48,11 @@ The [default reservation](../README.md#azure-dpdk-host-preparation) is
 These are observed values, not limits. Leave ordinary memory available:
 the [NetVSC channel rings](bench/azure-mana-f2als-v7/current/peak-throughput.md#nic-failures-and-recovery)
 need contiguous kernel allocations outside the hugepage pool.
+On Linux 7.0 each additional UIO subchannel needs a single 4 MiB block.
+If NetVSC reports `open subchannel failed: -2`, check the kernel log for
+`vmbus_open subchannel failed: -12` and an order-10 allocation failure.
+Neither `MemAvailable` nor a count of free hugepages rules this out. See
+the [allocator dump and preflight limitations](bench/azure-mana-f2als-v7/current/matched-echo.md#why-available-memory-did-not-predict-startup).
 
 - **Multiple queues:** Use DPDK 25.11.3 on the build controller and DPDK
   hosts. Each endpoint selects the last RX queue to distribute ARP replies.
