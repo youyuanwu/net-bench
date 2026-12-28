@@ -3,7 +3,7 @@
 mod echo;
 
 pub use echo::{measure, stream_echo_conn};
-use libfabric_io::{ByteStream, Endpoint, Fabric, FabricInfo, Listener, Shared, StreamDriver};
+use libfabric_io::{ByteStream, Fabric, FabricInfo, Listener, Shared, StreamDriver};
 use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::task::JoinSet;
@@ -129,8 +129,11 @@ impl Options {
         let connection = match (self.transport.as_str(), self.fd()) {
             ("read-ring", true) => fabric.connect_read_ring_fd(SETUP)?,
             ("read-ring", false) => fabric.connect_read_ring(SETUP)?,
-            (_, true) => self.stream(fabric.connect_fd(SETUP)?)?,
-            (_, false) => self.stream(fabric.connect(SETUP)?)?,
+            ("send-recv", true) => fabric.connect_stream_fd(SETUP)?,
+            ("send-recv", false) => fabric.connect_stream(SETUP)?,
+            ("credit-ring", true) => fabric.connect_fd(SETUP)?.into_shared_credit_ring()?,
+            ("credit-ring", false) => fabric.connect(SETUP)?.into_shared_credit_ring()?,
+            _ => return Err("unsupported libfabric stream".into()),
         };
         Ok(self.start(connection, tasks))
     }
@@ -139,18 +142,13 @@ impl Options {
         let connection = match (self.transport.as_str(), self.fd()) {
             ("read-ring", true) => listener.accept_read_ring_fd(SETUP)?,
             ("read-ring", false) => listener.accept_read_ring(SETUP)?,
-            (_, true) => self.stream(listener.accept_fd(SETUP)?)?,
-            (_, false) => self.stream(listener.accept(SETUP)?)?,
+            ("send-recv", true) => listener.accept_stream_fd(SETUP)?,
+            ("send-recv", false) => listener.accept_stream(SETUP)?,
+            ("credit-ring", true) => listener.accept_fd(SETUP)?.into_shared_credit_ring()?,
+            ("credit-ring", false) => listener.accept(SETUP)?.into_shared_credit_ring()?,
+            _ => return Err("unsupported libfabric stream".into()),
         };
         Ok(self.start(connection, tasks))
-    }
-
-    fn stream(&self, ep: Endpoint) -> Result<Connection> {
-        Ok(match self.transport.as_str() {
-            "send-recv" => ep.into_shared_stream()?,
-            "credit-ring" => ep.into_shared_credit_ring()?,
-            _ => return Err("unsupported libfabric stream".into()),
-        })
     }
 
     fn start(&self, (stream, driver): Connection, tasks: &mut JoinSet<Result>) -> Stream {
