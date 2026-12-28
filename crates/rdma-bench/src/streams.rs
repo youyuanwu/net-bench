@@ -129,7 +129,18 @@ impl PollMode {
     ) -> BenchResult<CompletionMode> {
         match self {
             Self::Fd => return Ok(CompletionMode::Fd),
-            Self::BusyPoll => return Ok(CompletionMode::BusyPoll),
+            Self::BusyPoll => {
+                if transport == "read-ring" {
+                    let limit = 1024 / (ReadRingConfig::default().recv_pipeline + 2);
+                    if connections > limit {
+                        return Err(format!(
+                            "read-ring busy-poll supports at most {limit} connections"
+                        )
+                        .into());
+                    }
+                }
+                return Ok(CompletionMode::BusyPoll);
+            }
             Self::Blocking => return Err("blocking requires --transport rsocket".into()),
             Self::SharedFd => {}
         }
@@ -881,8 +892,8 @@ mod tests {
             (StreamRole::Acceptor, "send-recv", 1, 8, 40),
             (StreamRole::Connector, "send-recv", 8, 36, 76),
             (StreamRole::Acceptor, "send-recv", 8, 36, 72),
-            (StreamRole::Connector, "read-ring", 1, 176, 180),
-            (StreamRole::Acceptor, "read-ring", 32, 176, 180),
+            (StreamRole::Connector, "read-ring", 1, 176, 520),
+            (StreamRole::Acceptor, "read-ring", 32, 176, 520),
             (StreamRole::Connector, "credit-ring", 1, 132, 268),
             (StreamRole::Acceptor, "credit-ring", 32, 132, 268),
             (StreamRole::Connector, "rrsocket", 1, 1536, 1552),
@@ -895,6 +906,13 @@ mod tests {
                 CompletionMode::SharedFdSized(QueueDepths { send, recv })
             );
         }
+    }
+
+    #[test]
+    fn busy_read_ring_reserves_the_token_and_fin() {
+        let mode = |n| PollMode::BusyPoll.driver_mode(StreamRole::Connector, "read-ring", n, 256);
+        assert_eq!(mode(7).unwrap(), CompletionMode::BusyPoll);
+        assert!(mode(8).is_err());
     }
 
     #[test]

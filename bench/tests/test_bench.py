@@ -39,7 +39,9 @@ class FlavorTests(unittest.TestCase):
             flavor="rdma-read", workload="echo", backend="rdma", transport="read-ring", threading="shared",
             mode="stream-echo", threads=1, payload=64, connections=1, in_flight=64,
             warmup=0, duration=3, target_rps=100, completion_mode="shared-fd", api_version="v3",
-            ring_max_msg=4096, ring_queue_depth=43, ring_capacity=131072))
+            ring_max_msg=4096, ring_queue_depth=43, ring_capacity=131072, ring_protocol="tag-8",
+            ring_recv_window=128, ring_refresh_low=32, ring_send_depth=44, ring_recv_depth=130,
+            ring_send_cq_entries=44, ring_recv_cq_entries=130))
 
     def test_collect_matches_named_echo_cases_across_flavors(self):
         regular = ("tcp", "rdma-read", "fabric-read", "rsocket", "dpdk-adaptive", "xdp-adaptive")
@@ -147,6 +149,8 @@ class FlavorTests(unittest.TestCase):
                         self.assertEqual(flags["--completion-mode"], completion)
                         self.assertNotIn("--threading", flags)
                         self.assertEqual(flags.get("--ring-capacity"), "131072" if backend == "rdma" and ring else None)
+                        window = "128" if backend == "rdma" else "256"
+                        self.assertEqual(flags.get("--ring-recv-window"), window if suffix == "-read" else None)
                         self.assertEqual((flags.get("--ring-max-msg"), flags.get("--ring-queue-depth")),
                                          tuple(map(str, ring)) if ring else (None, None))
 
@@ -671,20 +675,23 @@ class PreflightTests(unittest.TestCase):
 
     def test_shared_cq_boundaries_do_not_reject_dedicated_fd(self):
         _, points = plan("--profile", "smoke", "--flavor", "rdma-read-fd,rdma-read,rdma-read-busy",
-                         "--connections", "22,23,45,46")
+                         "--connections", "7,8,15,16")
         allowed, excluded = preflight.partition(points, self.hosts, False)
         self.assertEqual([(e.point.flavor.name, e.point.load.connections) for e in excluded],
-                         [("rdma-read-busy", 23), ("rdma-read-busy", 45),
-                          ("rdma-read", 46), ("rdma-read-busy", 46)])
+                         [("rdma-read-busy", 8), ("rdma-read-busy", 15),
+                          ("rdma-read", 16), ("rdma-read-busy", 16)])
         self.assertEqual(len(allowed), 8)
-        self.assertIn("need 2070, limit 2048", excluded[2].reason)
+        self.assertIn("need 1040, limit 1024", excluded[0].reason)
+        self.assertIn("need 2080, limit 2048", excluded[2].reason)
 
     def test_native_ring_memory_and_credit_cq_boundaries(self):
         _, rings = plan("--profile", "smoke", "--flavor", "rdma-read,rdma-credit")
         client = self.hosts["vm2"]["limits"]
-        client["memlock_bytes"] = 256 * 1024
+        client["memlock_bytes"] = 256 * 1024 + 12 + 8 + 129 + 32
         self.assertEqual(len(preflight.partition(rings, self.hosts, False)[0]), 2)
         client["memlock_bytes"] -= 1
+        self.assertEqual(preflight.partition(rings, self.hosts, False)[0], rings[1:])
+        client["memlock_bytes"] = 256 * 1024 - 1
         self.assertEqual([e.kind for e in preflight.partition(rings, self.hosts, False)[1]],
                          ["capacity", "capacity"])
         client["memlock_bytes"] = -1
@@ -737,20 +744,25 @@ class PreflightTests(unittest.TestCase):
         self.assertIn("memlock bytes", preflight.partition(points, self.hosts, False)[1][0].reason)
 
     def test_libfabric_read_ring_counts_registered_notification_sample_and_write_slots(self):
-        info = dict(tx=128, rx=128, threading="FI_THREAD_SAFE", max_msg_size=65536, cq_data_size=4,
+        info = dict(tx=384, rx=384, threading="FI_THREAD_SAFE", max_msg_size=65536, cq_data_size=4,
                     order=["FI_ORDER_SAS", "FI_ORDER_WAW", "FI_ORDER_WAS", "FI_ORDER_SAW"],
                     caps=["FI_RMA", "FI_READ", "FI_WRITE", "FI_REMOTE_READ", "FI_REMOTE_WRITE"],
                     protocol="FI_PROTO_RDMA_CM_IB_RC", max_order_waw_size=65536, posted=True,
                     mr_mode=["FI_MR_VIRT_ADDR", "FI_MR_LOCAL"])
         for host in self.hosts.values():
-            host["limits"]["devices"]["nic"]["fabric"] = info
-        _, points = plan("--profile", "smoke", "--flavor", "fabric-read-busy", "--connections", "1,170,171,192")
+            host["limits"]["devices"]["nic"].update(fabric=info, max_mr=850)
+        _, points = plan("--profile", "smoke", "--flavor", "fabric-read-busy", "--connections", "1,170,171")
         points = [replace(p, server="nic", client="nic") for p in points]
         allowed, excluded = preflight.partition(points, self.hosts, False)
         self.assertEqual(allowed, points[:2])
-        self.assertIn("max_mr: need 9216, limit 8192", excluded[-1].reason)
+        self.assertIn("max_mr: need 855, limit 850", excluded[0].reason)
         client = self.hosts["vm2"]["limits"]
-        client["memlock_bytes"] = 65536 + 8 + 44 + 4 + 4096
+        record = points[0].archive()
+        self.assertEqual((record["ring_protocol"], record["ring_recv_window"], record["ring_refresh_low"],
+                          record["ring_cq_entries"]), ("LFR2", 256, 64, 516))
+        with patch.dict(client["devices"]["nic"], max_cqe=515):
+            self.assertIn("max_cqe: need 516", preflight.partition(points[:1], self.hosts, False)[1][0].reason)
+        client["memlock_bytes"] = 65536 + 12 + 257 + 8 + 4096
         self.assertEqual(preflight.partition(points[:1], self.hosts, False), (points[:1], []))
         client["memlock_bytes"] -= 1
         self.assertIn("memlock", preflight.partition(points[:1], self.hosts, False)[1][0].reason)
@@ -838,11 +850,11 @@ class PreflightTests(unittest.TestCase):
     mode: [ FI_RX_CQ_DATA, FI_LOCAL_MR ]
     fi_tx_attr:
         msg_order: [ FI_ORDER_SAS, FI_ORDER_WAW, FI_ORDER_WAS, FI_ORDER_SAW ]
-        size: 45
+        size: 258
     fi_rx_attr:
         mode: [ ]
         msg_order: [ FI_ORDER_SAS, FI_ORDER_WAW, FI_ORDER_WAS, FI_ORDER_SAW ]
-        size: 45
+        size: 258
     fi_ep_attr:
         protocol: FI_PROTO_RDMA_CM_IB_RC
         max_msg_size: 65536
@@ -856,12 +868,12 @@ class PreflightTests(unittest.TestCase):
         _, points = plan("--profile", "smoke", "--flavor", "fabric-read,fabric-credit")
         server = self.hosts["vm1"]["limits"]["devices"]["nic"]
         server["fabric"] = info
-        self.hosts["vm2"]["limits"]["devices"]["other"] = dict(server, fabric=dict(info, rx=44))
+        self.hosts["vm2"]["limits"]["devices"]["other"] = dict(server, fabric=dict(info, rx=257))
         self.hosts["vm2"]["libfabric_device"] = "other"
         allowed, (skip,) = preflight.partition(points, self.hosts, False)
         self.assertEqual(allowed, [replace(points[1], server="nic", client="other")])
         self.assertEqual(skip.role, "client")
-        self.assertIn("need 45, limit 44", skip.reason)
+        self.assertIn("need 258, limit 257", skip.reason)
         info["cq_data_size"] = 2
         self.assertEqual(preflight.partition(points, self.hosts, False)[0], [])
 
@@ -880,7 +892,7 @@ class PreflightTests(unittest.TestCase):
             self.assertEqual(archive["points"], [])
             self.assertEqual(archive["exclusions"][0]["point"]["connections"], 16)
             self.assertIn("echo / efficiency", (directory / "report.md").read_text())
-            self.assertIn("need 720, limit 512", (directory / "report.md").read_text())
+            self.assertIn("need 2080, limit 512", (directory / "report.md").read_text())
             self.assertEqual(len((directory / "summary.csv").read_text().splitlines()), 1)
 
 

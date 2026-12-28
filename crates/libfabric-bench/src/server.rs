@@ -1,5 +1,5 @@
 use clap::Parser;
-use libfabric_io_bench::{Options, Result, SETUP, drain, run, stream_echo_conn};
+use libfabric_io_bench::{Options, Result, drain, run, stream_echo_conn};
 use std::net::SocketAddr;
 use tokio::task::JoinSet;
 
@@ -26,12 +26,7 @@ fn main() -> Result {
         let mut tasks = JoinSet::new();
         // Finish all blocking accepts before measurement.
         for _ in 0..opts.connections {
-            let ep = if opts.fd() {
-                listener.accept_fd(SETUP)?
-            } else {
-                listener.accept(SETUP)?
-            };
-            let stream = opts.start(ep, &mut tasks)?;
+            let stream = opts.accept(&mut listener, &mut tasks)?;
             if let Some(acceptor) = tls.clone() {
                 tasks.spawn(async move { Ok(bench_common::grpc::serve(stream, acceptor).await?) });
             } else {

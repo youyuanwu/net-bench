@@ -5,6 +5,8 @@ combining backend, provider, polling and threading flags. The collector owns
 planning, execution and reports. The [Rust workspace](Cargo.toml) owns all
 four endpoint pairs.
 
+See the [matched Azure scoreboard](docs/bench/azure-mana-f2als-v7/current/matched.md)
+for echo and TLS gRPC latency and worker scaling across six transport families.
 See [benchmark results and methodology](docs/bench/README.md) for the
 historical Azure MANA and local RXE studies, how to read their tables,
 and what to record when publishing a new collection.
@@ -165,7 +167,17 @@ Select other polling modes and transports explicitly:
 All flavors support echo and TLS gRPC. HTTP/1.1 is limited to kernel TCP
 and native RDMA FD and SharedFd. Libfabric's shared Tokio scheduling is
 distinct from native SharedFd.
-Both read-ring implementations use a 4096-byte WRITE limit and depth 43.
+Both read-ring implementations use a 4096-byte WRITE limit and a local
+send pipeline of 43. **Rebuild both endpoints together:** native tag 8
+and libfabric `LFR2` reject tag 6 and `LFR1`, respectively.
+`fabric-read` and `fabric-read-busy` [prepost the setup receive](libfabric-io/README.md#pipelined-read-ring-streams)
+on both peers before connection establishment, for echo and TLS gRPC.
+The [read-ring protocol](docs/read-ring.md) returns notification slots on
+successful repost, independently of payload consumption. Native advertises
+128 slots and refreshes at 32 remaining; libfabric uses 256 and 64.
+The controller checks `--ring-recv-window` on both binaries and records
+the symmetric window, refresh threshold, wire version and queue requirements
+separately from workload depth.
 Native read-ring and credit-ring each use 128 KiB of receive space and
 128 KiB of send storage per connection, matching rsocket's default payload
 buffers. Native credit-ring uses 32 credits of up to 4096 bytes each;
@@ -423,7 +435,7 @@ the installed supervisor uses the same NIC checks and exclusive lock for
 ```sh
 just bench collect --profile smoke --preflight
 just bench sweep --preflight --flavor rdma-read,rdma-read-busy,rdma-read-fd \
-    --connections 1,22,23,45,46,64 --in-flight 1 --payload 64
+    --connections 1,7,8,15,16,64 --in-flight 1 --payload 64
 just bench collect --local --device rxe0 --preflight
 ```
 
@@ -440,9 +452,13 @@ start does not prove that traffic reached every queue.
 
 Native dedicated FD uses one CQ pair per connection. Shared FD and busy
 polling reserve the aggregate depth in one pair; busy polling is also
-capped at 1,024 entries per direction. For example, the read-ring receive
-depth is 43 + 2, so 64 shared connections need 2,880 entries, exceeding a
-device limit of 2,048. Native credit-ring reserves 33 send and 67 receive
+capped at 1,024 entries per direction. Native read-ring reserves 44 send
+and 130 receive entries per connection (128 plus token and FIN). This fits
+seven busy-poll connections or 15 SharedFd connections on a device with a
+2,048-entry CQ. Use dedicated FD for larger cohorts. The native read ring
+retains six registrations: both payload rings, control, feedback sample,
+notification pool and the token buffer reused during shutdown.
+Native credit-ring reserves 33 send and 67 receive
 entries per connection, so a 1,024-entry busy-poll CQ fits 15 connections.
 Rrsocket requires two send SGEs for wrapped WRITEs. Each connection reserves
 384 send entries and 388 receives (384 advertised DATA credits plus four
@@ -452,9 +468,12 @@ cohorts. The controller records and checks `ring_capacity`, `rrsocket_send_depth
 and `rrsocket_recv_window` independently of application `--in-flight`.
 Memory checks use lower bounds for persistent buffers,
 not a prediction of page rounding, provider overhead or currently free resources.
-With local registration, a libfabric read-ring connection needs at least
-48 regions: two published regions, 44 notification receives, a READ sample
-and one WRITE buffer. More concurrent WRITEs can allocate additional buffers.
+The dedicated libfabric read ring requires depth 258 in each direction
+and 516 combined CQ entries. With local registration it needs at least
+five regions per connection: two published regions, one 257-byte pool for
+257 notification receives, an eight-byte READ sample and one WRITE buffer. More
+concurrent WRITEs can allocate additional buffers. Rebuild both endpoints
+before using this lower bound; older binaries register each receive separately.
 
 The first blocking reason for each excluded point is printed and archived.
 No polling mode, device or transport is substituted. If every point is
@@ -770,6 +789,12 @@ For individual accepts and closes, use `just bench run --flavor dpdk
 local to each queue.
 
 ### Azure MANA smoke checks
+
+**Known issue:** repeated native RDMA runs can reach `ESTABLISHED` and
+then fail during ring setup with WC 12 (`vendor_err=0x1c6`). Three traced
+failures followed recent reuse of the client's RDMA-CM source port.
+See [MANA port reuse: symptoms, counters and mitigation status](docs/bench/azure-mana-f2als-v7/current/setup-retries.md).
+The compatibility libraries below do not prevent this failure.
 
 `just prepare-rdma` checks both hosts for MANA and the affected Ubuntu
 26.04 `ibverbs-providers` version `61.0-2ubuntu3`. `just deploy` repeats
