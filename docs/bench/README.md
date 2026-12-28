@@ -9,6 +9,7 @@ Their commands and defaults are not instructions for the standalone runner.
 
 | Date (UTC) | Environment | Case | Coverage |
 |---|---|---|---|
+| 2026-12-28 | [Azure MANA, Standard_F2als_v7](azure-mana-f2als-v7/current/README.md) | [SEND/RECV readiness and pipeline sizing](azure-mana-f2als-v7/current/send-recv.md) | 16 libfabric sizing pairs across echo and TLS gRPC, plus a separate native echo check |
 | 2026-12-28 | [Azure MANA, Standard_F2als_v7](azure-mana-f2als-v7/current/README.md) | [Native depth-32 balanced repeat](azure-mana-f2als-v7/current/read-ring-scaling.md#native-depth-32-balanced-repeat) | Eight timing and eight feedback diagnostic pairs; earlier loss did not reproduce |
 | 2026-12-28 | [Azure MANA, Standard_F2als_v7](azure-mana-f2als-v7/current/README.md) | [Integrated read-ring comparison](azure-mana-f2als-v7/current/read-ring-scaling.md#integrated-read-ring-comparison) | 36 pairs; native 64 B echo at depth 32 missed the throughput target |
 | 2026-12-28 | [Azure MANA, Standard_F2als_v7](azure-mana-f2als-v7/current/README.md) | [Libfabric token preposting](azure-mana-f2als-v7/current/read-ring-scaling.md#libfabric-token-preposting) | Late vs server-only vs both endpoints; eight completed runs and one stopped baseline attempt |

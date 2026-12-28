@@ -13,6 +13,14 @@ from .base import Backend, STREAM_MODES
 FRAME = 65536
 
 
+def registration_checks(host, role, caps, checks, registrations, largest, locked):
+    checks.extend([("max_mr", registrations, caps.max_mr), ("max_mr_size", largest, caps.max_mr_size)])
+    if host.memlock_bytes is None:
+        raise ValueError(f"missing {role} memlock limit")
+    if host.memlock_bytes >= 0:
+        checks.append(("memlock bytes", locked, host.memlock_bytes))
+
+
 class Verbs(Backend):
     uses_rdma = True
     credit_limits = (4096, 32)
@@ -49,12 +57,7 @@ class Verbs(Backend):
         if problem:
             return problem
         if regions:
-            checks.extend([("max_mr", len(regions) * qps, caps.max_mr),
-                           ("max_mr_size", max(regions), caps.max_mr_size)])
-            if host.memlock_bytes is None:
-                raise ValueError(f"missing {role} memlock limit")
-            if host.memlock_bytes >= 0:
-                checks.append(("memlock bytes", sum(regions) * count, host.memlock_bytes))
+            registration_checks(host, role, caps, checks, len(regions) * qps, max(regions), sum(regions) * count)
         for resource, need, limit in checks:
             if need > limit:
                 return "capacity", f"{device} {resource}: need {need}, limit {limit}"
@@ -112,9 +115,7 @@ class Rdma(Verbs):
         # Count persistent registrations, not temporary tokens or provider overhead.
         load, transport = point.load, point.flavor.transport
         if transport == "send-recv":
-            send = load.in_flight + 1
-            recv = max(2 * load.in_flight, 8) + (3 if role == "client" else 2)
-            size = min(load.payload, FRAME) if load.workload == "echo" else FRAME
+            send, recv, size = load.send_recv_pools(role)
             depth, regions = max(send, recv), [send * size, recv * size]
         elif transport == "rrsocket":
             if caps.max_sge is None:
@@ -202,13 +203,28 @@ class Libfabric(Verbs):
         problem = fabric_problem(transport, info)
         if problem:
             return ("provider", problem), []
+        qps = point.load.connections * (2 if local else 1)
+        if transport == "send-recv":
+            send, recv, size = point.load.send_recv_pools(role)
+            entries = send + recv
+            checks.extend([("verbs transmit depth", send, info.tx), ("verbs receive depth", recv, info.rx),
+                           ("max_qp_wr", max(send, recv), caps.max_qp_wr), ("max_cq", qps, caps.max_cq),
+                           ("max_cqe", entries, caps.max_cqe)])
+            if "FI_MR_LOCAL" in info.mr_mode:
+                # One MR per slot. A local client and server share the device, not memlock.
+                slots = entries
+                if local:
+                    other = "server" if role == "client" else "client"
+                    slots += send + point.load.send_recv_pools(other)[1]
+                registration_checks(host, role, caps, checks, slots * point.load.connections, size,
+                                    entries * size * point.load.connections)
+            return None, []
         if transport == "read-ring":
             read_limits(caps, checks, role, transport)
         queue = point.ring_queue_depth
-        required = {"read-ring": point.ring_recv_window + 2, "credit-ring": 2 * queue + 3, "send-recv": 1}[transport]
+        required = {"read-ring": point.ring_recv_window + 2, "credit-ring": 2 * queue + 3}[transport]
         depth = min(info.tx, info.rx, required if transport == "read-ring" else 128)
-        entries = 2 * depth + (128 if transport != "send-recv" and not info.posted else 0)
-        qps = point.load.connections * (2 if local else 1)
+        entries = 2 * depth + (128 if not info.posted else 0)
         checks.extend([("verbs queue depth", required, depth), ("max_qp_wr", required, caps.max_qp_wr),
                        ("max_cq", qps, caps.max_cq), ("max_cqe", entries, caps.max_cqe)])
         regions = []
@@ -219,8 +235,6 @@ class Libfabric(Verbs):
                 regions.extend([required - 1, 8, point.ring_max_msg])
         elif transport == "credit-ring":
             regions = [queue * FRAME + 1] + [FRAME] * queue
-        elif "FI_MR_LOCAL" in info.mr_mode:
-            regions = [FRAME] * (2 * min(depth, 8))
         return None, regions
 
     def endpoint(self, point: BenchmarkPoint, role: Role, address: str, *,

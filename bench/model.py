@@ -71,6 +71,12 @@ class Load:
     def client_timeout(self) -> int:
         return self.warmup + self.duration + 30 + self.connections
 
+    def send_recv_pools(self, role: Role) -> tuple[int, int, int]:
+        """Native and libfabric SEND/RECV: send slots, posted receives and bytes per slot."""
+        recv = max(2 * self.in_flight, 8) + (3 if role == "client" else 2)
+        size = min(self.payload, 65536) if self.workload == "echo" else 65536
+        return self.in_flight + 1, recv, size
+
 
 @dataclass(frozen=True)
 class Flavor:
@@ -169,6 +175,12 @@ class BenchmarkPoint:
             data["api_version"] = "v3"
         if f.backend == "libfabric":
             data["provider"] = "verbs"
+            if f.transport == "send-recv":
+                send, client_recv, size = self.load.send_recv_pools("client")
+                _, server_recv, _ = self.load.send_recv_pools("server")
+                data.update(send_slots=send, slot_bytes=size, client_recv_slots=client_recv,
+                            server_recv_slots=server_recv, client_cq_entries=send + client_recv,
+                            server_cq_entries=send + server_recv)
         if self.mana:
             data["mana_provider"] = MANA_PROVIDER
         for role, binding in (("server", self.server), ("client", self.client)):

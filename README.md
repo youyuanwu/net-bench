@@ -172,6 +172,14 @@ send pipeline of 43. **Rebuild both endpoints together:** native tag 8
 and libfabric `LFR2` reject tag 6 and `LFR1`, respectively.
 `fabric-read` and `fabric-read-busy` [prepost the setup receive](libfabric-io/README.md#pipelined-read-ring-streams)
 on both peers before connection establishment, for echo and TLS gRPC.
+`fabric-send` and `fabric-send-busy` likewise [prepost the SEND/RECV window](libfabric-io/README.md#sendrecv-byte-streams)
+on both peers. This covers startup, not receive exhaustion during traffic.
+Like native SEND/RECV, they derive sizing from `--in-flight` (`n`):
+`n + 1` sends and `max(8, 2*n)` receives plus three client or two server
+slots. Echo slots are payload-sized up to 64 KiB; TLS gRPC uses 64 KiB.
+Rebuild both libfabric binaries before running: the controller now records
+these counts and checks each provider queue, combined CQ and registered
+memory budget instead of assuming eight slots per direction.
 The [read-ring protocol](docs/read-ring.md) returns notification slots on
 successful repost, independently of payload consumption. Native advertises
 128 slots and refreshes at 32 remaining; libfabric uses 256 and 64.

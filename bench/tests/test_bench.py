@@ -769,6 +769,37 @@ class PreflightTests(unittest.TestCase):
         info["mr_mode"].remove("FI_MR_LOCAL")
         self.assertEqual(preflight.partition(points[:1], self.hosts, False), (points[:1], []))
 
+    def test_libfabric_send_recv_admits_asymmetric_queues_and_counts_every_slot(self):
+        _, (point,) = plan("--profile", "smoke", "--flavor", "fabric-send-busy", "--payload", "64",
+                          "--in-flight", "128", "--connections", "2")
+        point = replace(point, server="nic", client="nic")
+        record = point.archive()
+        self.assertEqual((record["send_slots"], record["server_recv_slots"], record["client_recv_slots"],
+                          record["slot_bytes"], record["server_cq_entries"], record["client_cq_entries"]),
+                         (129, 258, 259, 64, 387, 388))
+        for host, recv in zip(self.hosts.values(), (258, 259)):
+            info = dict(tx=129, rx=recv, order=["FI_ORDER_SAS"], max_msg_size=65536, threading="FI_THREAD_SAFE",
+                        mr_mode=["FI_MR_LOCAL"], caps=[], cq_data_size=0, max_order_waw_size=0,
+                        protocol="FI_PROTO_RDMA_CM_IB_RC", posted=False)
+            limits = host["limits"]
+            caps = limits["devices"]["nic"]
+            caps.update(fabric=info, max_cqe=129 + recv, max_mr=2 * (129 + recv))
+            limits["memlock_bytes"] = caps["max_mr"] * 64
+        self.assertEqual(preflight.partition([point], self.hosts, False), ([point], []))
+        for target, key, expected in [(info, "tx", "transmit depth"), (info, "rx", "receive depth"),
+                                      (caps, "max_cqe", "max_cqe"), (caps, "max_mr", "max_mr"),
+                                      (limits, "memlock_bytes", "memlock bytes")]:
+            with self.subTest(key=key), patch.dict(target, {key: target[key] - 1}):
+                _, (skip,) = preflight.partition([point], self.hosts, False)
+                self.assertEqual(skip.role, "client")
+                self.assertIn(expected, skip.reason)
+        grpc = replace(point, load=replace(point.load, workload="grpc"), mode="rh2")
+        self.assertIn("memlock bytes", preflight.partition([grpc], self.hosts, False)[1][0].reason)
+        with patch.dict(caps, max_mr=1550):
+            self.assertEqual(preflight.partition([point], self.hosts["vm2"], True), ([point], []))
+            caps["max_mr"] -= 1
+            self.assertIn("max_mr: need 1550", preflight.partition([point], self.hosts["vm2"], True)[1][0].reason)
+
     def test_client_headroom_and_registered_memory_are_per_endpoint(self):
         _, points = plan("--profile", "smoke", "--flavor", "rdma-send,tcp", "--in-flight", "4")
         client = self.hosts["vm2"]["limits"]
