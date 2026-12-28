@@ -5,9 +5,11 @@ from dataclasses import replace
 from pathlib import Path
 import subprocess
 
-from archive import reader, sample_path, writer
+from archive import writer
 from archive.writer import save as save
 from backends import NIC_BACKENDS, adapter
+from experiment.execute import run_trials
+from experiment.schedule import repeated
 import local
 import preflight
 import report
@@ -43,23 +45,8 @@ def revision(repo):
 
 
 def run(points: list[BenchmarkPoint], cfg: Settings, directory: Path, measure, *, prefix=""):
-    def sample(index, repeat):
-        point = points[index]
-        record = point.archive()
-        dest = sample_path(directory, index, repeat, prefix)
-        if dest.exists():
-            reader.read_sample(dest, record)
-            return
-        load = point.load
-        rate = f", target {load.target_rps} req/s" if load.target_rps is not None else ""
-        workers = f"{load.threads} worker(s), " if prefix else ""
-        print(f"{dest.stem}: {point.flavor.name} {report.workload_label(record)} {load.payload} B, {workers}"
-              f"{load.connections} connections, depth {load.in_flight}{rate}", flush=True)
-        writer.capture(dest, record, lambda work: measure(point, work), save_logs=cfg.save_logs)
-
-    for index in range(len(points)):
-        for repeat in range(1, cfg.repeats + 1):
-            sample(index, repeat)
+    trials = repeated(points, cfg.repeats, prefix=prefix)
+    run_trials(trials, directory, measure, save_logs=cfg.save_logs)
 
 
 def prepare(args, settings: Settings, points: list[BenchmarkPoint]):

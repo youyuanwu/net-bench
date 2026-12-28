@@ -21,6 +21,8 @@ import preflight
 import rdma_probe
 import report
 from backends import adapter
+from experiment.execute import run_trials
+from experiment.schedule import repeated
 from model import Nic
 
 
@@ -925,6 +927,34 @@ class PreflightTests(unittest.TestCase):
             self.assertIn("echo / efficiency", (directory / "report.md").read_text())
             self.assertIn("need 2080, limit 512", (directory / "report.md").read_text())
             self.assertEqual(len((directory / "summary.csv").read_text().splitlines()), 1)
+
+
+class TrialTests(unittest.TestCase):
+    def test_reordered_partial_schedule_resumes_by_point_and_repeat(self):
+        settings, points = plan("--profile", "smoke", "--flavor", "tcp", "--connections", "1,2", "--repeats", "2")
+        trials = list(repeated(points, settings.repeats))
+        calls = []
+
+        def measure(point, work):
+            calls.append(point.load.connections)
+            collect.save(work / "bench-client.json", dict(
+                point.archive(), result_version=1, payload_bytes=64, duration_secs=3, errors=0,
+                total_requests=len(calls) * 3, throughput_rps=len(calls), cpu_us_per_op=1,
+                peak_rss_kb=1024, latency_us=dict(p50=1, p99=2)))
+
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            root = Path(tmp)
+            results = root / "results"
+            results.mkdir()
+            run_trials([trials[3], trials[0]], root, measure, save_logs=False)
+            collect.run(points, settings, root, measure)
+            self.assertEqual(calls, [2, 1, 1, 2])
+            self.assertEqual([json.loads(path.read_text())["throughput_rps"] for path in sorted(results.iterdir())],
+                             [2, 3, 4, 1])
+            saved = results / "00001-2.json"
+            collect.save(saved, dict(json.loads(saved.read_text()), errors=1))
+            with self.assertRaisesRegex(ValueError, "errors"):
+                run_trials(reversed(trials), root, self.fail, save_logs=False)
 
 
 class PeakTests(unittest.TestCase):

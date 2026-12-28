@@ -910,6 +910,15 @@ benchmark points](bench/model.py). Discovery produces resolved copies with
 per-endpoint bindings. The models' `archive()` methods preserve the flat JSON
 fields used for reports and exact resume checks.
 
+The [scheduler](bench/experiment/schedule.py) assigns each trial a point
+position, repeat number and optional stage prefix. The
+[executor](bench/experiment/execute.py) uses that identity to revalidate
+existing results on resume, then runs missing trials in schedule order.
+The [peak search policy](bench/experiment/peak.py) selects each stage from
+validated results, using the same ranking rules during collection and
+offline replay. Peak filenames use the position within the selected
+stage, not the index in the full grid.
+
 The [archive writer](bench/archive/writer.py) stages each attempt and
 publishes it only after [validation](bench/archive/validation.py).
 Resume and offline replay use the same [archive reader](bench/archive/reader.py).
