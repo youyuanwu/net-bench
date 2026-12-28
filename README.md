@@ -70,9 +70,17 @@ cargo test --locked --release -j 2 --workspace
 - [xdp-bench](crates/xdp-bench) builds `xdp-bench-{client,server}` for
   userspace TCP over AF_XDP.
 - [bench-common](crates/bench-common) shares the stream echo and TLS gRPC loops, request
-  schedule, histogram, client CPU/RSS sampler, pacing and report arguments,
+  schedule, [measurement aggregation](crates/bench-common/src/measurement/aggregate.rs),
+  [client CPU/RSS sampler](crates/bench-common/src/measurement/resources.rs), pacing and report arguments,
   [result format](crates/bench-common/src/report.rs) and
   [server lifecycle events](crates/bench-common/src/lifecycle.rs).
+
+Workloads decide which completions fall inside the measurement window.
+Each client task records latency and errors locally. Aggregation groups
+multiplexed RPC slots by connection and merges histograms before computing
+percentiles. Queue-local workers contribute to one process-wide CPU/RSS
+sample. The [client measurement](crates/bench-common/src/measurement.rs)
+reports run totals, not per-connection statistics.
 
 **Redeploy both endpoints before collecting new samples.** The runners now
 require structured server events and versioned client results. Run `just deploy`

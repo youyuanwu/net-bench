@@ -10,7 +10,6 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -25,10 +24,9 @@ use tokio_openssl::SslStream;
 
 use crate::common::BenchResult;
 use crate::common::{ClientOpts, ServerOpts, connect_with_retry};
-use crate::metrics::BenchMetrics;
 use crate::tls_common;
 use bench_common::load::{RateSchedule, per_conn_rate};
-use bench_common::{Measurement, spawn_resource_sampler};
+use bench_common::{ConnectionMeasurement, Measurement, RunMeasurement, spawn_resource_sampler};
 
 /// HTTP/1.1 client `SendRequest` handle over the shared body type.
 type H1Sender = hyper::client::conn::http1::SendRequest<Full<Bytes>>;
@@ -175,7 +173,8 @@ async fn run_h1_clients(
     let bench_deadline = warmup_deadline + Duration::from_secs(opts.duration);
     let sampler = spawn_resource_sampler(warmup_deadline, bench_deadline);
 
-    let metrics = BenchMetrics::new(senders.len());
+    let connections = senders.len();
+    let samples: Vec<_> = (0..connections).map(ConnectionMeasurement::new).collect();
 
     // Open-loop: pace each connection at target_rps/connections; None = the
     // default sequential (closed-loop) one-request-at-a-time behavior.
@@ -189,8 +188,7 @@ async fn run_h1_clients(
 
     let mut handles = JoinSet::new();
     let fail_fast = mode == "rh1";
-    for (id, mut sender) in senders.into_iter().enumerate() {
-        let m = metrics.clone();
+    for (id, (mut sender, mut sample)) in senders.into_iter().zip(samples).enumerate() {
         let body = payload.clone().into_bytes();
         let authority = authority.clone();
         handles.spawn(async move {
@@ -222,7 +220,7 @@ async fn run_h1_clients(
                     Ok(req) => req,
                     Err(error) if fail_fast => return Err(std::io::Error::other(error)),
                     Err(_) => {
-                        m.record_error();
+                        sample.record_error();
                         continue;
                     }
                 };
@@ -238,7 +236,7 @@ async fn run_h1_clients(
                             start >= warmup_deadline
                         };
                         if in_window {
-                            m.record(id, done.saturating_duration_since(start)).await;
+                            sample.record_or_count_error(done.saturating_duration_since(start));
                         }
                     }
                     Err(e) if fail_fast => return Err(e),
@@ -250,26 +248,21 @@ async fn run_h1_clients(
                             start >= warmup_deadline
                         };
                         if in_window {
-                            m.record_error();
+                            sample.record_error();
                         }
                     }
                 }
             }
-            Ok(())
+            Ok(sample)
         });
     }
 
-    while let Some(done) = handles.join_next().await {
-        done??;
-    }
-
+    let results = RunMeasurement::collect(connections, handles).await?;
     let resources = sampler.await??;
-    let hist = metrics.merged_histogram().await;
-    let measurement = Measurement::from_histogram(
-        &hist,
+    let measurement = Measurement::from_run(
+        results,
         opts.duration,
         opts.payload,
-        metrics.total_errors.load(Ordering::Relaxed),
         opts.target_rps,
         resources,
     );

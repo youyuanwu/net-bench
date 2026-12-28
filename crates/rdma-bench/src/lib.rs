@@ -1,4 +1,4 @@
-pub use bench_common::{grpc::greeter, metrics};
+pub use bench_common::grpc::greeter;
 
 pub mod common;
 pub mod echo;

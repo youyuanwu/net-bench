@@ -23,20 +23,16 @@ pub async fn measure(
     let sampler = spawn_resource_sampler(start, end);
     let rate = per_conn_rate(target_rps, opts.connections);
     let mut tasks = JoinSet::new();
-    for stream in streams {
+    for (id, stream) in streams.into_iter().enumerate() {
         let payload = payload.clone();
         let depth = opts.in_flight;
-        tasks.spawn(stream_client_conn(stream, payload, depth, start, end, rate));
+        tasks.spawn(stream_client_conn(
+            id, stream, payload, depth, start, end, rate,
+        ));
     }
     let merged = merge_connections(tasks).await?;
-    let measurement = Measurement::from_histogram(
-        &merged,
-        duration,
-        opts.payload,
-        0,
-        target_rps,
-        sampler.await??,
-    );
+    let measurement =
+        Measurement::from_run(merged, duration, opts.payload, target_rps, sampler.await??);
     Ok(opts.report(measurement))
 }
 

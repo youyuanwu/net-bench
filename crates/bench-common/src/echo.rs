@@ -1,8 +1,7 @@
 //! Fixed-size byte echo shared by native and libfabric streams.
 
-use crate::histogram;
 use crate::load::RateSchedule;
-use hdrhistogram::Histogram;
+use crate::{ConnectionMeasurement, RunMeasurement};
 use std::collections::VecDeque;
 use std::io;
 use std::sync::Arc;
@@ -11,31 +10,32 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::task::JoinSet;
 
 pub async fn merge_connections(
-    mut tasks: JoinSet<io::Result<Histogram<u64>>>,
-) -> io::Result<Histogram<u64>> {
-    let mut merged = histogram();
+    mut tasks: JoinSet<io::Result<ConnectionMeasurement>>,
+) -> io::Result<RunMeasurement> {
+    let mut merged = RunMeasurement::new(tasks.len());
     while let Some(done) = tasks.join_next().await {
-        let hist = done??;
-        if hist.is_empty() {
+        let sample = done??;
+        if sample.completed() == 0 {
             return Err(io::Error::other(
                 "stream-echo connection completed no measured requests",
             ));
         }
-        merged.add(&hist).map_err(io::Error::other)?;
+        merged.add(sample)?;
     }
     Ok(merged)
 }
 
 pub async fn stream_client_conn(
+    connection: usize,
     stream: impl AsyncRead + AsyncWrite + Unpin,
     payload: Arc<[u8]>,
     depth: usize,
     warmup: Instant,
     end: Instant,
     open_loop: Option<f64>,
-) -> io::Result<Histogram<u64>> {
+) -> io::Result<ConnectionMeasurement> {
     let (mut rd, mut wr) = tokio::io::split(stream);
-    let mut hist = histogram();
+    let mut sample = ConnectionMeasurement::new(connection);
     let mut sent = VecDeque::with_capacity(depth);
     let mut reply = vec![0; payload.len()];
     let (mut written, mut read) = (0, 0);
@@ -81,7 +81,7 @@ pub async fn stream_client_conn(
                     let now = Instant::now();
                     let in_window = if open_loop.is_some() { now >= warmup } else { stamp >= warmup };
                     if in_window && now < end {
-                        hist.record(now.duration_since(stamp).as_micros() as u64).map_err(io::Error::other)?;
+                        sample.record(now.duration_since(stamp))?;
                     }
                     read = 0;
                 }
@@ -89,7 +89,7 @@ pub async fn stream_client_conn(
         }
     }
     tokio::time::timeout(Duration::from_secs(3), wr.shutdown()).await??;
-    Ok(hist)
+    Ok(sample)
 }
 
 pub async fn stream_echo_conn(mut stream: impl AsyncRead + AsyncWrite + Unpin) -> io::Result<()> {
@@ -104,12 +104,28 @@ pub async fn stream_echo_conn(mut stream: impl AsyncRead + AsyncWrite + Unpin) -
 }
 
 #[tokio::test]
+async fn one_idle_echo_connection_invalidates_the_whole_run() {
+    let mut tasks = JoinSet::new();
+    tasks.spawn(async {
+        let mut sample = ConnectionMeasurement::new(0);
+        sample.record(Duration::from_micros(20))?;
+        Ok(sample)
+    });
+    tasks.spawn(async { Ok(ConnectionMeasurement::new(1)) });
+    assert!(matches!(
+        merge_connections(tasks).await,
+        Err(e) if e.to_string().contains("no measured requests")
+    ));
+}
+
+#[tokio::test]
 async fn partial_io_counts_complete_requests_and_paces_only_new_ones() {
     for rate in [None, Some(1.0)] {
         let (client, server) = tokio::io::duplex(11);
         let echo = tokio::spawn(stream_echo_conn(server));
         let now = Instant::now();
-        let hist = stream_client_conn(
+        let sample = stream_client_conn(
+            0,
             client,
             vec![b'x'; 64].into(),
             4,
@@ -120,9 +136,9 @@ async fn partial_io_counts_complete_requests_and_paces_only_new_ones() {
         .await
         .unwrap();
         if rate.is_some() {
-            assert_eq!(hist.len(), 1);
+            assert_eq!(sample.completed(), 1);
         } else {
-            assert!(hist.len() > 4);
+            assert!(sample.completed() > 4);
         }
         echo.await.unwrap().unwrap();
     }

@@ -1,41 +1,12 @@
-use hdrhistogram::Histogram;
+//! Workloads decide which operations count. Only the final run is serialized.
+
+mod aggregate;
+mod resources;
+
+pub use aggregate::{ConnectionMeasurement, RunMeasurement};
+pub use resources::{ResourceSample, spawn_resource_sampler};
+
 use serde::Serialize;
-use std::io;
-use std::time::Instant;
-use tokio::task::JoinHandle;
-
-pub fn histogram() -> Histogram<u64> {
-    Histogram::new_with_bounds(1, 60_000_000, 3).expect("valid histogram bounds")
-}
-
-fn cpu_seconds() -> io::Result<f64> {
-    let stat = std::fs::read_to_string("/proc/self/stat")?;
-    // Fields 14 and 15 are user and system ticks. The process name can contain ')'.
-    let (_, rest) = stat.rsplit_once(')').ok_or(io::ErrorKind::InvalidData)?;
-    let mut times = rest.split_whitespace().skip(11);
-    let mut ticks = || {
-        times
-            .next()
-            .and_then(|s| s.parse::<u64>().ok())
-            .ok_or(io::ErrorKind::InvalidData)
-    };
-    Ok((ticks()? + ticks()?) as f64 / 100.0)
-}
-
-pub fn spawn_resource_sampler(start: Instant, end: Instant) -> JoinHandle<io::Result<(f64, u64)>> {
-    tokio::spawn(async move {
-        tokio::time::sleep_until(start.into()).await;
-        let before = cpu_seconds()?;
-        tokio::time::sleep_until(end.into()).await;
-        let cpu = cpu_seconds()? - before;
-        let rss = std::fs::read_to_string("/proc/self/status")?
-            .lines()
-            .find_map(|s| s.strip_prefix("VmHWM:"))
-            .and_then(|s| s.split_whitespace().next()?.parse().ok())
-            .ok_or(io::ErrorKind::InvalidData)?;
-        Ok((cpu, rss))
-    })
-}
 
 #[derive(Serialize)]
 pub struct Measurement {
@@ -65,15 +36,20 @@ struct LatencyStats {
 }
 
 impl Measurement {
-    pub fn from_histogram(
-        hist: &Histogram<u64>,
+    pub fn from_run(
+        run: RunMeasurement,
         duration_secs: u64,
         payload_bytes: usize,
-        errors: u64,
         target_rps: Option<u64>,
-        (cpu_seconds, peak_rss_kb): (f64, u64),
+        resources: ResourceSample,
     ) -> Self {
-        let total_requests = hist.len();
+        let ResourceSample {
+            cpu_seconds,
+            peak_rss_kb,
+        } = resources;
+        let total_requests = run.completed();
+        let errors = run.errors();
+        let hist = run.latency;
         Self {
             duration_secs,
             payload_bytes,
@@ -127,17 +103,44 @@ impl Measurement {
 
 #[test]
 fn report_distinguishes_offered_rate_from_completed_work() {
-    let mut hist = histogram();
-    hist.record(12).unwrap();
-    hist.record(28).unwrap();
-    let report = Measurement::from_histogram(&hist, 4, 64, 0, Some(10), (0.25, 1024));
+    use std::time::Duration;
+
+    let mut run = RunMeasurement::new(1);
+    let mut conn = ConnectionMeasurement::new(0);
+    conn.record(Duration::from_micros(12)).unwrap();
+    conn.record(Duration::from_micros(28)).unwrap();
+    run.add(conn).unwrap();
+    let report = Measurement::from_run(
+        run,
+        4,
+        64,
+        Some(10),
+        ResourceSample {
+            cpu_seconds: 0.25,
+            peak_rss_kb: 1024,
+        },
+    );
     let data = serde_json::to_value(report).unwrap();
     assert_eq!(data["throughput_rps"], 0.5);
     assert_eq!(data["target_rps"], 10.0);
     assert_eq!(data["cpu_us_per_op"], 125000.0);
     assert_eq!(data["latency_us"]["avg"], 20.0);
-    let empty = Measurement::from_histogram(&histogram(), 4, 64, 1, None, (0.0, 1024));
+    let mut run = RunMeasurement::new(1);
+    let mut conn = ConnectionMeasurement::new(0);
+    conn.record_error();
+    run.add(conn).unwrap();
+    let empty = Measurement::from_run(
+        run,
+        4,
+        64,
+        None,
+        ResourceSample {
+            cpu_seconds: 0.0,
+            peak_rss_kb: 1024,
+        },
+    );
     let data = serde_json::to_value(empty).unwrap();
+    assert_eq!(data["errors"], 1);
     assert!(data.get("target_rps").is_none());
     assert!(data.get("cpu_us_per_op").is_none());
 }

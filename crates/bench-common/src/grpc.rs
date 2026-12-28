@@ -1,11 +1,10 @@
 //! The same TLS Greeter RPC on shared Tokio channels and queue-local TCP streams.
 
 use crate::load::{RateSchedule, per_conn_rate};
-use crate::{Measurement, metrics::BenchMetrics, spawn_resource_sampler};
+use crate::{ConnectionMeasurement, Measurement, RunMeasurement, spawn_resource_sampler};
 use greeter::greeter_client::GreeterClient;
 use greeter::greeter_server::{Greeter, GreeterServer};
 use greeter::{HelloReply, HelloRequest};
-use hdrhistogram::Histogram;
 use hyper::client::conn::http2;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::service::TowerToHyperService;
@@ -15,7 +14,6 @@ use std::io;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::pin::Pin;
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -213,12 +211,11 @@ pub async fn measure(
     let start = origin + Duration::from_secs(warmup);
     let end = start + Duration::from_secs(duration);
     let sampler = spawn_resource_sampler(start, end);
-    let (hist, errors) = run(clients, payload, depth, start, end, schedule, fail_fast).await?;
-    Ok(Measurement::from_histogram(
-        &hist,
+    let results = run(clients, payload, depth, start, end, schedule, fail_fast).await?;
+    Ok(Measurement::from_run(
+        results,
         duration,
         payload,
-        errors,
         target_rps,
         sampler.await??,
     ))
@@ -232,16 +229,16 @@ async fn run<T>(
     end: Instant,
     schedule: Option<RateSchedule>,
     fail_fast: bool,
-) -> io::Result<(Histogram<u64>, u64)>
+) -> io::Result<RunMeasurement>
 where
     T: GrpcService<Body, ResponseBody = Body> + Clone + Send + 'static,
     T::Future: Send,
     T::Error: Into<tonic::codegen::StdError> + Send,
 {
     let payload = "x".repeat(payload);
-    let mut tasks = JoinSet::new();
     // Paced RPCs use one continuous schedule across warmup and measurement.
     if schedule.is_none() && Instant::now() < start {
+        let mut tasks = JoinSet::new();
         for client in &clients {
             for _ in 0..depth {
                 let mut client = client.clone();
@@ -262,14 +259,22 @@ where
         }
     }
 
-    let metrics = BenchMetrics::new(clients.len() * depth);
-    for (conn, client) in clients.into_iter().enumerate() {
+    let connections = clients.len();
+    // Allocate all histograms before launching the first measured RPC.
+    let slots: Vec<_> = (0..connections)
+        .map(|conn| {
+            (0..depth)
+                .map(|_| ConnectionMeasurement::new(conn))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let mut tasks = JoinSet::new();
+    for (conn, (client, slots)) in clients.into_iter().zip(slots).enumerate() {
         // Each free HTTP/2 slot claims the next time on this connection.
         // Never hold the schedule lock while sleeping or executing the RPC.
         let schedule = schedule.clone().map(|s| Arc::new(Mutex::new(s)));
-        for sub in 0..depth {
+        for mut sample in slots {
             let mut client = client.clone();
-            let metrics = metrics.clone();
             let name = payload.clone();
             let schedule = schedule.clone();
             tasks.spawn(async move {
@@ -294,31 +299,23 @@ where
                     let measured = schedule.is_none() || (start..end).contains(&done);
                     match result {
                         Ok(_) if measured => {
-                            metrics
-                                .record(conn * depth + sub, done.duration_since(sent))
-                                .await
+                            sample.record_or_count_error(done.duration_since(sent));
                         }
                         Ok(_) => {}
                         Err(e) if fail_fast => return Err(io::Error::other(e)),
                         Err(e) => {
                             tracing::trace!(conn, error = %e, "RPC failed");
                             if measured {
-                                metrics.record_error();
+                                sample.record_error();
                             }
                         }
                     }
                 }
-                Ok(())
+                Ok(sample)
             });
         }
     }
-    while let Some(done) = tasks.join_next().await {
-        done??;
-    }
-    Ok((
-        metrics.merged_histogram().await,
-        metrics.total_errors.load(Ordering::Relaxed),
-    ))
+    RunMeasurement::collect(connections, tasks).await
 }
 
 // Tonic Channel requires Send I/O. Only the HTTP/2 request handles can leave
@@ -375,7 +372,7 @@ impl QueueClients {
         start: Instant,
         end: Instant,
         schedule: Option<RateSchedule>,
-    ) -> io::Result<Histogram<u64>> {
+    ) -> io::Result<RunMeasurement> {
         let clients = self
             .senders
             .into_iter()
@@ -387,7 +384,8 @@ impl QueueClients {
                 GreeterClient::with_origin(service, self.origin.clone())
             })
             .collect();
-        let (hist, errors) = run(clients, payload, depth, start, end, schedule, true).await?;
+        let results = run(clients, payload, depth, start, end, schedule, true).await?;
+        let errors = results.errors();
         if errors != 0 {
             return Err(io::Error::other(format!(
                 "{errors} gRPC latency recording errors"
@@ -398,7 +396,7 @@ impl QueueClients {
         }
         self.tasks.close();
         self.tasks.wait().await;
-        Ok(hist)
+        Ok(results)
     }
 }
 
@@ -456,7 +454,7 @@ async fn shared_and_queue_clients_multiplex_tls_rpcs_and_drain() -> io::Result<(
                 // One overdue RPC per connection. Its scheduled time predates
                 // measurement, but its reply arrives inside the window.
                 let schedule = RateSchedule::new(1.0, start - Duration::from_millis(100));
-                let hist = clients
+                let results = clients
                     .measure(
                         64,
                         4,
@@ -465,15 +463,15 @@ async fn shared_and_queue_clients_multiplex_tls_rpcs_and_drain() -> io::Result<(
                         Some(schedule),
                     )
                     .await?;
-                assert_eq!(hist.len(), 2);
-                assert!(hist.min() >= 99_000);
+                assert_eq!(results.completed(), 2);
+                assert!(results.latency.min() >= 99_000);
             } else if local {
                 let clients = QueueClients::connect(streams, address, &cert).await?;
                 let start = Instant::now() + Duration::from_millis(50);
-                let hist = clients
+                let results = clients
                     .measure(8192, 4, start, start + Duration::from_millis(250), None)
                     .await?;
-                assert!(hist.len() >= 8);
+                assert!(results.completed() >= 8);
             } else {
                 let clients = channels(streams, address, &cert).await?;
                 let stats = clients
