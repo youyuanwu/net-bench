@@ -105,7 +105,7 @@ RECV ID was 129 on each side.
 | Token SEND completion | 9,410,055: general error, 21 / `0x3ff` | 9,404,338: retry exhaustion, 12 / `0x1c6` |
 | CM disconnect observed by client | 9,409,232 | - |
 
-The [exchange](../../../../rdma-io/rdma-io/src/v3/stream/ring_io.rs)
+The [exchange](../../../../rdma-io/rdma-io/src/v3/stream/ring_io/setup.rs)
 awaits its SEND before collecting the preposted RECV. It also races
 `qp.closed()`. On the client the receive completion was already dispatched,
 but the disconnect won the race before the SEND result. This explains the
