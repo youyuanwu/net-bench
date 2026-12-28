@@ -2,7 +2,7 @@
 
 import math
 
-from backends import NIC_BACKENDS
+from backends import NIC_BACKENDS, RDMA_BACKENDS
 from model import RXE_COUNTERS
 
 METRICS = ("throughput_rps", "cpu_us_per_op", "peak_rss_kb")
@@ -49,6 +49,17 @@ def sample(path, data, point, *, archived):
         echo_diagnostics(path, data, point)
     elif "echo_diagnostics" in data:
         raise ValueError(f"{path}: unexpected echo_diagnostics")
+    if archived:
+        observations(path, data, point)
+
+
+def observations(path, data, point):
+    """Check controller observations after capture and again on archive reads."""
+    if "arm" in point:
+        if data.get("diagnostics") != point.get("diagnostics"):
+            raise ValueError(f"{path}: unexpected A/B diagnostics setting")
+        if point["backend"] in RDMA_BACKENDS:
+            rxe(point["flavor"], data)
 
 
 def echo_diagnostics(path, data, point):

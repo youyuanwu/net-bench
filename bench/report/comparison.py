@@ -1,11 +1,39 @@
 """Match compatible archive inputs and calculate changes for confirmed loads."""
 
+from statistics import median
+
 from archive.reader import private_mana, read_environment
 from backends import BACKENDS, NIC_BACKENDS, RDMA_BACKENDS
 from host_probe import MANA_PROVIDER
-from .aggregate import LOAD, percent_change, summarize
+from .aggregate import ECHO_FIELDS, LOAD, median_row, percent_change, rate_metrics, summarize
 
 COMPARISON_METRICS = ("throughput_rps", "cpu_us_per_op", "p99_us")
+
+
+def paired(point, samples):
+    load = {k: point[k] for k in LOAD}
+    load["target_rps"] = point.get("target_rps")
+    details = []
+    for a, b in zip(samples["A"], samples["B"], strict=True):
+        details.append(dict(load, pair=a["pair"], order=a["pair_order"],
+                            a_throughput_rps=a["throughput_rps"], b_throughput_rps=b["throughput_rps"],
+                            throughput_rps_change_pct=percent_change(b["throughput_rps"], a["throughput_rps"]),
+                            a_cpu_us_per_op=a["cpu_us_per_op"], b_cpu_us_per_op=b["cpu_us_per_op"],
+                            a_p99_us=a["latency_us"]["p99"], b_p99_us=b["latency_us"]["p99"]))
+    changes = [d["throughput_rps_change_pct"] for d in details]
+    row = dict(load, pairs=len(changes), b_wins=sum(c > 0 for c in changes),
+               paired_median_pct=median(changes), paired_min_pct=min(changes), paired_max_pct=max(changes))
+    for arm, records in samples.items():
+        metrics = median_row(records[0], records)
+        if "target_rps" in point:
+            rate_metrics(metrics, records, point["target_rps"], matched=True)
+            metrics["cpu_us_per_op"] = metrics["matched_cpu_us_per_op"]
+        for key in (*COMPARISON_METRICS, "rate_status", "matched_samples", *ECHO_FIELDS):
+            if key in metrics:
+                row[f"{arm.lower()}_{key}"] = metrics[key]
+    for metric in COMPARISON_METRICS:
+        row[metric + "_change_pct"] = percent_change(row["b_" + metric], row["a_" + metric])
+    return row, details
 
 
 def archived_family(plan, point, role):

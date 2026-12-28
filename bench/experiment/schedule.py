@@ -21,3 +21,10 @@ def repeated(points: Iterable[BenchmarkPoint], repeats: int, *, prefix: str = ""
     for position, point in enumerate(points):
         for repeat in range(1, repeats + 1):
             yield Trial(point, position, repeat, prefix)
+
+
+def pair_orders(repeats: int) -> Iterator[tuple[int, str]]:
+    """Keep each pair adjacent and balance the first arm within each load."""
+    if type(repeats) is not int or repeats < 2 or repeats % 2:
+        raise ValueError("ab requires an even --repeats count of at least 2 pairs")
+    return ((repeat, "AB" if repeat % 2 else "BA") for repeat in range(1, repeats + 1))

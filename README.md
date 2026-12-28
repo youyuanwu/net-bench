@@ -34,7 +34,8 @@ Without `just`, use `python3 bench/cli.py` in place of `just bench`.
 `just build` builds the RDMA and libfabric pairs under `build/target/release`
 from the root [Cargo.lock](Cargo.lock). `just build-dpdk` and `just build-xdp`
 build the DPDK and AF_XDP pairs respectively.
-Local collection builds only the required pairs.
+Local collection builds only the required pairs, except `ab`, which uses
+prebuilt binaries.
 `just test` runs the offline tests, including SSH supervisor process tests.
 
 ### Rust endpoints
@@ -102,6 +103,7 @@ Redeploy after changing endpoints, the workspace lockfile or library pins.
   For existing `collect` commands with `--workload`, `--payload`, `--connections`,
   `--in-flight` or custom rates, change the command to `sweep`.
 - `just bench run` runs one sample for debugging.
+- `just bench ab` runs [balanced local A/B comparisons](#local-ab-comparisons).
 
 Each `collect` case fixes the payload, total connections and in-flight requests
 per connection. Select a subset with `--case`, in the order you want to run them.
@@ -437,7 +439,7 @@ request. The CSV retains unfiltered CPU medians and includes separate
 
 ## Echo diagnostics
 
-Add `--echo-diagnostics` to an echo-only `run`, `collect`, `sweep` or
+Add `--echo-diagnostics` to an echo-only `run`, `collect`, `sweep`, `ab` or
 `peak` command. It works with or without `--rate`. Only clients need the
 flag. Rebuild or redeploy the clients before using it.
 
@@ -474,6 +476,47 @@ show median fairness across repeats, worst gap, total long gaps and the
 lowest connection peak (`min_peak_outstanding`) across all repeats. Peak
 reports use fresh confirmations for winners and include diagnostics for
 each stage in `candidates.csv`.
+
+## Local A/B comparisons
+
+`ab` compares two prebuilt endpoint pairs, the cost of echo diagnostics,
+or both. It runs locally without building, deploying or using SSH. The
+default load is TCP echo, 64 B, one worker, one connection, depth one,
+one second of warmup and three seconds measured. Use the same load axes
+as `sweep`, including `--rate`, and `--dry-run` to preview offline.
+
+```sh
+# Same binaries, A off and B on (defaults to build/target/release).
+just bench ab --compare-echo-diagnostics --connections 2 --in-flight 4,32
+
+# Two builds, identical settings; paths contain the client and server executables.
+just bench ab --bin-a build/before --bin-b build/after --workload grpc --repeats 6
+```
+
+Each directory needs `rdma-bench-{server,client}` for TCP, native RDMA
+or rsocket, and `libfabric-bench-{server,client}` for fabric flavors.
+Non-TCP flavors require local RXE. Use `--bin-a DIR` alone with
+`--compare-echo-diagnostics` to use one custom build for both arms.
+With two builds, `--echo-diagnostics` enables it on both, while
+`--compare-echo-diagnostics` enables it on B only. Changing both binaries
+and diagnostics measures their combined effect, not isolated overhead.
+
+`--repeats` counts **pairs per load** (default four, must be even).
+Pairs run in AB, BA order, alternating until that load is complete. A
+failure stops execution. Use the original options with `--resume <directory>`
+to continue from the first missing arm, including mid-pair.
+Results after a missing arm are rejected to preserve ordering. The plan
+records the controller revision and resolved binary directories, not a
+guessed source revision for prebuilt binaries. Each sample records its arm,
+point index, pair, order and executable SHA-256 hashes. The runner checks
+hashes before and after each trial and on resume.
+
+`just bench report <directory>` rebuilds `summary.csv`, `pairs.csv` and
+`report.md` offline. The percentage change of arm medians is distinct from
+the median of paired changes (`100 * (B / A - 1)`). The report also gives
+the paired range and number of strictly faster B trials. At offered rates,
+summary CPU/op follows the matched-rate rule; `pairs.csv` keeps the raw
+values. A/B archives do not participate in `report --baseline`.
 
 ## Hardware preflight
 

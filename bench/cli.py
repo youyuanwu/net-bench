@@ -7,6 +7,7 @@ import subprocess
 import sys
 
 from archive.reader import read_plan
+import ab
 import collect
 import grid
 import peak
@@ -33,9 +34,13 @@ def axis(choices=None):
     return parse
 
 
-def load_options(p, *, single=False, named=False, search=False):
-    p.add_argument("--echo-diagnostics", dest="diagnostics", action="store_const", const="echo",
-                   help="echo only: record per-connection reply gaps, peak outstanding and fairness")
+def load_options(p, *, single=False, named=False, search=False, paired=False):
+    diagnostics = p.add_mutually_exclusive_group() if paired else p
+    diagnostics.add_argument("--echo-diagnostics", dest="diagnostics", action="store_const", const="echo",
+                             help="echo only: record per-connection reply gaps, peak outstanding and fairness")
+    if paired:
+        diagnostics.add_argument("--compare-echo-diagnostics", action="store_true",
+                                 help="echo only: disable diagnostics for A and enable them for B")
     p.add_argument("--flavor", type=axis(grid.FLAVORS), default=["rdma-read"] if single else None,
                    help=("one of: " if single else "comma-separated: ") + ", ".join(grid.FLAVORS))
     if search:
@@ -59,19 +64,23 @@ def load_options(p, *, single=False, named=False, search=False):
         p.add_argument("--threads", type=number, default=1, help="workers per endpoint")
         p.add_argument("--warmup", type=lambda value: number(value, 0))
         p.add_argument("--duration", type=number)
-    p.add_argument("--xdp-cores", help="comma-separated CPU IDs in queue order on each XDP endpoint (default: unpinned)")
+    if not paired:
+        p.add_argument("--xdp-cores", help="comma-separated CPU IDs in queue order on each XDP endpoint (default: unpinned)")
     preview = p.add_mutually_exclusive_group()
     preview.add_argument("--dry-run", action="store_true", help="preview offline without builds or host access")
     preview.add_argument("--preflight", action="store_true", help="probe hardware and preview eligible loads without running them")
-    runner = p.add_mutually_exclusive_group()
-    runner.add_argument("--local", action="store_true", help="pin local processes instead of using SSH")
-    if single:
-        # Accept existing `run --runner ssh` scripts without advertising a runner choice.
-        runner.add_argument("--runner", choices=("ssh",), help=argparse.SUPPRESS)
+    if paired:
+        p.set_defaults(local=True, inventory=None, server_device=None, client_device=None, xdp_cores=None)
+    else:
+        runner = p.add_mutually_exclusive_group()
+        runner.add_argument("--local", action="store_true", help="pin local processes instead of using SSH")
+        if single:
+            # Accept existing `run --runner ssh` scripts without advertising a runner choice.
+            runner.add_argument("--runner", choices=("ssh",), help=argparse.SUPPRESS)
+        p.add_argument("--inventory", type=Path)
+        p.add_argument("--server-device", help="remote server libfabric domain")
+        p.add_argument("--client-device", help="remote client libfabric domain")
     p.add_argument("--device", help="local RXE device")
-    p.add_argument("--inventory", type=Path)
-    p.add_argument("--server-device", help="remote server libfabric domain")
-    p.add_argument("--client-device", help="remote client libfabric domain")
     p.add_argument("--output", type=Path, default=collect.ROOT / "build/bench")
 
 
@@ -92,6 +101,13 @@ def parser():
                                              "per flavor with three fresh measurements. Defaults: " + ", ".join(peak.DEFAULTS))
     load_options(search, search=True)
     search.add_argument("--resume", type=Path, help="resume an identical search")
+    paired = commands.add_parser("ab", help="compare local prebuilt binaries or echo diagnostics in AB/BA pairs")
+    load_options(paired, paired=True)
+    paired.set_defaults(profile="smoke", flavor=["tcp"], rust_log=os.getenv("RUST_LOG", "error"))
+    paired.add_argument("--bin-a", type=Path, help="baseline executable directory")
+    paired.add_argument("--bin-b", type=Path, help="candidate executable directory")
+    paired.add_argument("--repeats", type=number, default=4, help="even number of pairs per point (default: 4)")
+    paired.add_argument("--resume", type=Path, help="resume an identical local A/B experiment")
     for command, description in (("collect", "compare named echo cases; use sweep for custom loads"),
                                  ("sweep", "compare a custom load grid for echo, grpc or http1")):
         p = commands.add_parser(command, help=description, description=description)
@@ -114,10 +130,15 @@ def main(argv=None):
             plan = read_plan(args.directory)
             if plan["settings"].get("profile") == "peak":
                 peak.generate(args.directory, plan)
+            elif plan["settings"].get("comparison") == "ab":
+                ab.generate(args.directory, plan)
             else:
                 report.generate(args.directory, plan)
     else:
         search = args.command == "peak"
+        paired = args.command == "ab"
+        if paired:
+            ab.validate_options(args)
         settings, points = peak.plan(args) if search else grid.plan(args)
         if args.local and (args.inventory or args.server_device or args.client_device):
             raise ValueError("inventory and server/client devices are SSH options")
@@ -145,6 +166,8 @@ def main(argv=None):
                 print(" ".join(f"{k}={p[k]}" for k in fields if k in p))
             if search:
                 print(summary)
+            elif paired:
+                ab.preview(args, len(points))
             elif args.command == "run":
                 print(f"{settings.runner}: {len(points)} sample(s), RUST_LOG={settings.rust_log}")
             else:
@@ -152,6 +175,8 @@ def main(argv=None):
             return
         if search:
             peak.execute(args, settings, points)
+        elif paired:
+            ab.execute(args, settings, points)
         else:
             collect.execute(args, settings, points)
 

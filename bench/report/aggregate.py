@@ -8,6 +8,7 @@ from archive.validation import METRICS
 from model import RXE_COUNTERS
 
 LOAD = ("workload", "payload", "connections", "in_flight", "threads", "flavor")
+ECHO_FIELDS = ("max_reply_gap_us", "gaps_100ms", "min_peak_outstanding", "jain_fairness")
 FD_CHANGES = {"throughput_rps": "throughput_vs_fd_pct", "cpu_us_per_op": "cpu_us_per_op_vs_fd_pct"}
 
 
@@ -148,6 +149,8 @@ def summarize(directory, *, plan=None, compare_rates=False):
     settings = plan["settings"]
     if settings.get("profile") == "peak":
         raise ValueError("peak searches select different loads; use sweep for matched baseline comparisons")
+    if settings.get("comparison") == "ab":
+        raise ValueError("A/B experiments have their own paired report; use report without --baseline")
     points = plan["points"]
     staged = settings.get("sampling") == "two-stage"
     paired = settings.get("comparison") == "fd-compare"

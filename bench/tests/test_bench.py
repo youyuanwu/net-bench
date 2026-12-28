@@ -20,6 +20,7 @@ import local
 import preflight
 import rdma_probe
 import report
+from archive import reader, writer
 from backends import adapter
 from experiment.execute import run_trials
 from experiment.schedule import repeated
@@ -974,6 +975,120 @@ class TrialTests(unittest.TestCase):
             collect.save(saved, dict(json.loads(saved.read_text()), errors=1))
             with self.assertRaisesRegex(ValueError, "errors"):
                 run_trials(reversed(trials), root, self.fail, save_logs=False)
+
+
+class AbTests(unittest.TestCase):
+    def test_invalid_rxe_attempt_does_not_occupy_pair_slot(self):
+        _, (point,) = plan("--profile", "smoke", "--local", "--flavor", "rdma-read")
+        record = dict(point.archive(), arm="A", pair=1, pair_order="AB", point_index=0)
+        counters = dict(rcvd_rnr_err=0, completer_retry_err=0, out_of_seq_request=0)
+
+        def measure(work):
+            collect.save(work / "bench-client.json", dict(
+                point.archive(), result_version=1, payload_bytes=64, duration_secs=3, errors=0,
+                total_requests=30, throughput_rps=10, cpu_us_per_op=1, peak_rss_kb=1024,
+                latency_us=dict(p50=1, p99=2, max=3)))
+            return counters
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "results").mkdir()
+            path = root / "results/A-00000-1.json"
+            counters["rcvd_rnr_err"] = -1
+            with self.assertRaisesRegex(RuntimeError, "invalid RXE counters"):
+                writer.capture(path, record, measure, save_logs=True)
+            self.assertFalse(path.exists())
+            self.assertEqual(len(list((root / "failures").glob("*/bench-client.json"))), 1)
+            counters["rcvd_rnr_err"] = 0
+            writer.capture(path, record, measure, save_logs=True)
+            self.assertEqual(reader.read_sample(path, record)["rxe"], counters)
+            collect.save(path, dict(json.loads(path.read_text()), rxe={}))
+            with self.assertRaisesRegex(ValueError, "invalid RXE counters"):
+                reader.read_sample(path, record)
+
+    def test_options_checked_before_discovery(self):
+        with patch.object(local, "discover", side_effect=AssertionError("unexpected host access")):
+            for options, message in [
+                ([], "--bin-a"),
+                (["--compare-echo-diagnostics", "--repeats", "3"], "even"),
+                (["--compare-echo-diagnostics", "--workload", "echo,grpc"], "echo-only"),
+                (["--compare-echo-diagnostics", "--flavor", "dpdk"], "requires two hosts"),
+            ]:
+                with self.subTest(options=options), self.assertRaisesRegex(ValueError, message):
+                    cli.main(["ab", *options])
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                cli.main(["ab", "--compare-echo-diagnostics", "--in-flight", "1,4", "--dry-run"])
+            self.assertIn("2 points, 4 pairs per point (alternating AB/BA), 16 samples", output.getvalue())
+
+    def test_partial_pair_resume_and_validated_offline_comparison(self):
+        calls = []
+        rates = {"A": iter([100, 200]), "B": iter([150, 100])}
+
+        def launcher(binaries, hosts, rust_log):
+            arm = binaries.name
+
+            def measure(point, work):
+                calls.append((arm, point.load.diagnostics))
+                if len(calls) == 2:
+                    raise RuntimeError("interrupted")
+                rate = next(rates[arm])
+                data = dict(point.archive(), result_version=1, payload_bytes=64, duration_secs=3, errors=0,
+                            total_requests=rate * 3, throughput_rps=rate, cpu_us_per_op=1, peak_rss_kb=10,
+                            latency_us=dict(p50=1, p99=2))
+                if point.load.diagnostics:
+                    conn = dict(completed=rate * 3, peak_outstanding=1, max_reply_gap_us=20, gaps_100ms=0)
+                    data.update(echo_diagnostics=dict(connections=[conn], jain_fairness=1))
+                collect.save(work / "bench-client.json", data)
+
+            return measure
+
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()), \
+                patch.object(collect, "revision", return_value="test"), \
+                patch.object(local, "discover", return_value={}), patch.object(local, "launcher", launcher):
+            root = Path(tmp)
+            for arm in "AB":
+                (root / arm).mkdir()
+                for role in ("client", "server"):
+                    path = root / arm / f"rdma-bench-{role}"
+                    path.write_text(arm)
+                    path.chmod(0o700)
+            args = ["ab", "--bin-a", str(root / "A"), "--bin-b", str(root / "B"),
+                    "--compare-echo-diagnostics", "--repeats", "2"]
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                cli.main([*args, "--output", str(root / "out")])
+            archive, = (root / "out").iterdir()
+            self.assertEqual(len(list((archive / "failures").iterdir())), 1)
+            resume = [*args, "--resume", str(archive)]
+            candidate = root / "B/rdma-bench-server"
+            candidate.write_text("changed")
+            with self.assertRaisesRegex(ValueError, "binaries"):
+                cli.main(resume)
+            candidate.write_text("B")
+            cli.main(resume)
+            self.assertEqual(calls, [("A", None), ("B", "echo"), ("B", "echo"), ("B", "echo"), ("A", None)])
+            first = archive / "results/A-00000-1.json"
+            saved = json.loads(first.read_text())
+            first.unlink()
+            with self.assertRaisesRegex(ValueError, "order"):
+                cli.main(resume)
+            collect.save(first, saved)
+            candidate.unlink()
+            (archive / "summary.csv").write_text("ignored")
+            cli.main(["report", str(archive)])
+            with (archive / "pairs.csv").open() as stream:
+                self.assertEqual([row["order"] for row in csv.DictReader(stream)], ["AB", "BA"])
+            with (archive / "summary.csv").open() as stream:
+                row, = csv.DictReader(stream)
+            self.assertAlmostEqual(float(row["throughput_rps_change_pct"]), -100 / 6)
+            self.assertEqual(float(row["paired_median_pct"]), 0)
+            self.assertEqual((row["b_wins"], row["b_max_reply_gap_us"]), ("1", "20"))
+            self.assertNotIn("a_max_reply_gap_us", row)
+            with self.assertRaisesRegex(ValueError, "without --baseline"):
+                cli.main(["report", str(archive), "--baseline", str(archive)])
+            collect.save(first, dict(saved, arm="B"))
+            with self.assertRaisesRegex(ValueError, "expected arm=A"):
+                cli.main(["report", str(archive)])
 
 
 class PeakTests(unittest.TestCase):

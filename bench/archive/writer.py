@@ -7,6 +7,7 @@ from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 
+from . import validation
 from .reader import read_environment, read_plan, read_sample
 
 
@@ -39,7 +40,9 @@ def capture(destination: Path, record: dict, measure: Callable[[Path], dict | No
             data = read_sample(raw, record, archived=False)
             if counters:
                 data["rxe"] = counters
-            save(raw, {**data, **record})
+            sample = {**data, **record}
+            validation.observations(raw, sample, record)
+            save(raw, sample)
         except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
             failed = directory / "failures" / f"{name}-{work.name}"
             failed.mkdir(parents=True)

@@ -7,11 +7,10 @@ from archive.reader import private_mana
 from archive.validation import METRICS
 from backends import RDMA_BACKENDS
 from model import GRPC_BANDWIDTH_BYTES, RXE_COUNTERS
-from .aggregate import FD_CHANGES, LOAD, confirmed_peaks
+from .aggregate import ECHO_FIELDS, FD_CHANGES, LOAD, confirmed_peaks
 from .comparison import COMPARISON_METRICS
 
 RATE_FIELDS = ("target_rps", "rate_status", "matched_samples", "p999_us", "cpu_cores")
-ECHO_FIELDS = ("max_reply_gap_us", "gaps_100ms", "min_peak_outstanding", "jain_fairness")
 
 
 def write_csv(path, fields, rows):
@@ -77,6 +76,48 @@ def rate_table(rows, matched, repeats):
                      f"{row['rate_status']} | {row['matched_samples']}/{repeats} | {row['p50_us']:.1f} | "
                      f"{row['p99_us']:.1f} | {row['p999_us']:.1f} | {cost} |")
     return lines
+
+
+def paired(directory, plan, rows, pairs):
+    settings = plan["settings"]
+    lines = ["# Local A/B benchmark", "",
+             f"{settings['repeats']} pairs per load, alternating AB and BA. "
+             f"Warmup {settings['warmup']} s, measured {settings['duration']} s."]
+    for arm in "AB":
+        diagnostics = plan["points"][0].get("diagnostics") or (arm == "B" and settings["compare_echo_diagnostics"])
+        lines.append(f"- {arm}: `{plan['binaries'][arm]}`, echo diagnostics {'on' if diagnostics else 'off'}.")
+    lines.extend(["", "Changes compare B to A. Req/s, client CPU/op and p99 are arm medians. "
+                  "Paired changes are the median and range of within-pair throughput changes. "
+                  "Wins count strictly higher B throughput."])
+    if settings.get("rates"):
+        lines.extend(["", "CPU/op uses in-range repeats only when the arm median meets the target (+/-5%). "
+                      "Throughput and latency include all repeats."])
+    lines.extend(["", "| Workload | Flavor | Bytes | Threads | Conns | Depth | Target req/s | Req/s A -> B | "
+                  "Change | Paired change (range) | B wins | CPU us/op A -> B | p99 us A -> B |",
+                  "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"])
+    diagnostics = []
+    for row in rows:
+        cells = [row[k] for k in ("workload", "flavor", "payload", "threads", "connections", "in_flight")]
+        cells.extend([row["target_rps"] or "-", f"{row['a_throughput_rps']:,.1f} -> {row['b_throughput_rps']:,.1f}",
+                      f"{row['throughput_rps_change_pct']:+.1f}%",
+                      f"{row['paired_median_pct']:+.1f}% ({row['paired_min_pct']:+.1f}% to {row['paired_max_pct']:+.1f}%)",
+                      f"{row['b_wins']}/{row['pairs']}"])
+        for metric, precision in (("cpu_us_per_op", 3), ("p99_us", 1)):
+            cells.append(" -> ".join(f"{v:.{precision}f}" if v is not None else "n/a"
+                                     for v in (row["a_" + metric], row["b_" + metric])))
+        lines.append("| " + " | ".join(map(str, cells)) + " |")
+        for arm in "ab":
+            if f"{arm}_jain_fairness" in row:
+                stats = {key: row[f"{arm}_{key}"] for key in ECHO_FIELDS}
+                diagnostics.append(dict(row, **stats, flavor=f"{arm.upper()} / {row['flavor']}",
+                                        target_rps=row["target_rps"] or "-"))
+    if diagnostics:
+        lines.extend(echo_table(diagnostics))
+    if plan["exclusions"]:
+        lines.extend(["", "## Exclusions", "", *(exclusion(item) for item in plan["exclusions"])])
+    write_csv(directory / "pairs.csv", list(pairs[0]), pairs)
+    write_csv(directory / "summary.csv", list(rows[0]), rows)
+    write_markdown(directory / "report.md", lines)
 
 
 def comparison(directory, baseline, plan, previous, rows):
