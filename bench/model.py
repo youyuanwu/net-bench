@@ -124,6 +124,7 @@ class BenchmarkPoint:
     ring_capacity: int = 0
     rrsocket_send_depth: int = 0
     rrsocket_recv_window: int = 0
+    ring_recv_window: int = 0
 
     def nic(self, role: Role) -> Nic:
         binding = self.server if role == "server" else self.client
@@ -143,6 +144,17 @@ class BenchmarkPoint:
             data.update(ring_max_msg=self.ring_max_msg, ring_queue_depth=self.ring_queue_depth)
         if self.ring_capacity:
             data["ring_capacity"] = self.ring_capacity
+        if self.ring_recv_window:
+            recv = self.ring_recv_window + 2
+            data.update(ring_recv_window=self.ring_recv_window, ring_refresh_low=self.ring_recv_window // 4,
+                        ring_recv_depth=recv)
+            if f.backend == "libfabric":
+                data.update(ring_protocol="LFR2", ring_send_depth=recv, ring_cq_entries=2 * recv)
+            else:
+                count = 1 if f.completion == "fd" else self.load.connections
+                send = self.ring_queue_depth + 1
+                data.update(ring_protocol="tag-8", ring_send_depth=send,
+                            ring_send_cq_entries=send * count, ring_recv_cq_entries=recv * count)
         if f.transport == "rrsocket":
             data.update(rrsocket_send_depth=self.rrsocket_send_depth, rrsocket_recv_window=self.rrsocket_recv_window)
         if f.completion:

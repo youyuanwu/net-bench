@@ -2,6 +2,16 @@
 
 | Date (UTC) | Report | Samples |
 |---|---|---:|
+| 2026-12-28 | [Native depth-32 balanced repeat](read-ring-scaling.md#native-depth-32-balanced-repeat) | Eight timing and eight diagnostic pairs; earlier loss did not reproduce |
+| 2026-12-28 | [Integrated tag 8 and LFR2](read-ring-scaling.md#integrated-read-ring-comparison) | 36 pairs; no new-protocol RNRs or long stalls, 11/12 throughput targets met |
+| 2026-12-28 | [Libfabric token preposting](read-ring-scaling.md#libfabric-token-preposting) | Eight prototype runs, one failed baseline attempt; [128 LFR1 connections](read-ring-scaling.md#lfr1-verification) without RNRs or retries |
+| 2026-12-27 | [Native setup retry exhaustion](setup-retries.md) | Three traced failures after recent CM port reuse; 576 reuses at about 52 s and 576 paired fresh controls passed |
+| 2026-12-27 | [Read-ring connection scaling and TLS gRPC](read-ring-scaling.md) | 92 accepted runs, two native setup failures; [teardown diagnosis](read-ring-scaling.md#libfabric-grpc-release-experiment) and [12-run wrapper comparison](read-ring-scaling.md#libfabric-wrapper-fix) |
+| 2026-12-27 | [Early read-ring feedback](reposts.md#early-feedback-experiment) | 36 threshold probes and 60 fresh confirmations |
+| 2026-12-27 | [Independent read-ring repost counters](reposts.md) | 96 discovery runs and 32 fresh confirmations |
+| 2026-12-27 | [Read-ring sender notification guard](matched.md#sender-guard-experiment) | 64 runs comparing on-pressure and half-window head refresh against unguarded controls |
+| 2026-12-27 | [Read-ring stall investigation](matched.md#read-ring-stall-investigation) | 32 paired-test runs with 44 vs 258 posted notification receives |
+| 2026-12-27 | [Matched echo and TLS gRPC across six transport families](matched.md) | 78 latency and 144 worker-scaling samples |
 | 2026-12-27 | [Native rrsocket vs librdmacm rsocket](rrsocket.md) | 72 accepted echo and gRPC timings, two failed attempts, 40 FIFO measurements and separate shutdown checks |
 | 2026-12-27 | [rrsocket busy polling](ring-posting.md#rrsocket-busy-polling) | 64 timed echo runs and four separate profiling runs |
 | 2026-12-27 | [Two-region credit ring experiment](ring-posting.md#two-region-credit-ring) | 87 echo measurements and nine patterned smokes |
@@ -78,7 +88,8 @@ control writes.
 ## Measured software
 
 All studies used the same hosts and RDMA runtime libraries. The
-[native ring experiments](ring-posting.md) and [rrsocket comparison](rrsocket.md)
+[native ring experiments](ring-posting.md), [rrsocket comparison](rrsocket.md),
+[matched scoreboard](matched.md) and [repost counter prototype](reposts.md)
 used newer endpoints and record their revisions and hashes separately.
 The tables below describe
 the December 24-25 studies. The gRPC

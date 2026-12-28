@@ -2,7 +2,9 @@
 
 use crate::streams::{self, PollMode};
 use bench_common::{Measurement, Report};
-use rdma_io::v3::stream::{DEFAULT_RING_CAPACITY, DEFAULT_RING_MAX_MESSAGE_SIZE, RrsocketConfig};
+use rdma_io::v3::stream::{
+    DEFAULT_RING_CAPACITY, DEFAULT_RING_MAX_MESSAGE_SIZE, ReadRingConfig, RrsocketConfig,
+};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -33,6 +35,9 @@ pub struct EndpointArgs {
     /// Require the native ring capacity expected by the controller.
     #[arg(long)]
     ring_capacity: Option<usize>,
+    /// Require the advertised read-ring notification window, excluding token and FIN.
+    #[arg(long)]
+    ring_recv_window: Option<usize>,
     /// Require the rrsocket SQ depth expected by the controller.
     #[arg(long)]
     rrsocket_send_depth: Option<u16>,
@@ -50,6 +55,11 @@ impl EndpointArgs {
         &self,
         threads: usize,
     ) -> Result<tokio::runtime::Runtime, Box<dyn std::error::Error>> {
+        if self.ring_recv_window.is_some_and(|window| {
+            self.transport != "read-ring" || window != ReadRingConfig::default().recv_pipeline
+        }) {
+            return Err("unsupported native read-ring notification window".into());
+        }
         if self.transport == "rrsocket" {
             let config = RrsocketConfig::default();
             if self

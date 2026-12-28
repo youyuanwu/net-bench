@@ -3,7 +3,7 @@
 mod echo;
 
 pub use echo::{measure, stream_echo_conn};
-use libfabric_io::{ByteStream, Endpoint, Fabric, FabricInfo, Shared, StreamDriver};
+use libfabric_io::{ByteStream, Endpoint, Fabric, FabricInfo, Listener, Shared, StreamDriver};
 use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::task::JoinSet;
@@ -13,6 +13,7 @@ pub const SETUP: Duration = Duration::from_secs(5);
 pub const DRAIN: Duration = Duration::from_secs(5);
 
 pub type Stream = ByteStream<Shared>;
+type Connection = (Stream, StreamDriver<Shared>);
 pub type BenchResult = bench_common::BenchResult<PollMode>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum, serde::Serialize)]
@@ -47,6 +48,9 @@ pub struct Options {
     ring_max_msg: Option<usize>,
     #[arg(long)]
     ring_queue_depth: Option<usize>,
+    /// Require the dedicated read-ring notification window, excluding token and FIN.
+    #[arg(long)]
+    ring_recv_window: Option<u16>,
 }
 
 impl Options {
@@ -71,6 +75,11 @@ impl Options {
     pub fn validate(&self) -> Result {
         if self.threads == 0 || self.connections == 0 || self.in_flight == 0 || self.payload == 0 {
             return Err("threads, connections, in-flight and payload must be positive".into());
+        }
+        if self.ring_recv_window.is_some_and(|window| {
+            self.transport != "read-ring" || window != libfabric_io::READ_RING_WINDOW
+        }) {
+            return Err("unsupported libfabric read-ring notification window".into());
         }
         let limits = match self.transport.as_str() {
             "read-ring" => Some((4096, 43)),
@@ -116,15 +125,37 @@ impl Options {
         self.completion_mode == PollMode::Fd
     }
 
-    pub fn start(&self, ep: Endpoint, tasks: &mut JoinSet<Result>) -> Result<Stream> {
-        let (stream, driver) = match self.transport.as_str() {
+    pub fn connect(&self, fabric: &Fabric, tasks: &mut JoinSet<Result>) -> Result<Stream> {
+        let connection = match (self.transport.as_str(), self.fd()) {
+            ("read-ring", true) => fabric.connect_read_ring_fd(SETUP)?,
+            ("read-ring", false) => fabric.connect_read_ring(SETUP)?,
+            (_, true) => self.stream(fabric.connect_fd(SETUP)?)?,
+            (_, false) => self.stream(fabric.connect(SETUP)?)?,
+        };
+        Ok(self.start(connection, tasks))
+    }
+
+    pub fn accept(&self, listener: &mut Listener, tasks: &mut JoinSet<Result>) -> Result<Stream> {
+        let connection = match (self.transport.as_str(), self.fd()) {
+            ("read-ring", true) => listener.accept_read_ring_fd(SETUP)?,
+            ("read-ring", false) => listener.accept_read_ring(SETUP)?,
+            (_, true) => self.stream(listener.accept_fd(SETUP)?)?,
+            (_, false) => self.stream(listener.accept(SETUP)?)?,
+        };
+        Ok(self.start(connection, tasks))
+    }
+
+    fn stream(&self, ep: Endpoint) -> Result<Connection> {
+        Ok(match self.transport.as_str() {
             "send-recv" => ep.into_shared_stream()?,
-            "read-ring" => ep.into_shared_read_ring()?,
             "credit-ring" => ep.into_shared_credit_ring()?,
             _ => return Err("unsupported libfabric stream".into()),
-        };
+        })
+    }
+
+    fn start(&self, (stream, driver): Connection, tasks: &mut JoinSet<Result>) -> Stream {
         tasks.spawn(drive(driver, self.fd()));
-        Ok(stream)
+        stream
     }
 }
 

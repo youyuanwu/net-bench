@@ -50,12 +50,7 @@ fn main() -> Result {
         let mut drivers = JoinSet::new();
         let mut streams = Vec::with_capacity(opts.connections);
         for _ in 0..opts.connections {
-            let ep = if opts.fd() {
-                fabric.connect_fd(SETUP)?
-            } else {
-                fabric.connect(SETUP)?
-            };
-            streams.push(opts.start(ep, &mut drivers)?);
+            streams.push(opts.connect(&fabric, &mut drivers)?);
         }
 
         // Establish the full cohort before TLS: the server accepts synchronously.

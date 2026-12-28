@@ -66,6 +66,8 @@ class Backend:
             args.extend(["--ring-max-msg", str(point.ring_max_msg), "--ring-queue-depth", str(point.ring_queue_depth)])
         if point.ring_capacity:
             args.extend(["--ring-capacity", str(point.ring_capacity)])
+        if point.ring_recv_window:
+            args.extend(["--ring-recv-window", str(point.ring_recv_window)])
         if load.workload != "echo":
             args.extend(tls_args(role, cert_dir))
         if role == "client":

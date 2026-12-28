@@ -17,12 +17,14 @@ class Verbs(Backend):
     uses_rdma = True
     credit_limits = (4096, 32)
     ring_capacity = 0
+    read_window = 0
 
     def plan(self, flavor: Flavor, load: Load, settings: Settings) -> BenchmarkPoint:
         sizes = {"send-recv": (0, 0), "rsocket": (0, 0), "read-ring": (4096, 43), "credit-ring": self.credit_limits}
         size, queue = sizes[flavor.transport]
         return BenchmarkPoint(load, flavor, STREAM_MODES[load.workload], size, queue,
-                              ring_capacity=self.ring_capacity if queue else 0)
+                              ring_capacity=self.ring_capacity if queue else 0,
+                              ring_recv_window=self.read_window if flavor.transport == "read-ring" else 0)
 
     def device(self, point: BenchmarkPoint, host: HostFacts, role: Role, local: bool) -> str | None:
         return host.device
@@ -87,6 +89,7 @@ def read_limits(caps: DeviceLimits, checks, role: Role, transport: str):
 class Rdma(Verbs):
     family = "rdma"
     ring_capacity = 128 * 1024
+    read_window = 128
 
     def plan(self, flavor: Flavor, load: Load, settings: Settings) -> BenchmarkPoint:
         if flavor.transport == "rrsocket":
@@ -127,7 +130,9 @@ class Rdma(Verbs):
             read_limits(caps, checks, role, transport)
             queue = point.ring_queue_depth
             if transport == "read-ring":
-                depth, regions = queue + 2, [point.ring_capacity, point.ring_capacity]
+                depth = max(queue + 1, point.ring_recv_window + 2)
+                # Both payload rings, control words, feedback, notifications and retained FIN/READY slot.
+                regions = [point.ring_capacity, point.ring_capacity, 12, 8, point.ring_recv_window + 1, 32]
             else:
                 depth, regions = max(16, 2 * queue + 3), [point.ring_capacity, queue * point.ring_max_msg]
         mode = point.flavor.completion
@@ -163,6 +168,7 @@ class Libfabric(Verbs):
     family = "libfabric"
     drains = True
     credit_limits = (65536, 8)
+    read_window = 256
 
     def local_env(self, facts: dict) -> dict[str, str]:
         return {"FI_MR_CACHE_MONITOR": facts["mr_cache_monitor"]}
@@ -198,19 +204,19 @@ class Libfabric(Verbs):
             return ("provider", problem), []
         if transport == "read-ring":
             read_limits(caps, checks, role, transport)
-        depth = min(info.tx, info.rx, 128)
         queue = point.ring_queue_depth
-        required = {"read-ring": queue + 2, "credit-ring": 2 * queue + 3, "send-recv": 1}[transport]
+        required = {"read-ring": point.ring_recv_window + 2, "credit-ring": 2 * queue + 3, "send-recv": 1}[transport]
+        depth = min(info.tx, info.rx, required if transport == "read-ring" else 128)
         entries = 2 * depth + (128 if transport != "send-recv" and not info.posted else 0)
         qps = point.load.connections * (2 if local else 1)
         checks.extend([("verbs queue depth", required, depth), ("max_qp_wr", required, caps.max_qp_wr),
                        ("max_cq", qps, caps.max_cq), ("max_cqe", entries, caps.max_cqe)])
         regions = []
         if transport == "read-ring":
-            regions = [FRAME, 8]
+            regions = [FRAME, 12]
             if "FI_MR_LOCAL" in info.mr_mode:
-                # Notification bytes, a READ sample and one reusable WRITE slot.
-                regions.extend([1] * (required - 1) + [4, point.ring_max_msg])
+                # One notification pool, a READ sample and one reusable WRITE slot.
+                regions.extend([required - 1, 8, point.ring_max_msg])
         elif transport == "credit-ring":
             regions = [queue * FRAME + 1] + [FRAME] * queue
         elif "FI_MR_LOCAL" in info.mr_mode:
