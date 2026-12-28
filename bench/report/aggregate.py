@@ -3,12 +3,14 @@
 import statistics
 from collections import defaultdict
 
+import mana_counters
 from archive import reader, sample_path, validation
 from archive.validation import METRICS
 from model import RXE_COUNTERS
 
 LOAD = ("workload", "payload", "connections", "in_flight", "threads", "flavor")
 ECHO_FIELDS = ("max_reply_gap_us", "gaps_100ms", "min_peak_outstanding", "jain_fairness")
+MANA_FIELDS = tuple(f"{role}_{key}" for role in mana_counters.ROLES for key in mana_counters.EVENTS)
 FD_CHANGES = {"throughput_rps": "throughput_vs_fd_pct", "cpu_us_per_op": "cpu_us_per_op_vs_fd_pct"}
 
 
@@ -131,6 +133,9 @@ def median_row(point, samples):
         row[key] = statistics.median(sample[key] for sample in samples)
     for key in ("p50", "p99"):
         row[key + "_us"] = statistics.median(sample["latency_us"][key] for sample in samples)
+    if "mana_counters" in point:
+        deltas = [mana_counters.deltas(point, sample) for sample in samples]
+        row.update({key: sum(d[key] for d in deltas) for key in MANA_FIELDS})
     if point.get("diagnostics") == "echo":
         stats = [sample["echo_diagnostics"] for sample in samples]
         connections = [conn for run in stats for conn in run["connections"]]

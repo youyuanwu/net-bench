@@ -138,6 +138,7 @@ class BenchmarkPoint:
     rrsocket_send_depth: int = 0
     rrsocket_recv_window: int = 0
     ring_recv_window: int = 0
+    mana_counters: bool = False
 
     def nic(self, role: Role) -> Nic:
         binding = self.server if role == "server" else self.client
@@ -192,6 +193,8 @@ class BenchmarkPoint:
                             server_cq_entries=send + server_recv)
         if self.mana:
             data["mana_provider"] = MANA_PROVIDER
+        if self.mana_counters:
+            data["mana_counters"] = "port-1"
         for role, binding in (("server", self.server), ("client", self.client)):
             if isinstance(binding, Nic):
                 prefix = ("" if role == "server" else "client_") + f.backend + "_"

@@ -7,6 +7,7 @@ from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 
+import mana_counters
 from . import validation
 from .reader import read_environment, read_plan, read_sample
 
@@ -40,6 +41,8 @@ def capture(destination: Path, record: dict, measure: Callable[[Path], dict | No
             data = read_sample(raw, record, archived=False)
             if counters:
                 data["rxe"] = counters
+            if "mana_counters" in record:
+                data["mana_snapshots"] = mana_counters.read(work)
             sample = {**data, **record}
             validation.observations(raw, sample, record)
             save(raw, sample)

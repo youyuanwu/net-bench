@@ -1,6 +1,7 @@
 """Collect comparable network benchmarks or regenerate an archived report."""
 
 import argparse
+from dataclasses import replace
 import os
 from pathlib import Path
 import subprocess
@@ -65,6 +66,8 @@ def load_options(p, *, single=False, named=False, search=False, paired=False):
         p.add_argument("--warmup", type=lambda value: number(value, 0))
         p.add_argument("--duration", type=number)
     if not paired:
+        p.add_argument("--mana-counters", action="store_true",
+                       help="SSH RDMA only: sample whole-trial MANA port 1 counters on both hosts")
         p.add_argument("--xdp-cores", help="comma-separated CPU IDs in queue order on each XDP endpoint (default: unpinned)")
     preview = p.add_mutually_exclusive_group()
     preview.add_argument("--dry-run", action="store_true", help="preview offline without builds or host access")
@@ -140,6 +143,10 @@ def main(argv=None):
         if paired:
             ab.validate_options(args)
         settings, points = peak.plan(args) if search else grid.plan(args)
+        if not paired and args.mana_counters:
+            if args.local or not all(adapter(p).uses_rdma for p in points):
+                raise ValueError("--mana-counters requires SSH and RDMA-only flavors")
+            points = [replace(p, mana_counters=True) for p in points]
         if args.local and (args.inventory or args.server_device or args.client_device):
             raise ValueError("inventory and server/client devices are SSH options")
         if args.device and (not args.local or not any(adapter(p).uses_rdma for p in points)):
@@ -159,7 +166,7 @@ def main(argv=None):
             if search:
                 records, summary = peak.preview(settings, records)
             fields = ("flavor", "workload", "case", "payload", "connections", "in_flight", "threads", "target_rps",
-                      "diagnostics", "completion_mode", "mana_provider", "poll_mode", "idle_poll_threshold",
+                      "diagnostics", "completion_mode", "mana_provider", "mana_counters", "poll_mode", "idle_poll_threshold",
                       "dpdk_cores", "client_dpdk_cores", "xdp_mode",
                       "xdp_io", "xdp_cores", "xdp_vf", "client_xdp_vf")
             for p in records:

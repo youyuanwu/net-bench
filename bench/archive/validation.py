@@ -2,6 +2,7 @@
 
 import math
 
+import mana_counters
 from backends import NIC_BACKENDS, RDMA_BACKENDS
 from model import RXE_COUNTERS
 
@@ -55,6 +56,12 @@ def sample(path, data, point, *, archived):
 
 def observations(path, data, point):
     """Check controller observations after capture and again on archive reads."""
+    if "mana_counters" in point:
+        if point["backend"] not in RDMA_BACKENDS:
+            raise ValueError(f"{path}: MANA counters require an RDMA backend")
+        mana_counters.deltas(point, data)
+    elif "mana_snapshots" in data or "mana_counters" in data:
+        raise ValueError(f"{path}: unexpected MANA observations")
     if "arm" in point:
         if data.get("diagnostics") != point.get("diagnostics"):
             raise ValueError(f"{path}: unexpected A/B diagnostics setting")

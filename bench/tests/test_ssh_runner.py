@@ -1,4 +1,7 @@
+import contextlib
+import csv
 import hashlib
+import io
 from dataclasses import replace
 import json
 import os
@@ -14,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import collect
 import cli
 import grid
+import mana_counters
 import report
 import ssh_runner
 from model import ManaFix, Nic
@@ -80,6 +84,98 @@ class SSHRunnerTests(unittest.TestCase):
         self.assertIn("--duration 3", args)
         self.assertIn("--warmup 1", args)
         self.assertTrue((self.root / "results/00000-1.json").exists())
+
+    def simulate_mana(self):
+        (self.root / "mana").mkdir()
+        for device in ("srv0", "cli0"):
+            base = self.root / device
+            (base / "device").mkdir(parents=True)
+            (base / "device/driver").symlink_to(self.root / "mana")
+            port = base / "ports/1"
+            (port / "hw_counters").mkdir(parents=True)
+            (port / "state").write_text("4: ACTIVE\n")
+            for key in mana_counters.EVENTS + mana_counters.FAULTS:
+                (port / "hw_counters" / key).write_text("10\n")
+        probe = f"""
+import json, sys
+from pathlib import Path
+sys.path.insert(0, {str(Path(mana_counters.__file__).parent)!r})
+import mana_counters
+mana_counters.IB_DEVICES = Path.home()
+print(json.dumps(mana_counters.snapshot(sys.argv[1])))
+"""
+        remote = patch.object(ssh_runner, "MANA_PROBE", probe)
+        remote.start()
+        self.addCleanup(remote.stop)
+        self.point = replace(self.point, server="srv0", client="cli0", mana_counters=True)
+
+    def test_whole_trial_mana_counts_include_startup_and_shutdown(self):
+        self.simulate_mana()
+        self.executable("server", """
+            echo 13 >srv0/ports/1/hw_counters/responder_rnr_nak
+            stop() {
+                echo 12 >srv0/ports/1/hw_counters/requester_timeout
+                echo '{"event":"shutdown","status":"ok"}'
+                exit 0
+            }
+            trap stop TERM
+            echo '{"event":"ready","backend":"rdma","address":"192.0.2.1:50051"}'
+            while true; do sleep 0.02; done
+        """)
+        client = self.root / "bin/rdma-bench-client"
+        client.write_text(client.read_text().replace('echo "$@" >client.args',
+                                                      "echo 13 >cli0/ports/1/hw_counters/requester_rnr_nak"))
+        self.run_point()
+        path = self.root / "results/00000-1.json"
+        data = json.loads(path.read_text())
+        self.assertEqual(data["mana_snapshots"]["client"]["before"]["values"]["requester_rnr_nak"], 10)
+        collect.save(self.root / "plan.json", dict(schema_version=2, settings=self.cfg.archive(),
+                                                   points=[self.point.archive()], revisions={}))
+        with contextlib.redirect_stdout(io.StringIO()):
+            cli.main(["report", str(self.root)])
+        with (self.root / "summary.csv").open() as stream:
+            row, = csv.DictReader(stream)
+        self.assertEqual((row["client_requester_rnr_nak"], row["server_responder_rnr_nak"],
+                          row["server_requester_timeout"], row["client_requester_timeout"]), ("3", "3", "2", "0"))
+        self.assertIn("Whole-trial port-wide deltas", (self.root / "report.md").read_text())
+        after = data["mana_snapshots"]["client"]["after"]
+        for change in (dict(boot_id="other"), dict(device="srv0"), dict(monotonic_ns=0),
+                       dict(values={}), dict(values=dict(after["values"], requester_timeout=True))):
+            with self.subTest(change=change), patch.dict(after, change):
+                collect.save(path, data)
+                with self.assertRaisesRegex(ValueError, "MANA"):
+                    cli.main(["report", str(self.root)])
+
+    def test_mana_missing_counter_stops_before_launch_and_faults_preserve_evidence(self):
+        self.simulate_mana()
+        counters = self.root / "cli0/ports/1/hw_counters"
+        (counters / "general_hw_error").unlink()
+        with self.assertRaisesRegex(RuntimeError, "client MANA before snapshot failed"):
+            self.run_point()
+        self.assertFalse((self.root / "server.args").exists())
+        (counters / "general_hw_error").write_text("10")
+        client = self.root / "bin/rdma-bench-client"
+        script = client.read_text()
+        for value, reason in ((9, "reset"), (11, "MANA fault")):
+            client.write_text(script.replace('echo "$@" >client.args',
+                                             f"echo {value} >cli0/ports/1/hw_counters/general_hw_error"))
+            with self.assertRaisesRegex(RuntimeError, reason):
+                self.run_point()
+        self.assertEqual(len(list(self.root.glob("failures/*/mana-server-after.json"))), 2)
+        self.assertFalse(list((self.root / "results").iterdir()))
+
+    def test_failed_mana_after_probe_does_not_mask_client_failure(self):
+        self.simulate_mana()
+        self.executable("client", """
+            rm cli0/ports/1/hw_counters/requester_timeout
+            exit 2
+        """)
+        with self.assertRaisesRegex(RuntimeError, "client exit 2; client MANA after snapshot failed"):
+            self.run_point()
+        failure, = (self.root / "failures").iterdir()
+        self.assertIn("requester_timeout", (failure / "mana-client-after.log").read_text())
+        self.assertEqual(json.loads((failure / "mana-server-after.json").read_text())["device"], "srv0")
+        self.assertFalse(list((self.root / "results").iterdir()))
 
     def test_readiness_requires_expected_backend_and_address_on_stdout(self):
         self.executable("server", """

@@ -3,11 +3,12 @@
 import csv
 from collections import defaultdict
 
+import mana_counters
 from archive.reader import private_mana
 from archive.validation import METRICS
 from backends import RDMA_BACKENDS
 from model import GRPC_BANDWIDTH_BYTES, RXE_COUNTERS
-from .aggregate import ECHO_FIELDS, FD_CHANGES, LOAD, confirmed_peaks
+from .aggregate import ECHO_FIELDS, FD_CHANGES, LOAD, MANA_FIELDS, confirmed_peaks
 from .comparison import COMPARISON_METRICS
 
 RATE_FIELDS = ("target_rps", "rate_status", "matched_samples", "p999_us", "cpu_cores")
@@ -41,6 +42,24 @@ def echo_table(rows):
             lines.append(f"| {row['flavor']} | {row['payload']} | {row['threads']} | {row['connections']} | "
                          f"{row['in_flight']} | {row.get('target_rps', '-')} | {row['max_reply_gap_us']} | "
                          f"{row['gaps_100ms']} | {row['min_peak_outstanding']} | {row['jain_fairness']:.6f} |")
+    return lines
+
+
+def mana_table(rows):
+    lines = ["", "## MANA port 1 counters", "",
+             "Whole-trial port-wide deltas summed across repeats, including setup, warmup, shutdown and "
+             "unrelated traffic. Requester and responder RNRs can describe the same event; do not add them.", "",
+             "| Flavor | Workload | Bytes | Workers | Conns | Depth | Target req/s | Stage | Endpoint | "
+             "Requester RNR | Responder RNR | Requester timeout |",
+             "|---|---|---:|---:|---:|---:|---:|---|---|---:|---:|---:|"]
+    for row in rows:
+        if MANA_FIELDS[0] not in row:
+            continue
+        for role in mana_counters.ROLES:
+            cells = [row["flavor"], workload_label(row), row["payload"], row["threads"], row["connections"],
+                     row["in_flight"], row.get("target_rps", "-"), row.get("stage", "-"), role]
+            cells.extend(row[f"{role}_{key}"] for key in mana_counters.EVENTS)
+            lines.append("| " + " | ".join(map(str, cells)) + " |")
     return lines
 
 
@@ -270,6 +289,9 @@ def summary(directory, plan, rows):
             fields.extend(["matched_cpu_us_per_op", "matched_cores"])
     if diagnostics:
         fields.extend(ECHO_FIELDS)
+    if any(MANA_FIELDS[0] in row for row in rows):
+        fields.extend(MANA_FIELDS)
+        lines.extend(mana_table(rows))
     write_csv(directory / "summary.csv", fields, rows)
     write_markdown(directory / "report.md", lines)
 
@@ -282,6 +304,9 @@ def peak(directory, plan, rows, winners, grpc, payload):
     diagnostics = any("jain_fairness" in row for row in rows)
     if diagnostics:
         fields.extend(ECHO_FIELDS)
+    counters = any(MANA_FIELDS[0] in row for row in rows)
+    if counters:
+        fields.extend(MANA_FIELDS)
     write_csv(directory / "summary.csv", fields, winners)
     write_csv(directory / "candidates.csv", fields, rows)
     title = "Peak echo throughput"
@@ -313,6 +338,8 @@ def peak(directory, plan, rows, winners, grpc, payload):
         lines.append(line)
     if diagnostics:
         lines.extend(echo_table(winners))
+    if counters:
+        lines.extend(mana_table(rows))
     if settings.get("split_networks"):
         lines.extend(["", "RDMA uses the primary network; TCP, DPDK and XDP use the secondary data network."])
     if private_mana(plan):

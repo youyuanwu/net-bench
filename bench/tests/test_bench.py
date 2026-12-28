@@ -695,6 +695,22 @@ class PreflightTests(unittest.TestCase):
         self.assertEqual(result["devices"], {"roce0": limits})
         self.assertEqual(query.call_args.args[0][-1], "roce0")
 
+    def test_mana_counters_require_ssh_verbs_and_resolved_mana_devices(self):
+        with patch.object(collect, "prepare", side_effect=AssertionError("unexpected host access")):
+            for options in (["--local", "--flavor", "rdma-send"], ["--flavor", "rdma-send,tcp"]):
+                with self.assertRaisesRegex(ValueError, "RDMA-only"):
+                    cli.main(["sweep", "--mana-counters", *options])
+        _, (point,) = plan("--profile", "smoke", "--flavor", "rdma-send")
+        selected = replace(point, mana_counters=True)
+        for host in self.hosts.values():
+            host["rdma"] = {"nic": {"driver": "mana"}}
+        (bound,), _ = preflight.partition([selected], self.hosts, False)
+        self.assertEqual((bound.server, bound.client), ("nic", "nic"))
+        self.assertNotIn("mana_counters", point.archive())
+        self.hosts["vm2"]["rdma"]["nic"]["driver"] = "mlx5"
+        with self.assertRaisesRegex(ValueError, "MANA device on the client"):
+            preflight.partition([selected], self.hosts, False)
+
     def test_shared_cq_boundaries_do_not_reject_dedicated_fd(self):
         _, points = plan("--profile", "smoke", "--flavor", "rdma-read-fd,rdma-read,rdma-read-busy",
                          "--connections", "7,8,15,16")

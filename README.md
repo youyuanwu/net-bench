@@ -643,6 +643,38 @@ planner matches the server address and client route to active RDMA links.
 DPDK endpoints pin their own workers. XDP affinity is optional; the runner
 does not change NIC interrupt affinity.
 
+### Whole-trial MANA counters
+
+Add `--mana-counters` to an SSH `run`, `collect`, `sweep` or `peak` with
+only native RDMA, rsocket or libfabric flavors. For example:
+
+```sh
+just bench sweep --profile smoke --flavor rdma-send-busy,fabric-send-busy \
+    --connections 2 --in-flight 4,32 --echo-diagnostics --mana-counters --dry-run
+```
+
+Preflight requires the selected devices on both hosts to use the MANA
+driver. Each trial uses separate, unprivileged SSH probes to read port 1
+on both devices before starting the server and again after both endpoints
+exit. The probes add time between trials, not work in the request loop.
+They require readable sysfs counters and an active port. No new endpoint
+binary is required for counter collection alone.
+
+These are **port-wide totals**, including setup, warmup, measurement,
+shutdown and any unrelated traffic. They cannot locate a stall within a
+trial. `mana_snapshots` preserves both readings per host, boot IDs and
+host-local monotonic timestamps. CSV and Markdown reports sum deltas for
+`requester_rnr_nak`, `responder_rnr_nak` and `requester_timeout` across
+repeats, separately for each role and peak stage. Do not add requester
+and responder RNRs: they can describe the same event.
+
+Missing or decreasing counters, a reboot, or increases in
+`requester_retries_exceeded`, `requester_rnr_nak_retries_exceeded`,
+`total_fatal_error` or `general_hw_error` stop collection. Available
+snapshots and logs stay under `failures/`; inspect them before resuming.
+The selected devices and counter mode are part of the archived load
+identity. Local RXE collection is unchanged.
+
 ### Azure deployment profiles
 
 The [Azure template](infra/azure/main.bicep) provisions two Ubuntu 26.04 VMs.
