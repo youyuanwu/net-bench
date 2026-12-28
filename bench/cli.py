@@ -1,12 +1,12 @@
 """Collect comparable network benchmarks or regenerate an archived report."""
 
 import argparse
-import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 
+from archive.reader import read_plan
 import collect
 import grid
 import peak
@@ -109,11 +109,11 @@ def main(argv=None):
         if args.baseline:
             report.compare(args.directory, args.baseline)
         else:
-            plan = json.loads((args.directory / "plan.json").read_text())
+            plan = read_plan(args.directory)
             if plan["settings"].get("profile") == "peak":
                 peak.generate(args.directory, plan)
             else:
-                report.generate(args.directory)
+                report.generate(args.directory, plan)
     else:
         search = args.command == "peak"
         settings, points = peak.plan(args) if search else grid.plan(args)

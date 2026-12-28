@@ -8,6 +8,8 @@ from host_probe import MANA_PROVIDER
 
 Role = Literal["server", "client"]
 Problem = tuple[str, str]
+RXE_COUNTERS = ("rcvd_rnr_err", "completer_retry_err", "out_of_seq_request")
+GRPC_BANDWIDTH_BYTES = 64 * 1024
 
 
 def cpu_list(cpus: Iterable[int]) -> str:

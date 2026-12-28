@@ -1270,6 +1270,27 @@ class BaselineTests(unittest.TestCase):
 
 
 class ArchiveTests(unittest.TestCase):
+    def test_prefixed_sample_preserves_counters_and_logs_on_resume(self):
+        settings, (point,) = plan("--profile", "smoke", "--local", "--flavor", "rdma-read", "--repeats", "1")
+        counters = dict(rcvd_rnr_err=2, completer_retry_err=0, out_of_seq_request=0)
+
+        def measure(p, work):
+            (work / "client.log").write_text("complete\n")
+            collect.save(work / "bench-client.json", dict(
+                p.archive(), result_version=1, payload_bytes=p.load.payload, duration_secs=p.load.duration,
+                total_requests=30, throughput_rps=10, errors=0, cpu_us_per_op=1, peak_rss_kb=1024,
+                latency_us=dict(p50=1, p99=2, max=3)))
+            return counters
+
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            root = Path(tmp)
+            (root / "results").mkdir()
+            collect.run([point], settings, root, measure, prefix="confirmation-")
+            collect.run([point], settings, root, self.fail, prefix="confirmation-")
+            result = report.read_sample(root / "results/confirmation-00000-1.json", point.archive())
+            self.assertEqual(result["rxe"], counters)
+            self.assertEqual((root / "logs/confirmation-00000-1/client.log").read_text(), "complete\n")
+
     def test_new_results_require_version_and_backend_but_old_archives_remain_readable(self):
         _, (point,) = plan("--profile", "smoke", "--flavor", "tcp")
         record = point.archive()

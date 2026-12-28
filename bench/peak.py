@@ -1,23 +1,21 @@
 """Bounded unpaced echo or gRPC search. Only fresh confirmations determine peaks."""
 
 from collections import defaultdict
-import csv
 from dataclasses import replace
 from itertools import chain, pairwise, product
-import json
 import os
 
 import collect
 import grid
-import report
+from archive import reader, writer
 from backends import BACKENDS, NIC_BACKENDS
 from backends.nic import parse_xdp_cores
-from model import Load, Settings
+from model import GRPC_BANDWIDTH_BYTES, Load, Settings
+from report import aggregate, render
 
 DEFAULTS = (*grid.LATENCY_FLAVORS["latency-busy"], "tcp", "rdma-read-fd", "fabric-read")
 CONNECTIONS = (1, 4, 16, 32, 64, 128, 256, 512, 1024)
 DEPTHS = (1, 4, 16, 64, 256)
-GRPC_BANDWIDTH_BYTES = 64 * 1024
 
 
 def default_axes(workload, payload):
@@ -120,11 +118,9 @@ def search(directory, plan, run=None):
     def stage(name, indices, repeats):
         path = directory / f"{name}.json"
         if run and not path.exists():
-            collect.save(path, indices)
+            writer.save(path, indices)
         else:
-            saved = json.loads(path.read_text())
-            if saved != indices or any(type(i) is not int for i in saved):
-                raise ValueError(f"{path}: selection does not match measured throughput")
+            reader.check_selection(path, indices, "selection does not match measured throughput")
         if run and indices:
             run(name, indices, repeats)
         results = {}
@@ -132,14 +128,8 @@ def search(directory, plan, run=None):
             p = points[i]
             if name == "confirmation":
                 p = dict(p, warmup=settings["warmup"], duration=settings["duration"])
-            samples = [report.read_sample(directory / "results" / f"{name}-{position:05d}-{n}.json", p)
-                       for n in range(1, repeats + 1)]
-            row = report.median_row(p, samples)
-            row.update(stage="confirmed" if name == "confirmation" else name, samples=repeats, backend=p["backend"])
-            if p["workload"] == "grpc":
-                # A fixed request size makes the RPC/s and payload bandwidth rankings identical.
-                row["payload_gbps"] = row["throughput_rps"] * p["payload"] * 8 / 1e9
-                row["cpu_s_per_gib"] = row["cpu_us_per_op"] * 2**30 / (p["payload"] * 1e6)
+            samples = reader.read_repeats(directory, p, position, repeats, prefix=name + "-")
+            row = aggregate.peak_row(p, samples, name)
             rows.append(row)
             results[i] = row
         return results
@@ -181,50 +171,4 @@ def generate(directory, plan, run=None):
         raise ValueError("peak requires one echo or gRPC workload and one matching payload size")
     grpc = ("grpc", payload) in loads
     rows, winners = search(directory, plan, run)
-    fields = [*report.LOAD, *report.METRICS, "p50_us", "p99_us", "case", "backend", "stage", "samples"]
-    if grpc:
-        fields.extend(["payload_gbps", "cpu_s_per_gib"])
-    for name, data in (("summary.csv", winners), ("candidates.csv", rows)):
-        with (directory / name).open("w", newline="") as stream:
-            writer = csv.DictWriter(stream, fieldnames=fields)
-            writer.writeheader()
-            writer.writerows(data)
-    title = "Peak echo throughput"
-    if grpc:
-        title = "Peak gRPC payload bandwidth" if payload >= GRPC_BANDWIDTH_BYTES else "Peak gRPC throughput"
-    lines = [f"# {title}", "",
-             f"{settings['runner']} / {payload} B / unpaced / workers per endpoint: "
-             + ", ".join(map(str, settings["thread_counts"])), "",
-             "Revisions: " + ", ".join(f"{k} `{v}`" for k, v in plan["revisions"].items()), "",
-             f"Search grid: connections {settings['connections']}, depths {settings['in_flight']}. "
-             "Short probes screen the grid and adjacent midpoints. Up to two loads per flavor advance.", "",
-             f"Best tested load per flavor, ranked by median of {settings['repeats']} fresh confirmations "
-             f"({settings['warmup']} s warmup + {settings['duration']} s measured). "
-             "Discovery and refinement samples do not enter the medians. CPU and latency are client-side.",
-             "Different flavors may peak at different loads. A search boundary is not a hardware limit.", ""]
-    if grpc:
-        lines.extend(["Unary gRPC over TLS. Payload Gbit/s and CPU s/GiB count the request name once per "
-                      "completed RPC, excluding the reply and protocol overhead. This is not wire bandwidth.", ""])
-    rate = "RPC/s" if grpc else "Req/s"
-    extra = " Payload Gbit/s | CPU s/GiB |" if grpc else ""
-    lines.extend([f"| Backend | Flavor | Workers | Connections | In-flight | {rate} | p99 us | CPU us/op |" + extra,
-                  "|---|---|---:|---:|---:|---:|---:|---:|" + "---:|" * extra.count("|")])
-    for row in winners:
-        line = (f"| {row['backend']} | {row['flavor']} | {row['threads']} | {row['connections']} | "
-                f"{row['in_flight']} | {row['throughput_rps']:,.1f} | {row['p99_us']:.1f} | "
-                f"{row['cpu_us_per_op']:.3f} |")
-        if grpc:
-            line += f" {row['payload_gbps']:.6f} | {row['cpu_s_per_gib']:.3f} |"
-        lines.append(line)
-    if settings.get("split_networks"):
-        lines.extend(["", "RDMA uses the primary network; TCP, DPDK and XDP use the secondary data network."])
-    if report.private_mana(plan):
-        lines.extend(["", "MANA RDMA paths used the private CQ rearm backport (`2e9811b6`)."])
-        if any(row["backend"] == "rsocket" for row in winners):
-            lines.append("Only rsocket used the private librdmacm.")
-    if plan["exclusions"]:
-        lines.extend(["", "## Excluded discovery and possible refinement points", ""])
-        lines.extend("- " + report.exclusion(item) for item in plan["exclusions"])
-    text = "\n".join(lines) + "\n"
-    (directory / "report.md").write_text(text)
-    print(text, end="")
+    render.peak(directory, plan, rows, winners, grpc, payload)

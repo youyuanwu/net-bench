@@ -910,6 +910,14 @@ benchmark points](bench/model.py). Discovery produces resolved copies with
 per-endpoint bindings. The models' `archive()` methods preserve the flat JSON
 fields used for reports and exact resume checks.
 
+The [archive writer](bench/archive/writer.py) stages each attempt and
+publishes it only after [validation](bench/archive/validation.py).
+Resume and offline replay use the same [archive reader](bench/archive/reader.py).
+The [aggregation](bench/report/aggregate.py) and
+[baseline comparison](bench/report/comparison.py) modules compute rows
+from validated samples. The [renderer](bench/report/render.py) writes
+CSV and Markdown for collections, comparisons and peak searches.
+
 The [backend registry](bench/backends/__init__.py) maps each backend to an
 adapter. The [TCP and common endpoint code](bench/backends/base.py),
 [verbs adapters](bench/backends/verbs.py) and [NIC adapters](bench/backends/nic.py)

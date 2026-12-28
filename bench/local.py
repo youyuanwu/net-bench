@@ -11,9 +11,7 @@ import lifecycle
 import rdma_probe
 from backends import adapter
 from backends.verbs import local_fabric_facts
-from model import BenchmarkPoint, Role, cpu_list
-
-RXE_COUNTERS = ("rcvd_rnr_err", "completer_retry_err", "out_of_seq_request")
+from model import RXE_COUNTERS, BenchmarkPoint, Role, cpu_list
 
 
 def query(*args):
