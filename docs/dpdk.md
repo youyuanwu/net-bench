@@ -75,9 +75,43 @@ the [allocator dump and preflight limitations](bench/azure-mana-f2als-v7/current
 before arming. This is a spin count, not a time budget. After arming, workers
 recheck the queue before sleeping. A 10 ms safety timer covers missed wakes.
 `latency-busy` and the other default DPDK loads keep continuous polling.
-Only single-queue adaptive polling has been tested on this hardware. MANA
+The [two-queue adaptive smoke](bench/azure-mana-f2als-v7/current/matched-echo.md#partial-rerun)
+completed, but both connections landed on the same server queue. MANA
 preflight requires DPDK 25.11.3 for adaptive polling even with one queue.
 On a direct port such as mlx5, the data port itself must provide RX interrupts.
+
+### Conditional memory compaction
+
+Use `--dpdk-compact` only on dedicated hosts. It is off by default and
+requires an SSH `run`, `collect`, `sweep` or `peak` containing only `dpdk`
+and/or `dpdk-adaptive`, with MANA on both endpoints. Update the root-owned
+supervisor and handoff code on both hosts with `just deploy-dpdk` first.
+Neither `--dry-run` nor `--preflight` triggers compaction.
+
+For each sample, after locking and validating the dedicated NIC but
+**before** taking either link down, each installed supervisor independently:
+
+1. Reads `/proc/buddyinfo` and counts free 4 MiB blocks in Normal and
+   DMA32 across nodes. Larger blocks count by how many 4 MiB blocks they
+   can supply. The protected DMA zone and smaller blocks do not count.
+2. If the total is below four, writes `1` to `/proc/sys/vm/compact_memory`
+   once and reads the counts again. This is a synchronous, system-wide
+   operation that can affect other applications. It does not change the
+   persistent VM settings or hugepage reservation.
+3. Warns and proceeds if the count remains below four. Unreadable or
+   malformed allocator data or a failed write stops that endpoint before
+   handoff. There is no automatic retry.
+
+Four is a warning threshold, not an allocation guarantee. Counts do not
+account for every zone watermark or migration restriction and can change
+during handoff. In the [manual qualification](bench/azure-mana-f2als-v7/current/matched-echo.md#manual-compaction-follow-up)
+one trial succeeded with just two DMA32 blocks and none in Normal.
+
+`dpdk_compact: 4` in the plan and results records the policy, not whether
+the kernel moved pages. The controller prints each endpoint's decision
+after a successful run. Endpoint logs contain the counts and, when
+triggered, the elapsed time for the write. Use `--save-logs` with `run`
+to keep them. Failed attempts retain their logs under `failures/`.
 
 ### NIC handoff and recovery
 

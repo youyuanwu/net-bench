@@ -899,6 +899,16 @@ supervisor on each DPDK host. Deployment does not change sudo policy.
 Kernel TCP clients still run unprivileged. For libfabric comparisons on a
 `combined` pair also run `just deploy`.
 
+On dedicated MANA hosts, `--dpdk-compact` opts into [conditional memory
+compaction](docs/dpdk.md#conditional-memory-compaction) before each NIC
+handoff. **This affects the whole host.** Update both installed supervisors
+before using it. It is off by default; previews and preflight never compact.
+
+```sh
+just bench run --flavor dpdk --threads 2 --connections 2 --in-flight 4 \
+    --dpdk-compact --save-logs --dry-run
+```
+
 `run`, `collect` and `sweep` use the private data address for both server types.
 Both echo servers disable Nagle's algorithm on accepted TCP connections so
 small pipelined replies need not wait for earlier acknowledgments.

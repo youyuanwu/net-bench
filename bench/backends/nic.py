@@ -72,6 +72,8 @@ class Dpdk(NicBackend):
     def bind(self, point, host: HostFacts, role, device) -> Nic:
         if not host.dpdk:
             raise ValueError(f"missing {role} DPDK facts")
+        if point.dpdk_compact and host.dpdk.binding.pmd != "mana":
+            raise ValueError(f"--dpdk-compact requires a MANA device on the {role}")
         return replace(host.dpdk.binding, cores=host.dpdk.cpus[:point.load.threads])
 
     def check(self, point: BenchmarkPoint, host: HostFacts, role: Role, local: bool) -> Problem | None:
@@ -94,6 +96,8 @@ class Dpdk(NicBackend):
 
     def device_args(self, point, device: Nic, bind: str) -> tuple[list[str], list[str]]:
         handoff = ["--mana-handoff", device.management_ip, device.peer] if device.pmd == "mana" else []
+        if point.dpdk_compact:
+            handoff.append("--dpdk-compact")
         args = ["--bind", bind, "--pci", device.pci, "--mac", device.mac,
                 "--gateway", device.gateway, "--cores", cpu_list(device.cores)]
         return handoff, args

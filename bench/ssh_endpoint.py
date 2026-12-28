@@ -57,7 +57,10 @@ def main():
         elif args[:1] == ["--mana-handoff"]:
             import dpdk_handoff
             _, management_ip, peer, *args = args
-            handoff = dpdk_handoff.handoff(management_ip, peer, args)
+            compact = args[:1] == ["--dpdk-compact"]
+            if compact:
+                args.pop(0)
+            handoff = dpdk_handoff.handoff(management_ip, peer, args, compact)
             notice = termination_notice()
     elif args[:1] == ["--mana-provider"]:
         _, expected, *args = args

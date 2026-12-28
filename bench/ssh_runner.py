@@ -6,8 +6,10 @@ import os
 from pathlib import Path
 import shlex
 import subprocess
+import sys
 import tempfile
 
+import dpdk_handoff
 import lifecycle
 import mana_counters
 from backends import adapter
@@ -156,6 +158,15 @@ def launcher(inventory, rust_log="info"):
         if proc.returncode or client_run.returncode:
             raise RuntimeError(f"server exit {proc.returncode}, client exit {client_run.returncode}")
         lifecycle.check_shutdown(events)
+        if point.dpdk_compact:
+            for role in ("server", "client"):
+                with (directory / f"{role}.log").open(errors="replace") as stream:
+                    for line in stream:
+                        if line.startswith(dpdk_handoff.COMPACTION_LOG):
+                            print(f"{role}: {line}", file=sys.stderr, end="")
+                            break
+                    else:
+                        raise RuntimeError(f"{role}: missing compaction log; redeploy the DPDK supervisor")
 
     def observed(point, directory):
         if not point.mana_counters:

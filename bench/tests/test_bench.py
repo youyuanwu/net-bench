@@ -619,6 +619,20 @@ class PreflightTests(unittest.TestCase):
                       ip="10.0.2.4", peer="10.0.2.5", management_ip="10.0.1.4", gateway="10.0.2.1")
         return server, dict(server, ip=server["peer"], peer=server["ip"], management_ip="10.0.1.5")
 
+    def test_compaction_requires_dpdk_only_and_mana_at_both_ends(self):
+        args = ["sweep", "--dpdk-compact", "--profile", "smoke", "--flavor"]
+        with patch.object(collect, "prepare", side_effect=AssertionError("unexpected discovery")):
+            with self.assertRaisesRegex(ValueError, "DPDK-only"):
+                cli.main([*args, "dpdk,tcp"])
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                cli.main([*args, "dpdk,dpdk-adaptive", "--dry-run"])
+            self.assertEqual(output.getvalue().count("dpdk_compact=4"), 2)
+        server, client = self.mana_pair(2)
+        hosts = {"vm1": {"dpdk": server}, "vm2": {"dpdk": client}}
+        with patch.object(collect.ssh_runner, "discover", return_value=hosts), \
+                patch.dict(client, pmd="mlx5"), self.assertRaisesRegex(ValueError, "MANA device on the client"):
+            cli.main([*args, "dpdk", "--preflight"])
+
     def test_adaptive_dpdk_selects_matching_latency_and_both_vf_endpoints(self):
         server, client = self.mana_pair(1)
         hosts = {"vm1": {"dpdk": server}, "vm2": {"dpdk": client}}

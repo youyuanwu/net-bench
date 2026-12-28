@@ -210,14 +210,7 @@ print(json.dumps(mana_counters.snapshot(sys.argv[1])))
         self.assertFalse(list((self.root / "results").iterdir()))
         self.assertEqual(len(list(self.root.glob("failures/*/server.log"))), 2)
 
-    def test_dpdk_runs_the_installed_client_and_requires_its_hash(self):
-        self.cfg, (self.point,) = grid.plan(cli.parser().parse_args(
-            ["collect", "--profile", "smoke", "--flavor", "dpdk"]))
-        server = Nic("192.0.2.1", "192.0.2.2", "10.0.1.4", "192.0.2.254", "c001:00:02.0",
-                     "00:0d:3a:01:02:03", "mlx5", cores=(3,))
-        client = replace(server, ip=server.peer, peer=server.ip, management_ip="10.0.1.5",
-                         pci="c002:00:02.0", mac="00:0d:3a:01:02:04", cores=(4,))
-        self.point = replace(self.point, server=server, client=client)
+    def dpdk_endpoints(self):
         supervisor = self.root / "bin/ssh_endpoint.py"
         supervisor.write_text(ssh_runner.SUPERVISOR)
         self.executable("server", """
@@ -233,6 +226,17 @@ print(json.dumps(mana_counters.snapshot(sys.argv[1])))
                    "total_requests":30,"errors":0,"throughput_rps":10,"latency_us":{"p50":1,"p99":2},
                    "cpu_us_per_op":10,"peak_rss_kb":1024}'
         """, "dpdk")
+        return supervisor
+
+    def test_dpdk_runs_the_installed_client_and_requires_its_hash(self):
+        self.cfg, (self.point,) = grid.plan(cli.parser().parse_args(
+            ["collect", "--profile", "smoke", "--flavor", "dpdk"]))
+        server = Nic("192.0.2.1", "192.0.2.2", "10.0.1.4", "192.0.2.254", "c001:00:02.0",
+                     "00:0d:3a:01:02:03", "mlx5", cores=(3,))
+        client = replace(server, ip=server.peer, peer=server.ip, management_ip="10.0.1.5",
+                         pci="c002:00:02.0", mac="00:0d:3a:01:02:04", cores=(4,))
+        self.point = replace(self.point, server=server, client=client)
+        supervisor = self.dpdk_endpoints()
         with patch.object(ssh_runner, "NIC_SUPERVISOR", [sys.executable, "-I", str(supervisor)]):
             self.run_point()
         args = (self.root / "client.args").read_text().split()
@@ -339,6 +343,34 @@ def handoff(*args):
         self.assertTrue((self.root / "restored").exists(), result.stderr)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("supervisor interrupted", result.stderr)
+
+    def test_dpdk_compaction_is_supervisor_only_and_reported_for_both_hosts(self):
+        self.cfg, (point,) = grid.plan(cli.parser().parse_args(["run", "--flavor", "dpdk"]))
+        self.assertNotIn("dpdk_compact", point.archive())
+        device = Nic("192.0.2.1", "192.0.2.2", "10.0.1.4", "192.0.2.254", "7870:00:00.0",
+                     "00:0d:3a:01:02:03", "mana", cores=(0,))
+        self.point = replace(point, dpdk_compact=True, server=device,
+                             client=replace(device, ip=device.peer, peer=device.ip, management_ip="10.0.1.5"))
+        supervisor = self.dpdk_endpoints()
+        supervisor.with_name("dpdk_handoff.py").write_text("""
+from contextlib import contextmanager
+import sys
+
+@contextmanager
+def handoff(management_ip, peer, args, compact):
+    assert compact and args[0] == "--bind" and "--dpdk-compact" not in args
+    print("DPDK compaction: WARNING: still below 4 blocks; proceeding", file=sys.stderr)
+    yield "test-channel"
+""")
+        with patch.object(ssh_runner, "NIC_SUPERVISOR", [sys.executable, "-I", str(supervisor)]), \
+                contextlib.redirect_stderr(io.StringIO()) as errors:
+            self.run_point()
+        for role in ("server", "client"):
+            self.assertIn(f"{role}: DPDK compaction: WARNING", errors.getvalue())
+        sample = self.root / "results/00000-1.json"
+        self.assertEqual(report.read_sample(sample, self.point.archive())["dpdk_compact"], 4)
+        with self.assertRaisesRegex(ValueError, "dpdk_compact"):
+            report.read_sample(sample, replace(self.point, dpdk_compact=False).archive())
 
     def test_debug_run_requires_shutdown_and_always_preserves_failure_logs(self):
         self.cfg, (self.point,) = grid.plan(cli.parser().parse_args(["run", "--rust-log", "debug"]))

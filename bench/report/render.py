@@ -170,6 +170,14 @@ def comparison(directory, baseline, plan, previous, rows):
     write_markdown(directory / "comparison.md", lines)
 
 
+def compaction_note(points):
+    for point in points:
+        if "dpdk_compact" in point:
+            return ["", f"DPDK requested pre-handoff memory compaction below {point['dpdk_compact']} free "
+                    "4 MiB blocks per host. See endpoint logs for individual decisions."]
+    return []
+
+
 def summary(directory, plan, rows):
     settings = plan["settings"]
     points = plan["points"]
@@ -199,6 +207,7 @@ def summary(directory, plan, rows):
         lines.extend(["", f"{pairing} Each DPDK worker owns one hardware queue."])
         for threshold in sorted(thresholds["dpdk"]):
             lines.append(f"`dpdk-adaptive` arms RX interrupts after {threshold} consecutive idle turns.")
+        lines.extend(compaction_note(points))
     if any(p["backend"] == "xdp" for p in points):
         cores = settings.get("xdp_cores")
         placement = f"CPU IDs in queue order: `{cores}`." if cores else "Linux schedules the workers."
@@ -340,6 +349,7 @@ def peak(directory, plan, rows, winners, grpc, payload):
         lines.extend(echo_table(winners))
     if counters:
         lines.extend(mana_table(rows))
+    lines.extend(compaction_note(plan["points"]))
     if settings.get("split_networks"):
         lines.extend(["", "RDMA uses the primary network; TCP, DPDK and XDP use the secondary data network."])
     if private_mana(plan):
