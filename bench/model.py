@@ -8,6 +8,8 @@ from host_probe import MANA_PROVIDER
 
 Role = Literal["server", "client"]
 Problem = tuple[str, str]
+RXE_COUNTERS = ("rcvd_rnr_err", "completer_retry_err", "out_of_seq_request")
+GRPC_BANDWIDTH_BYTES = 64 * 1024
 
 
 def cpu_list(cpus: Iterable[int]) -> str:
@@ -66,6 +68,11 @@ class Load:
     duration: int
     target_rps: int | None
     case: str | None = None
+    diagnostics: Literal["echo"] | None = None
+
+    def __post_init__(self):
+        if self.diagnostics == "echo" and self.workload != "echo":
+            raise ValueError("--echo-diagnostics requires an echo-only workload")
 
     @property
     def client_timeout(self) -> int:
@@ -131,6 +138,7 @@ class BenchmarkPoint:
     rrsocket_send_depth: int = 0
     rrsocket_recv_window: int = 0
     ring_recv_window: int = 0
+    mana_counters: bool = False
 
     def nic(self, role: Role) -> Nic:
         binding = self.server if role == "server" else self.client
@@ -146,6 +154,8 @@ class BenchmarkPoint:
             del data["target_rps"]
         if self.load.case is None:
             del data["case"]
+        if self.load.diagnostics is None:
+            del data["diagnostics"]
         if self.ring_queue_depth:
             data.update(ring_max_msg=self.ring_max_msg, ring_queue_depth=self.ring_queue_depth)
         if self.ring_capacity:
@@ -183,6 +193,8 @@ class BenchmarkPoint:
                             server_cq_entries=send + server_recv)
         if self.mana:
             data["mana_provider"] = MANA_PROVIDER
+        if self.mana_counters:
+            data["mana_counters"] = "port-1"
         for role, binding in (("server", self.server), ("client", self.client)):
             if isinstance(binding, Nic):
                 prefix = ("" if role == "server" else "client_") + f.backend + "_"

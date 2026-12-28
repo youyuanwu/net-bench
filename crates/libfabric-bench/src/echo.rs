@@ -1,5 +1,5 @@
 use crate::{BenchResult, Options, Result, Stream};
-use bench_common::echo::{merge_connections, stream_client_conn};
+use bench_common::echo::{EchoConfig, merge_connections, stream_client_conn};
 use bench_common::load::per_conn_rate;
 use bench_common::{Measurement, spawn_resource_sampler};
 use std::sync::Arc;
@@ -13,6 +13,7 @@ pub async fn measure(
     warmup: u64,
     duration: u64,
     target_rps: Option<u64>,
+    diagnostics: bool,
 ) -> Result<BenchResult> {
     if streams.len() != opts.connections {
         return Err("stream count does not match requested connections".into());
@@ -22,21 +23,20 @@ pub async fn measure(
     let end = start + Duration::from_secs(duration);
     let sampler = spawn_resource_sampler(start, end);
     let rate = per_conn_rate(target_rps, opts.connections);
+    let config = EchoConfig {
+        depth: opts.in_flight,
+        start,
+        end,
+        rate,
+        diagnostics,
+    };
     let mut tasks = JoinSet::new();
-    for stream in streams {
-        let payload = payload.clone();
-        let depth = opts.in_flight;
-        tasks.spawn(stream_client_conn(stream, payload, depth, start, end, rate));
+    for (id, stream) in streams.into_iter().enumerate() {
+        tasks.spawn(stream_client_conn(id, stream, payload.clone(), config));
     }
     let merged = merge_connections(tasks).await?;
-    let measurement = Measurement::from_histogram(
-        &merged,
-        duration,
-        opts.payload,
-        0,
-        target_rps,
-        sampler.await??,
-    );
+    let measurement =
+        Measurement::from_run(merged, duration, opts.payload, target_rps, sampler.await??);
     Ok(opts.report(measurement))
 }
 

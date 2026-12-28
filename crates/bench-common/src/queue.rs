@@ -1,9 +1,11 @@
 //! Synchronized load and reporting for queue-local userspace TCP clients.
 
-use crate::echo::{merge_connections, stream_client_conn, stream_echo_conn};
+use crate::echo::{EchoConfig, merge_connections, stream_client_conn, stream_echo_conn};
 use crate::load::{RateSchedule, per_conn_rate};
-use crate::{BenchResult, ClientArgs, Measurement, grpc, histogram, spawn_resource_sampler};
-use hdrhistogram::Histogram;
+use crate::{
+    BenchResult, ClientArgs, Measurement, ResourceSample, RunMeasurement, grpc,
+    spawn_resource_sampler,
+};
 use openssl::ssl::SslAcceptor;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4};
@@ -81,6 +83,7 @@ pub struct Load {
 
 impl Load {
     pub fn validate_peer(&self, bind: Ipv4Addr) -> io::Result<()> {
+        self.client.validate_workload(self.mode == Mode::Echo)?;
         let peer = *self.connect.ip();
         if self.connect.port() == 0 || peer == bind || peer.octets()[..3] != bind.octets()[..3] {
             return Err(io::Error::new(
@@ -100,8 +103,9 @@ pub struct Group {
 }
 
 pub struct Sample {
-    hist: Histogram<u64>,
-    resources: Option<(f64, u64)>,
+    queue: usize,
+    results: RunMeasurement,
+    resources: Option<ResourceSample>,
 }
 
 impl Group {
@@ -129,7 +133,7 @@ impl Group {
             load.client.target_rps.map(NonZeroU64::get),
             load.connections.get(),
         );
-        let (hist, sampler) = match load.mode {
+        let (results, sampler) = match load.mode {
             Mode::Grpc => {
                 let clients =
                     grpc::QueueClients::connect(streams, load.connect.into(), &load.cert).await?;
@@ -152,16 +156,16 @@ impl Group {
             Mode::Echo => {
                 let payload: Arc<[u8]> = vec![b'x'; load.payload.get()].into();
                 let (start, end, sampler) = self.window(queue).await;
+                let config = EchoConfig {
+                    depth: load.in_flight.get(),
+                    start,
+                    end,
+                    rate,
+                    diagnostics: load.client.echo_diagnostics,
+                };
                 let mut tasks = JoinSet::new();
-                for stream in streams {
-                    tasks.spawn_local(stream_client_conn(
-                        stream,
-                        payload.clone(),
-                        load.in_flight.get(),
-                        start,
-                        end,
-                        rate,
-                    ));
+                for (id, stream) in streams.into_iter().enumerate() {
+                    tasks.spawn_local(stream_client_conn(id, stream, payload.clone(), config));
                 }
                 (merge_connections(tasks).await?, sampler)
             }
@@ -171,7 +175,11 @@ impl Group {
             None => None,
         };
         self.ready.wait().await;
-        Ok(Sample { hist, resources })
+        Ok(Sample {
+            queue,
+            results,
+            resources,
+        })
     }
 
     async fn window(
@@ -180,7 +188,7 @@ impl Group {
     ) -> (
         Instant,
         Instant,
-        Option<tokio::task::JoinHandle<io::Result<(f64, u64)>>>,
+        Option<tokio::task::JoinHandle<io::Result<ResourceSample>>>,
     ) {
         let load = &self.load;
         self.ready.wait().await;
@@ -199,11 +207,15 @@ impl Group {
         samples: mpsc::Receiver<Sample>,
     ) -> io::Result<BenchResult> {
         let load = &self.load;
-        let mut hist = histogram();
+        let connections = load.connections.get();
+        let mut merged = RunMeasurement::new(connections);
         let mut resources = None;
         for _ in 0..self.workers {
             let sample = samples.recv().map_err(io::Error::other)?;
-            hist.add(&sample.hist).map_err(io::Error::other)?;
+            // Workers can finish in any order. Earlier queues get the remainder.
+            let first = sample.queue * (connections / self.workers)
+                + sample.queue.min(connections % self.workers);
+            merged.merge_queue(first, sample.results)?;
             if sample.resources.is_some() {
                 resources = sample.resources;
             }
@@ -218,11 +230,10 @@ impl Group {
             load.connections.get(),
             self.workers,
             load.in_flight.get(),
-            Measurement::from_histogram(
-                &hist,
+            Measurement::from_run(
+                merged,
                 load.duration.get(),
                 load.payload.get(),
-                0,
                 load.client.target_rps.map(NonZeroU64::get),
                 resources.ok_or_else(|| io::Error::other("Missing client resource sample"))?,
             ),
@@ -247,16 +258,34 @@ fn merges_queue_histograms_with_one_process_sample() -> Result<(), Box<dyn std::
             payload: 64.try_into()?,
             warmup: 0,
             duration: 2.try_into()?,
-            client: ClientArgs::default(),
+            client: ClientArgs {
+                echo_diagnostics: true,
+                ..Default::default()
+            },
         },
         2,
     );
     assert_eq!((group.connections(0), group.connections(1)), (2, 1));
     let (send, receive) = mpsc::channel();
-    for (latency, count, resources) in [(800, 1, None), (100, 9, Some((3.5, 2048)))] {
-        let mut hist = histogram();
-        hist.record_n(latency, count)?;
-        send.send(Sample { hist, resources })?;
+    for (queue, latency, count) in [(1, 800, 1), (0, 100, 9)] {
+        let mut results = RunMeasurement::new(group.connections(queue));
+        for id in 0..group.connections(queue) {
+            let mut sample = crate::ConnectionMeasurement::echo::<true>(id);
+            sample.observe_outstanding(1 + id);
+            for _ in (id..count).step_by(group.connections(queue)) {
+                sample.record(Duration::from_micros(latency))?;
+            }
+            results.add(sample)?;
+        }
+        let resources = (queue == 0).then_some(ResourceSample {
+            cpu_seconds: 3.5,
+            peak_rss_kb: 2048,
+        });
+        send.send(Sample {
+            queue,
+            results,
+            resources,
+        })?;
     }
     drop(send);
     let row = serde_json::to_value(group.combine("dpdk", receive)?)?;
@@ -267,5 +296,11 @@ fn merges_queue_histograms_with_one_process_sample() -> Result<(), Box<dyn std::
     assert_eq!(row["latency_us"]["p50"], 100.0);
     assert_eq!(row["latency_us"]["p99"], 800.0);
     assert_eq!(row["cpu_seconds"], 3.5);
+    let diagnostics = &row["echo_diagnostics"];
+    let connections = &diagnostics["connections"];
+    assert_eq!(connections[0]["completed"], 5);
+    assert_eq!(connections[1]["completed"], 4);
+    assert_eq!(connections[2]["completed"], 1);
+    assert_eq!(diagnostics["jain_fairness"], 100.0 / 126.0);
     Ok(())
 }

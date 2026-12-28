@@ -19,7 +19,6 @@ bench-common.workspace = true
 bytes.workspace = true
 clap.workspace = true
 futures-util.workspace = true
-hdrhistogram.workspace = true
 http.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true

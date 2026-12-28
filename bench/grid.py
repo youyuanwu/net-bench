@@ -107,7 +107,8 @@ def loads(args, settings: Settings):
         rate = settings.rates[0] if settings.rates else None
         for name in settings.cases:
             size, count, depth = CASES[name]
-            yield Load("echo", settings.threads, size, count, depth, settings.warmup, settings.duration, rate, name)
+            yield Load("echo", settings.threads, size, count, depth, settings.warmup, settings.duration, rate, name,
+                       diagnostics=args.diagnostics)
         return
 
     for workload in args.workload:
@@ -117,7 +118,8 @@ def loads(args, settings: Settings):
                 raise ValueError("http1 requires --in-flight 1")
             depths = (1,)
         for size, count, depth, rate in product(settings.payload, settings.connections, depths, settings.rates or (None,)):
-            yield Load(workload, settings.threads, size, count, depth, settings.warmup, settings.duration, rate)
+            yield Load(workload, settings.threads, size, count, depth, settings.warmup, settings.duration, rate,
+                       diagnostics=args.diagnostics)
 
 
 def flavors_for(args, settings: Settings, case: str | None) -> list[Flavor]:

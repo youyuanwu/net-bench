@@ -16,8 +16,23 @@ pub struct ClientArgs {
     /// Total offered requests per second, divided across connections.
     #[arg(long)]
     pub target_rps: Option<NonZeroU64>,
+    /// Record per-connection echo reply gaps, peak depth and fairness.
+    #[arg(long, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true", default_value_t = false)]
+    pub echo_diagnostics: bool,
     #[arg(long, value_enum, default_value = "text")]
     pub report: Report,
+}
+
+impl ClientArgs {
+    pub fn validate_workload(&self, echo: bool) -> io::Result<()> {
+        if self.echo_diagnostics && !echo {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "--echo-diagnostics requires echo",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Completion modes remain typed by the transport that supports them.

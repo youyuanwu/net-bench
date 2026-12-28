@@ -1,14 +1,15 @@
 """Build the workspace endpoints and archive a validated sample for each planned repeat."""
 
 import hashlib
-import json
 from dataclasses import replace
-from datetime import datetime, timezone
 from pathlib import Path
 import subprocess
-import tempfile
 
+from archive import writer
+from archive.writer import save as save
 from backends import NIC_BACKENDS, adapter
+from experiment.execute import run_trials
+from experiment.schedule import repeated
 import local
 import preflight
 import report
@@ -43,49 +44,9 @@ def revision(repo):
     return git("rev-parse", "HEAD") + ("-dirty" if git("status", "--porcelain") else "")
 
 
-def save(path, data):
-    path.write_text(json.dumps(data, indent=2, allow_nan=False) + "\n")
-
-
 def run(points: list[BenchmarkPoint], cfg: Settings, directory: Path, measure, *, prefix=""):
-    def sample(index, repeat):
-        point = points[index]
-        record = point.archive()
-        name = f"{prefix}{index:05d}-{repeat}"
-        dest = directory / "results" / f"{name}.json"
-        if dest.exists():
-            report.read_sample(dest, record)
-            return
-        load = point.load
-        rate = f", target {load.target_rps} req/s" if load.target_rps is not None else ""
-        workers = f"{load.threads} worker(s), " if prefix else ""
-        print(f"{name}: {point.flavor.name} {report.workload_label(record)} {load.payload} B, {workers}"
-              f"{load.connections} connections, depth {load.in_flight}{rate}", flush=True)
-        with tempfile.TemporaryDirectory(dir=directory) as tmp:
-            work = Path(tmp)
-            try:
-                counters = measure(point, work)
-                raw = work / "bench-client.json"
-                data = report.read_sample(raw, record, archived=False)
-                if counters:
-                    data["rxe"] = counters
-                save(raw, {**data, **record})
-            except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
-                failed = directory / "failures" / f"{name}-{work.name}"
-                failed.mkdir(parents=True)
-                for artifact in work.iterdir():
-                    artifact.replace(failed / artifact.name)
-                raise RuntimeError(f"{name}: {exc}; see {failed}") from exc
-            raw.replace(dest)
-            if cfg.save_logs:
-                logs = directory / "logs" / name
-                logs.mkdir(parents=True, exist_ok=True)
-                for log in work.glob("*.log"):
-                    log.replace(logs / log.name)
-
-    for index in range(len(points)):
-        for repeat in range(1, cfg.repeats + 1):
-            sample(index, repeat)
+    trials = repeated(points, cfg.repeats, prefix=prefix)
+    run_trials(trials, directory, measure, save_logs=cfg.save_logs)
 
 
 def prepare(args, settings: Settings, points: list[BenchmarkPoint]):
@@ -114,16 +75,7 @@ def start(args, settings: Settings, points: list[BenchmarkPoint]):
         hosts["sha256"] = build(sorted({adapter(p).family for p in points}))
     plan = dict(schema_version=2, settings=settings.archive(), points=[p.archive() for p in points],
                 exclusions=[e.archive() for e in excluded], revisions=revisions)
-    if args.resume:
-        directory = args.resume.resolve()
-        original = json.loads((directory / "environment.json").read_text())
-        if original != hosts or json.loads((directory / "plan.json").read_text()) != plan:
-            raise ValueError("plan, revisions, binaries or environment changed; start a new collection")
-    else:
-        directory = args.output.resolve() / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
-        (directory / "results").mkdir(parents=True)
-        save(directory / "environment.json", hosts)
-        save(directory / "plan.json", plan)
+    directory = writer.start(args.output, args.resume, plan, hosts)
     print(f"Collection: {directory}", flush=True)
     return directory, plan, hosts, points
 

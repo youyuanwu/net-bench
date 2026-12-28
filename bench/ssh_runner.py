@@ -1,5 +1,6 @@
 """Ansible host discovery and bounded benchmark execution over direct SSH."""
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -8,12 +9,14 @@ import subprocess
 import tempfile
 
 import lifecycle
+import mana_counters
 from backends import adapter
 from backends.base import server_address
 from model import BenchmarkPoint, Role
 
 PLAYBOOKS = Path(__file__).resolve().parents[1] / "infra/ansible"
 SUPERVISOR = Path(__file__).with_name("ssh_endpoint.py").read_text()
+MANA_PROBE = Path(__file__).with_name("mana_counters.py").read_text()
 NIC_SUPERVISOR = ["sudo", "-A", "/usr/bin/python3", "-I", "/usr/local/libexec/net-bench/ssh_endpoint.py"]
 MIN_AVAILABLE_MB = 256
 SERVER_GRACE = 60
@@ -71,6 +74,25 @@ def endpoint_command(point, role, address, rust_log):
         # Python or a binary from the benchmark login's writable directory.
         return [*NIC_SUPERVISOR, *args]
     return ["python3", "-c", SUPERVISOR, *args]
+
+
+def snapshot_pair(point, directory, phase, server, client):
+    def capture(role, ssh, device):
+        if not isinstance(device, str):
+            raise ValueError(f"missing {role} MANA device")
+        command = shlex.join(["python3", "-I", "-c", MANA_PROBE, device])
+        path = directory / f"mana-{role}-{phase}.json"
+        with path.open("w") as output, path.with_suffix(".log").open("w") as errors:
+            try:
+                probe = subprocess.run([*ssh, command], stdin=subprocess.DEVNULL, stdout=output, stderr=errors, timeout=25)
+            except subprocess.TimeoutExpired as exc:
+                raise RuntimeError(f"{role} MANA {phase} snapshot timed out") from exc
+        if probe.returncode:
+            raise RuntimeError(f"{role} MANA {phase} snapshot failed; see {path.with_suffix('.log').name}")
+        mana_counters.check_snapshot(json.loads(path.read_text()), device)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(capture, mana_counters.ROLES, (server, client), (point.server, point.client)))
 
 
 def launcher(inventory, rust_log="info"):
@@ -135,4 +157,19 @@ def launcher(inventory, rust_log="info"):
             raise RuntimeError(f"server exit {proc.returncode}, client exit {client_run.returncode}")
         lifecycle.check_shutdown(events)
 
-    return measure
+    def observed(point, directory):
+        if not point.mana_counters:
+            return measure(point, directory)
+        snapshot_pair(point, directory, "before", server, client)
+        try:
+            measure(point, directory)
+        except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as failure:
+            try:
+                snapshot_pair(point, directory, "after", server, client)
+            except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as probe_error:
+                raise RuntimeError(f"{failure}; {probe_error}") from failure
+            raise
+        else:
+            snapshot_pair(point, directory, "after", server, client)
+
+    return observed

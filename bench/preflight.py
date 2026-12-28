@@ -26,6 +26,11 @@ def partition(points: list[BenchmarkPoint], hosts: dict, local: bool, server_dev
         if not local:
             point = replace(point, server=backend.bind(point, server, "server", server_device),
                             client=backend.bind(point, client, "client", client_device))
+            if point.mana_counters:
+                point = replace(point, server=point.server or server.device, client=point.client or client.device)
+                for role, host, device in (("server", server, point.server), ("client", client, point.client)):
+                    if not isinstance(device, str) or host.drivers.get(device) != "mana":
+                        raise ValueError(f"--mana-counters requires a MANA device on the {role}, got {device}")
             provider = backend.provider(point, server, "server")
             if provider != backend.provider(point, client, "client"):
                 raise ValueError(f"{point.flavor.name}: RDMA libraries differ between hosts; run just deploy")

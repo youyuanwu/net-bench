@@ -6,7 +6,6 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use hdrhistogram::Histogram;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, Semaphore};
@@ -14,9 +13,9 @@ use tokio::sync::{Mutex, Semaphore};
 use crate::common::BenchResult;
 use crate::common::ClientOpts;
 pub(crate) use bench_common::echo::stream_echo_conn;
-use bench_common::echo::{merge_connections, stream_client_conn};
+use bench_common::echo::{EchoConfig, merge_connections, stream_client_conn};
 use bench_common::load::{RateSchedule, per_conn_rate};
-use bench_common::{Measurement, histogram, spawn_resource_sampler};
+use bench_common::{ConnectionMeasurement, Measurement, RunMeasurement, spawn_resource_sampler};
 
 const CONNECT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -56,13 +55,31 @@ async fn backoff_or_giveup(
 /// timestamps to match fixed-size responses back to requests. The server echoes
 /// bytes verbatim, so each `payload`-sized read is exactly one response.
 async fn tcp_client_conn(
+    connection: usize,
     stream: TcpStream,
     payload: Arc<[u8]>,
-    target: usize,
-    warmup_deadline: Instant,
-    bench_deadline: Instant,
-    open_loop: Option<f64>,
-) -> Result<(Histogram<u64>, u64), tokio::task::JoinError> {
+    config: EchoConfig,
+) -> Result<ConnectionMeasurement, tokio::task::JoinError> {
+    if config.diagnostics {
+        tcp_echo_loop::<true>(connection, stream, payload, config).await
+    } else {
+        tcp_echo_loop::<false>(connection, stream, payload, config).await
+    }
+}
+
+async fn tcp_echo_loop<const DIAGNOSTICS: bool>(
+    connection: usize,
+    stream: TcpStream,
+    payload: Arc<[u8]>,
+    config: EchoConfig,
+) -> Result<ConnectionMeasurement, tokio::task::JoinError> {
+    let EchoConfig {
+        depth: target,
+        start: warmup_deadline,
+        end: bench_deadline,
+        rate: open_loop,
+        ..
+    } = config;
     let (mut rd, mut wr) = stream.into_split();
     let plen = payload.len();
     let sem = Arc::new(Semaphore::new(target));
@@ -71,7 +88,9 @@ async fn tcp_client_conn(
 
     let sem_w = sem.clone();
     let times_w = times.clone();
+    let mut sample = ConnectionMeasurement::echo::<DIAGNOSTICS>(connection);
     let writer = tokio::spawn(async move {
+        let mut peak = 0;
         // Open-loop: pace at the per-connection rate and stamp each request with
         // its scheduled time; closed-loop: issue as fast as the permit allows and
         // stamp with the actual send time.
@@ -97,19 +116,23 @@ async fn tcp_client_conn(
                 Some(s) => s.issue(),
                 None => Instant::now(),
             };
-            times_w.lock().await.push_back(stamp);
+            {
+                let mut pending = times_w.lock().await;
+                pending.push_back(stamp);
+                if DIAGNOSTICS {
+                    peak = peak.max(pending.len());
+                }
+            }
             if wr.write_all(&payload[..]).await.is_err() {
-                return 1u64;
+                return (true, peak);
             }
         }
         // Defer FIN until the reader drops its half. Otherwise a peer EOF
         // triggered by our own shutdown can race the reader's deadline.
         wr.forget();
-        0
+        (false, peak)
     });
 
-    let mut hist = histogram();
-    let mut errs = 0u64;
     let mut buf = vec![0u8; plen];
     let deadline = tokio::time::Instant::from_std(bench_deadline);
     loop {
@@ -122,31 +145,37 @@ async fn tcp_client_conn(
                 let done = Instant::now();
                 let start = times.lock().await.pop_front();
                 if let Some(start) = start {
+                    if DIAGNOSTICS {
+                        sample.observe_reply(done);
+                    }
                     let in_window = if open_loop.is_some() {
                         done >= warmup_deadline
                     } else {
                         start >= warmup_deadline
                     };
                     if in_window {
-                        let us = done.saturating_duration_since(start).as_micros() as u64;
-                        if hist.record(us).is_err() {
-                            errs += 1;
-                        }
+                        sample.record_or_count_error(done.saturating_duration_since(start));
                     }
                 }
                 sem.add_permits(1);
             }
             Ok(Err(_)) => {
-                errs += 1;
+                sample.record_error();
                 break;
             }
         }
     }
 
-    // Stop the writer and collect its error count.
+    // Stop the writer and collect any write failure.
     sem.close();
-    errs += writer.await?;
-    Ok((hist, errs))
+    let (failed, peak) = writer.await?;
+    if DIAGNOSTICS {
+        sample.observe_outstanding(peak);
+    }
+    if failed {
+        sample.record_error();
+    }
+    Ok(sample)
 }
 
 /// Run the raw-TCP echo client (baseline for the RDMA transports).
@@ -203,35 +232,29 @@ pub async fn run_tcp_echo_client(
 
     let sampler = spawn_resource_sampler(warmup_deadline, bench_deadline);
 
+    let config = EchoConfig {
+        depth: target,
+        start: warmup_deadline,
+        end: bench_deadline,
+        rate: open_loop,
+        diagnostics: opts.echo_diagnostics,
+    };
     let mut handles = Vec::with_capacity(connections);
-    for stream in streams {
-        let p = payload_buf.clone();
+    for (id, stream) in streams.into_iter().enumerate() {
         handles.push(tokio::spawn(tcp_client_conn(
+            id,
             stream,
-            p,
-            target,
-            warmup_deadline,
-            bench_deadline,
-            open_loop,
+            payload_buf.clone(),
+            config,
         )));
     }
 
-    let mut merged = histogram();
-    let mut errors = 0u64;
+    let mut merged = RunMeasurement::new(connections);
     for handle in handles {
-        let (hist, errs) = handle.await??;
-        errors += errs;
-        merged.add(&hist)?;
+        merged.add(handle.await??)?;
     }
 
-    let measurement = Measurement::from_histogram(
-        &merged,
-        duration,
-        payload,
-        errors,
-        target_rps,
-        sampler.await??,
-    );
+    let measurement = Measurement::from_run(merged, duration, payload, target_rps, sampler.await??);
     opts.result("echo", "tcp", target, measurement)
         .print(opts.report)?;
     Ok(())
@@ -261,27 +284,31 @@ where
     let end = warmup + Duration::from_secs(opts.duration);
     let sampler = spawn_resource_sampler(warmup, end);
     let mut tasks = tokio::task::JoinSet::new();
-    let depth = opts.in_flight;
-    let rate = per_conn_rate(opts.target_rps, opts.connections);
+    let config = EchoConfig {
+        depth: opts.in_flight,
+        start: warmup,
+        end,
+        rate: per_conn_rate(opts.target_rps, opts.connections),
+        diagnostics: opts.echo_diagnostics,
+    };
     let wait_for_eof = matches!(transport, "rrsocket" | "rsocket");
-    for mut stream in streams {
+    for (id, mut stream) in streams.into_iter().enumerate() {
         let payload = payload.clone();
         tasks.spawn(async move {
-            let hist = stream_client_conn(&mut stream, payload, depth, warmup, end, rate).await?;
+            let sample = stream_client_conn(id, &mut stream, payload, config).await?;
             if wait_for_eof {
                 // After SHUTDOWN, let the echo server send DISCONNECT before
                 // dropping our reader would request a competing DISCONNECT.
                 expect_echo_eof(&mut stream, end + Duration::from_secs(3)).await?;
             }
-            Ok(hist)
+            Ok(sample)
         });
     }
     let merged = merge_connections(tasks).await?;
-    let measurement = Measurement::from_histogram(
-        &merged,
+    let measurement = Measurement::from_run(
+        merged,
         opts.duration,
         opts.payload,
-        0,
         opts.target_rps,
         sampler.await??,
     );
@@ -338,12 +365,16 @@ async fn paced_tcp_reader_can_finish_after_writer_deadline() {
     let echo = tokio::spawn(stream_echo_conn(server));
     let now = Instant::now();
     let conn = tcp_client_conn(
+        0,
         client,
         vec![b'x'; 64].into(),
-        4,
-        now,
-        now + Duration::from_millis(200),
-        Some(1.0),
+        EchoConfig {
+            depth: 4,
+            start: now,
+            end: now + Duration::from_millis(200),
+            rate: Some(1.0),
+            diagnostics: true,
+        },
     );
     tokio::pin!(conn);
     // Let the reader consume the only reply, then delay its next poll past
@@ -353,9 +384,9 @@ async fn paced_tcp_reader_can_finish_after_writer_deadline() {
         _ = tokio::time::sleep(Duration::from_millis(100)) => {}
     }
     tokio::time::sleep(Duration::from_millis(150)).await;
-    let (hist, errors) = conn.await.unwrap();
-    assert_eq!(hist.len(), 1);
-    assert_eq!(errors, 0);
+    let sample = conn.await.unwrap();
+    assert_eq!(sample.completed(), 1);
+    assert_eq!(sample.errors(), 0);
     echo.await.unwrap().unwrap();
 }
 
@@ -364,17 +395,21 @@ async fn stream_echo_pipelines_across_partial_reads_and_writes() {
     let (client, server) = tokio::io::duplex(11);
     let echo = tokio::spawn(stream_echo_conn(server));
     let now = Instant::now();
-    let hist = stream_client_conn(
+    let sample = stream_client_conn(
+        0,
         client,
         vec![b'x'; 64].into(),
-        4,
-        now,
-        now + Duration::from_millis(200),
-        None,
+        EchoConfig {
+            depth: 4,
+            start: now,
+            end: now + Duration::from_millis(200),
+            rate: None,
+            diagnostics: false,
+        },
     )
     .await
     .unwrap();
-    assert!(hist.len() > 4);
+    assert!(sample.completed() > 4);
     echo.await.unwrap().unwrap();
 }
 
@@ -383,17 +418,21 @@ async fn open_loop_paces_requests_not_fragments() {
     let (client, server) = tokio::io::duplex(11);
     let echo = tokio::spawn(stream_echo_conn(server));
     let now = Instant::now();
-    let hist = stream_client_conn(
+    let sample = stream_client_conn(
+        0,
         client,
         vec![b'x'; 64].into(),
-        4,
-        now,
-        now + Duration::from_millis(150),
-        Some(1.0),
+        EchoConfig {
+            depth: 4,
+            start: now,
+            end: now + Duration::from_millis(150),
+            rate: Some(1.0),
+            diagnostics: false,
+        },
     )
     .await
     .unwrap();
-    assert_eq!(hist.len(), 1);
+    assert_eq!(sample.completed(), 1);
     echo.await.unwrap().unwrap();
 }
 

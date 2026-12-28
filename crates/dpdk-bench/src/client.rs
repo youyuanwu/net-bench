@@ -243,6 +243,7 @@ fn ring_sample(
         duration: 1.try_into()?,
         client: bench_common::ClientArgs {
             target_rps: paced.then_some(20.try_into()?),
+            echo_diagnostics: !paced,
             ..Default::default()
         },
     };
@@ -289,6 +290,16 @@ fn ring_sample(
     if paced {
         assert_eq!(row.measurement.target_rps, Some(20.0));
         assert_eq!(row.measurement.total_requests, 20);
+        assert!(row.measurement.echo_diagnostics.is_none());
+    } else {
+        let diagnostics = row.measurement.echo_diagnostics.as_ref().unwrap();
+        assert_eq!(diagnostics.connections.len(), 2);
+        assert!(
+            diagnostics
+                .connections
+                .iter()
+                .all(|c| c.peak_outstanding == 4)
+        );
     }
     assert_eq!(row.measurement.errors, 0);
     Ok(())

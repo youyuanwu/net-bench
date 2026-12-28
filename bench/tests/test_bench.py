@@ -20,7 +20,10 @@ import local
 import preflight
 import rdma_probe
 import report
+from archive import reader, writer
 from backends import adapter
+from experiment.execute import run_trials
+from experiment.schedule import repeated
 from model import Nic
 
 
@@ -209,6 +212,25 @@ class FlavorTests(unittest.TestCase):
             self.assertEqual(point.archive()["api_version"], "v3")
             with self.assertRaisesRegex(ValueError, "does not support"):
                 plan("--workload", "http1", "--flavor", point.flavor.name)
+
+    def test_echo_diagnostics_are_client_only_and_preserve_nic_option_pairs(self):
+        _, points = plan("--profile", "smoke", "--flavor", ",".join(grid.FLAVORS),
+                         "--echo-diagnostics", "--rate", "1000")
+        for point in points:
+            backend = adapter(point)
+            if backend.privileged:
+                server = Nic("10.0.2.4", "10.0.2.5", "10.0.1.4", "10.0.2.1", "7870:00:00.0",
+                             "00:0d:3a:01:02:03", "mana", cores=(0,), vf="ens1d1")
+                point = replace(point, server=server, client=replace(server, ip=server.peer, peer=server.ip))
+            self.assertEqual(point.archive()["diagnostics"], "echo")
+            for role in ("server", "client"):
+                with self.subTest(flavor=point.flavor.name, role=role):
+                    args = backend.endpoint(point, role, "10.0.2.4:50051", local_device="rxe0").arguments
+                    flags = dict(zip(args[::2], args[1::2], strict=True))
+                    self.assertEqual(flags.get("--echo-diagnostics"), "true" if role == "client" else None)
+        for command, workloads in [("sweep", "echo,http1"), ("run", "grpc"), ("peak", "grpc")]:
+            with self.assertRaisesRegex(ValueError, "echo-only"):
+                cli.main([command, "--workload", workloads, "--echo-diagnostics", "--dry-run"])
 
     def test_grpc_all_flavors_use_tls_on_both_endpoints(self):
         _, points = plan("--profile", "smoke", "--workload", "grpc", "--flavor", ",".join(grid.FLAVORS),
@@ -673,6 +695,22 @@ class PreflightTests(unittest.TestCase):
         self.assertEqual(result["devices"], {"roce0": limits})
         self.assertEqual(query.call_args.args[0][-1], "roce0")
 
+    def test_mana_counters_require_ssh_verbs_and_resolved_mana_devices(self):
+        with patch.object(collect, "prepare", side_effect=AssertionError("unexpected host access")):
+            for options in (["--local", "--flavor", "rdma-send"], ["--flavor", "rdma-send,tcp"]):
+                with self.assertRaisesRegex(ValueError, "RDMA-only"):
+                    cli.main(["sweep", "--mana-counters", *options])
+        _, (point,) = plan("--profile", "smoke", "--flavor", "rdma-send")
+        selected = replace(point, mana_counters=True)
+        for host in self.hosts.values():
+            host["rdma"] = {"nic": {"driver": "mana"}}
+        (bound,), _ = preflight.partition([selected], self.hosts, False)
+        self.assertEqual((bound.server, bound.client), ("nic", "nic"))
+        self.assertNotIn("mana_counters", point.archive())
+        self.hosts["vm2"]["rdma"]["nic"]["driver"] = "mlx5"
+        with self.assertRaisesRegex(ValueError, "MANA device on the client"):
+            preflight.partition([selected], self.hosts, False)
+
     def test_shared_cq_boundaries_do_not_reject_dedicated_fd(self):
         _, points = plan("--profile", "smoke", "--flavor", "rdma-read-fd,rdma-read,rdma-read-busy",
                          "--connections", "7,8,15,16")
@@ -925,6 +963,148 @@ class PreflightTests(unittest.TestCase):
             self.assertIn("echo / efficiency", (directory / "report.md").read_text())
             self.assertIn("need 2080, limit 512", (directory / "report.md").read_text())
             self.assertEqual(len((directory / "summary.csv").read_text().splitlines()), 1)
+
+
+class TrialTests(unittest.TestCase):
+    def test_reordered_partial_schedule_resumes_by_point_and_repeat(self):
+        settings, points = plan("--profile", "smoke", "--flavor", "tcp", "--connections", "1,2", "--repeats", "2")
+        trials = list(repeated(points, settings.repeats))
+        calls = []
+
+        def measure(point, work):
+            calls.append(point.load.connections)
+            collect.save(work / "bench-client.json", dict(
+                point.archive(), result_version=1, payload_bytes=64, duration_secs=3, errors=0,
+                total_requests=len(calls) * 3, throughput_rps=len(calls), cpu_us_per_op=1,
+                peak_rss_kb=1024, latency_us=dict(p50=1, p99=2)))
+
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            root = Path(tmp)
+            results = root / "results"
+            results.mkdir()
+            run_trials([trials[3], trials[0]], root, measure, save_logs=False)
+            collect.run(points, settings, root, measure)
+            self.assertEqual(calls, [2, 1, 1, 2])
+            self.assertEqual([json.loads(path.read_text())["throughput_rps"] for path in sorted(results.iterdir())],
+                             [2, 3, 4, 1])
+            saved = results / "00001-2.json"
+            collect.save(saved, dict(json.loads(saved.read_text()), errors=1))
+            with self.assertRaisesRegex(ValueError, "errors"):
+                run_trials(reversed(trials), root, self.fail, save_logs=False)
+
+
+class AbTests(unittest.TestCase):
+    def test_invalid_rxe_attempt_does_not_occupy_pair_slot(self):
+        _, (point,) = plan("--profile", "smoke", "--local", "--flavor", "rdma-read")
+        record = dict(point.archive(), arm="A", pair=1, pair_order="AB", point_index=0)
+        counters = dict(rcvd_rnr_err=0, completer_retry_err=0, out_of_seq_request=0)
+
+        def measure(work):
+            collect.save(work / "bench-client.json", dict(
+                point.archive(), result_version=1, payload_bytes=64, duration_secs=3, errors=0,
+                total_requests=30, throughput_rps=10, cpu_us_per_op=1, peak_rss_kb=1024,
+                latency_us=dict(p50=1, p99=2, max=3)))
+            return counters
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "results").mkdir()
+            path = root / "results/A-00000-1.json"
+            counters["rcvd_rnr_err"] = -1
+            with self.assertRaisesRegex(RuntimeError, "invalid RXE counters"):
+                writer.capture(path, record, measure, save_logs=True)
+            self.assertFalse(path.exists())
+            self.assertEqual(len(list((root / "failures").glob("*/bench-client.json"))), 1)
+            counters["rcvd_rnr_err"] = 0
+            writer.capture(path, record, measure, save_logs=True)
+            self.assertEqual(reader.read_sample(path, record)["rxe"], counters)
+            collect.save(path, dict(json.loads(path.read_text()), rxe={}))
+            with self.assertRaisesRegex(ValueError, "invalid RXE counters"):
+                reader.read_sample(path, record)
+
+    def test_options_checked_before_discovery(self):
+        with patch.object(local, "discover", side_effect=AssertionError("unexpected host access")):
+            for options, message in [
+                ([], "--bin-a"),
+                (["--compare-echo-diagnostics", "--repeats", "3"], "even"),
+                (["--compare-echo-diagnostics", "--workload", "echo,grpc"], "echo-only"),
+                (["--compare-echo-diagnostics", "--flavor", "dpdk"], "requires two hosts"),
+            ]:
+                with self.subTest(options=options), self.assertRaisesRegex(ValueError, message):
+                    cli.main(["ab", *options])
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                cli.main(["ab", "--compare-echo-diagnostics", "--in-flight", "1,4", "--dry-run"])
+            self.assertIn("2 points, 4 pairs per point (alternating AB/BA), 16 samples", output.getvalue())
+
+    def test_partial_pair_resume_and_validated_offline_comparison(self):
+        calls = []
+        rates = {"A": iter([100, 200]), "B": iter([150, 100])}
+
+        def launcher(binaries, hosts, rust_log):
+            arm = binaries.name
+
+            def measure(point, work):
+                calls.append((arm, point.load.diagnostics))
+                if len(calls) == 2:
+                    raise RuntimeError("interrupted")
+                rate = next(rates[arm])
+                data = dict(point.archive(), result_version=1, payload_bytes=64, duration_secs=3, errors=0,
+                            total_requests=rate * 3, throughput_rps=rate, cpu_us_per_op=1, peak_rss_kb=10,
+                            latency_us=dict(p50=1, p99=2))
+                if point.load.diagnostics:
+                    conn = dict(completed=rate * 3, peak_outstanding=1, max_reply_gap_us=20, gaps_100ms=0)
+                    data.update(echo_diagnostics=dict(connections=[conn], jain_fairness=1))
+                collect.save(work / "bench-client.json", data)
+
+            return measure
+
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()), \
+                patch.object(collect, "revision", return_value="test"), \
+                patch.object(local, "discover", return_value={}), patch.object(local, "launcher", launcher):
+            root = Path(tmp)
+            for arm in "AB":
+                (root / arm).mkdir()
+                for role in ("client", "server"):
+                    path = root / arm / f"rdma-bench-{role}"
+                    path.write_text(arm)
+                    path.chmod(0o700)
+            args = ["ab", "--bin-a", str(root / "A"), "--bin-b", str(root / "B"),
+                    "--compare-echo-diagnostics", "--repeats", "2"]
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                cli.main([*args, "--output", str(root / "out")])
+            archive, = (root / "out").iterdir()
+            self.assertEqual(len(list((archive / "failures").iterdir())), 1)
+            resume = [*args, "--resume", str(archive)]
+            candidate = root / "B/rdma-bench-server"
+            candidate.write_text("changed")
+            with self.assertRaisesRegex(ValueError, "binaries"):
+                cli.main(resume)
+            candidate.write_text("B")
+            cli.main(resume)
+            self.assertEqual(calls, [("A", None), ("B", "echo"), ("B", "echo"), ("B", "echo"), ("A", None)])
+            first = archive / "results/A-00000-1.json"
+            saved = json.loads(first.read_text())
+            first.unlink()
+            with self.assertRaisesRegex(ValueError, "order"):
+                cli.main(resume)
+            collect.save(first, saved)
+            candidate.unlink()
+            (archive / "summary.csv").write_text("ignored")
+            cli.main(["report", str(archive)])
+            with (archive / "pairs.csv").open() as stream:
+                self.assertEqual([row["order"] for row in csv.DictReader(stream)], ["AB", "BA"])
+            with (archive / "summary.csv").open() as stream:
+                row, = csv.DictReader(stream)
+            self.assertAlmostEqual(float(row["throughput_rps_change_pct"]), -100 / 6)
+            self.assertEqual(float(row["paired_median_pct"]), 0)
+            self.assertEqual((row["b_wins"], row["b_max_reply_gap_us"]), ("1", "20"))
+            self.assertNotIn("a_max_reply_gap_us", row)
+            with self.assertRaisesRegex(ValueError, "without --baseline"):
+                cli.main(["report", str(archive), "--baseline", str(archive)])
+            collect.save(first, dict(saved, arm="B"))
+            with self.assertRaisesRegex(ValueError, "expected arm=A"):
+                cli.main(["report", str(archive)])
 
 
 class PeakTests(unittest.TestCase):
@@ -1270,6 +1450,59 @@ class BaselineTests(unittest.TestCase):
 
 
 class ArchiveTests(unittest.TestCase):
+    def test_echo_diagnostics_validate_connections_and_aggregate_across_repeats(self):
+        settings, (point,) = plan("--profile", "smoke", "--flavor", "tcp", "--echo-diagnostics",
+                                  "--connections", "2", "--in-flight", "4", "--repeats", "2")
+        record = point.archive()
+        sample = dict(record, result_version=1, payload_bytes=64, duration_secs=3, total_requests=12,
+                      throughput_rps=4, errors=0, cpu_us_per_op=1, peak_rss_kb=1024, latency_us=dict(p50=1, p99=2))
+        fast = dict(completed=9, peak_outstanding=4, max_reply_gap_us=100, gaps_100ms=0)
+        slow = dict(completed=3, peak_outstanding=2, max_reply_gap_us=140000, gaps_100ms=2)
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            root = Path(tmp)
+            (root / "results").mkdir()
+            collect.save(root / "plan.json", dict(settings=settings.archive(), points=[record], revisions={}))
+            path = root / "results/00000-1.json"
+            for stats in (None, dict(connections=[fast], jain_fairness=1),
+                          dict(connections=[fast, slow], jain_fairness=1),
+                          dict(connections=[fast, dict(slow, completed=2)], jain_fairness=0.8),
+                          dict(connections=[fast, dict(slow, peak_outstanding=5)], jain_fairness=0.8),
+                          dict(connections=[fast, dict(slow, gaps_100ms=0)], jain_fairness=0.8)):
+                collect.save(path, dict(sample, echo_diagnostics=stats))
+                with self.subTest(stats=stats), self.assertRaises(ValueError):
+                    report.read_sample(path, record, archived=False)
+            collect.save(path, dict(sample, echo_diagnostics=dict(connections=[fast, slow], jain_fairness=0.8)))
+            balanced = [dict(fast, completed=6), dict(slow, completed=6, max_reply_gap_us=100000, gaps_100ms=1)]
+            collect.save(root / "results/00000-2.json",
+                         dict(sample, echo_diagnostics=dict(connections=balanced, jain_fairness=1.0)))
+            cli.main(["report", tmp])
+            with (root / "summary.csv").open() as stream:
+                row, = csv.DictReader(stream)
+            self.assertEqual((row["max_reply_gap_us"], row["gaps_100ms"], row["min_peak_outstanding"],
+                              row["jain_fairness"]), ("140000", "3", "2", "0.9"))
+            self.assertIn("| 140000 | 3 | 2 | 0.900000 |", (root / "report.md").read_text())
+
+    def test_prefixed_sample_preserves_counters_and_logs_on_resume(self):
+        settings, (point,) = plan("--profile", "smoke", "--local", "--flavor", "rdma-read", "--repeats", "1")
+        counters = dict(rcvd_rnr_err=2, completer_retry_err=0, out_of_seq_request=0)
+
+        def measure(p, work):
+            (work / "client.log").write_text("complete\n")
+            collect.save(work / "bench-client.json", dict(
+                p.archive(), result_version=1, payload_bytes=p.load.payload, duration_secs=p.load.duration,
+                total_requests=30, throughput_rps=10, errors=0, cpu_us_per_op=1, peak_rss_kb=1024,
+                latency_us=dict(p50=1, p99=2, max=3)))
+            return counters
+
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            root = Path(tmp)
+            (root / "results").mkdir()
+            collect.run([point], settings, root, measure, prefix="confirmation-")
+            collect.run([point], settings, root, self.fail, prefix="confirmation-")
+            result = report.read_sample(root / "results/confirmation-00000-1.json", point.archive())
+            self.assertEqual(result["rxe"], counters)
+            self.assertEqual((root / "logs/confirmation-00000-1/client.log").read_text(), "complete\n")
+
     def test_new_results_require_version_and_backend_but_old_archives_remain_readable(self):
         _, (point,) = plan("--profile", "smoke", "--flavor", "tcp")
         record = point.archive()

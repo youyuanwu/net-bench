@@ -34,7 +34,8 @@ Without `just`, use `python3 bench/cli.py` in place of `just bench`.
 `just build` builds the RDMA and libfabric pairs under `build/target/release`
 from the root [Cargo.lock](Cargo.lock). `just build-dpdk` and `just build-xdp`
 build the DPDK and AF_XDP pairs respectively.
-Local collection builds only the required pairs.
+Local collection builds only the required pairs, except `ab`, which uses
+prebuilt binaries.
 `just test` runs the offline tests, including SSH supervisor process tests.
 
 ### Rust endpoints
@@ -70,9 +71,18 @@ cargo test --locked --release -j 2 --workspace
 - [xdp-bench](crates/xdp-bench) builds `xdp-bench-{client,server}` for
   userspace TCP over AF_XDP.
 - [bench-common](crates/bench-common) shares the stream echo and TLS gRPC loops, request
-  schedule, histogram, client CPU/RSS sampler, pacing and report arguments,
+  schedule, [measurement aggregation](crates/bench-common/src/measurement/aggregate.rs),
+  [client CPU/RSS sampler](crates/bench-common/src/measurement/resources.rs), pacing and report arguments,
   [result format](crates/bench-common/src/report.rs) and
   [server lifecycle events](crates/bench-common/src/lifecycle.rs).
+
+Workloads decide which completions fall inside the measurement window.
+Each client task records latency and errors locally. Aggregation groups
+multiplexed RPC slots by connection and merges histograms before computing
+percentiles. Queue-local workers contribute to one process-wide CPU/RSS
+sample. The [client measurement](crates/bench-common/src/measurement.rs)
+reports run totals by default. [Echo diagnostics](#echo-diagnostics)
+optionally retain per-connection statistics.
 
 **Redeploy both endpoints before collecting new samples.** The runners now
 require structured server events and versioned client results. Run `just deploy`
@@ -93,6 +103,7 @@ Redeploy after changing endpoints, the workspace lockfile or library pins.
   For existing `collect` commands with `--workload`, `--payload`, `--connections`,
   `--in-flight` or custom rates, change the command to `sweep`.
 - `just bench run` runs one sample for debugging.
+- `just bench ab` runs [balanced local A/B comparisons](#local-ab-comparisons).
 
 Each `collect` case fixes the payload, total connections and in-flight requests
 per connection. Select a subset with `--case`, in the order you want to run them.
@@ -426,6 +437,87 @@ qualifying repeats. A missed rate is a measured outcome, not a failed
 request. The CSV retains unfiltered CPU medians and includes separate
 `matched_cpu_us_per_op` and `matched_cores` columns for one-rate runs.
 
+## Echo diagnostics
+
+Add `--echo-diagnostics` to an echo-only `run`, `collect`, `sweep`, `ab` or
+`peak` command. It works with or without `--rate`. Only clients need the
+flag. Rebuild or redeploy the clients before using it.
+
+```sh
+just bench run --local --flavor tcp --connections 2 --in-flight 32 --echo-diagnostics
+just bench sweep --profile smoke --flavor fabric-send-busy,rdma-send-busy \
+    --connections 2 --in-flight 4,32,128 --echo-diagnostics
+```
+
+The plan records `diagnostics: "echo"` on each point. The client selects
+the echo loop once per connection. With the flag off, the compiler omits
+per-request diagnostic updates and the JSON, CSV and Markdown formats are
+unchanged. Diagnostic and ordinary points are distinct for resume and
+baseline comparison.
+
+In each result, `echo_diagnostics.connections` is ordered by connection
+index (queue order, then local index for DPDK and XDP). Each entry contains:
+
+- `completed`: measured replies, using the ordinary throughput window.
+  Divide by `duration_secs` for that connection's requests per second.
+- `peak_outstanding`: largest number of application requests awaiting
+  replies, not the configured depth or a hardware queue count.
+- `max_reply_gap_us` and `gaps_100ms`: longest interval between full
+  replies in microseconds and count of intervals **at least** 100 ms.
+  The first interval starts when the connection's echo loop starts.
+  Gaps include warmup and, for streams that drain, replies after cutoff.
+  Kernel TCP keeps its existing deadline and stops at the last observed
+  reply. No synthetic trailing gap is added. **Paced gaps include deliberate
+  idle time**, so they need not indicate a stall.
+
+`echo_diagnostics.jain_fairness` is `(sum x)^2 / (N * sum(x^2))` for the
+`N` measured completion counts `x`. Equal nonzero counts give 1. Reports
+show median fairness across repeats, worst gap, total long gaps and the
+lowest connection peak (`min_peak_outstanding`) across all repeats. Peak
+reports use fresh confirmations for winners and include diagnostics for
+each stage in `candidates.csv`.
+
+## Local A/B comparisons
+
+`ab` compares two prebuilt endpoint pairs, the cost of echo diagnostics,
+or both. It runs locally without building, deploying or using SSH. The
+default load is TCP echo, 64 B, one worker, one connection, depth one,
+one second of warmup and three seconds measured. Use the same load axes
+as `sweep`, including `--rate`, and `--dry-run` to preview offline.
+
+```sh
+# Same binaries, A off and B on (defaults to build/target/release).
+just bench ab --compare-echo-diagnostics --connections 2 --in-flight 4,32
+
+# Two builds, identical settings; paths contain the client and server executables.
+just bench ab --bin-a build/before --bin-b build/after --workload grpc --repeats 6
+```
+
+Each directory needs `rdma-bench-{server,client}` for TCP, native RDMA
+or rsocket, and `libfabric-bench-{server,client}` for fabric flavors.
+Non-TCP flavors require local RXE. Use `--bin-a DIR` alone with
+`--compare-echo-diagnostics` to use one custom build for both arms.
+With two builds, `--echo-diagnostics` enables it on both, while
+`--compare-echo-diagnostics` enables it on B only. Changing both binaries
+and diagnostics measures their combined effect, not isolated overhead.
+
+`--repeats` counts **pairs per load** (default four, must be even).
+Pairs run in AB, BA order, alternating until that load is complete. A
+failure stops execution. Use the original options with `--resume <directory>`
+to continue from the first missing arm, including mid-pair.
+Results after a missing arm are rejected to preserve ordering. The plan
+records the controller revision and resolved binary directories, not a
+guessed source revision for prebuilt binaries. Each sample records its arm,
+point index, pair, order and executable SHA-256 hashes. The runner checks
+hashes before and after each trial and on resume.
+
+`just bench report <directory>` rebuilds `summary.csv`, `pairs.csv` and
+`report.md` offline. The percentage change of arm medians is distinct from
+the median of paired changes (`100 * (B / A - 1)`). The report also gives
+the paired range and number of strictly faster B trials. At offered rates,
+summary CPU/op follows the matched-rate rule; `pairs.csv` keeps the raw
+values. A/B archives do not participate in `report --baseline`.
+
 ## Hardware preflight
 
 Profile counts above are **before exclusions**. `--dry-run` remains fully
@@ -550,6 +642,38 @@ per-role device flags override inventory `libfabric_device`. Otherwise the
 planner matches the server address and client route to active RDMA links.
 DPDK endpoints pin their own workers. XDP affinity is optional; the runner
 does not change NIC interrupt affinity.
+
+### Whole-trial MANA counters
+
+Add `--mana-counters` to an SSH `run`, `collect`, `sweep` or `peak` with
+only native RDMA, rsocket or libfabric flavors. For example:
+
+```sh
+just bench sweep --profile smoke --flavor rdma-send-busy,fabric-send-busy \
+    --connections 2 --in-flight 4,32 --echo-diagnostics --mana-counters --dry-run
+```
+
+Preflight requires the selected devices on both hosts to use the MANA
+driver. Each trial uses separate, unprivileged SSH probes to read port 1
+on both devices before starting the server and again after both endpoints
+exit. The probes add time between trials, not work in the request loop.
+They require readable sysfs counters and an active port. No new endpoint
+binary is required for counter collection alone.
+
+These are **port-wide totals**, including setup, warmup, measurement,
+shutdown and any unrelated traffic. They cannot locate a stall within a
+trial. `mana_snapshots` preserves both readings per host, boot IDs and
+host-local monotonic timestamps. CSV and Markdown reports sum deltas for
+`requester_rnr_nak`, `responder_rnr_nak` and `requester_timeout` across
+repeats, separately for each role and peak stage. Do not add requester
+and responder RNRs: they can describe the same event.
+
+Missing or decreasing counters, a reboot, or increases in
+`requester_retries_exceeded`, `requester_rnr_nak_retries_exceeded`,
+`total_fatal_error` or `general_hw_error` stop collection. Available
+snapshots and logs stay under `failures/`; inspect them before resuming.
+The selected devices and counter mode are part of the archived load
+identity. Local RXE collection is unchanged.
 
 ### Azure deployment profiles
 
@@ -869,7 +993,7 @@ Each timestamped directory under `build/bench` (or `--output`) contains:
   The Markdown report lists excluded points separately.
   CPU and RSS are client-side. Local RXE counters in JSON are link-wide.
 
-With `--report json`, every client writes one flat JSON object to stdout.
+With `--report json`, every client writes one JSON object to stdout.
 `result_version: 1` identifies the client result format, independently of the
 plan schema. Results include `backend`, `mode`, `transport`, `connections`,
 `threads`, `in_flight`, measurement fields and applicable transport metadata.
@@ -901,6 +1025,23 @@ Internally, the [planner](bench/grid.py) creates immutable [settings and
 benchmark points](bench/model.py). Discovery produces resolved copies with
 per-endpoint bindings. The models' `archive()` methods preserve the flat JSON
 fields used for reports and exact resume checks.
+
+The [scheduler](bench/experiment/schedule.py) assigns each trial a point
+position, repeat number and optional stage prefix. The
+[executor](bench/experiment/execute.py) uses that identity to revalidate
+existing results on resume, then runs missing trials in schedule order.
+The [peak search policy](bench/experiment/peak.py) selects each stage from
+validated results, using the same ranking rules during collection and
+offline replay. Peak filenames use the position within the selected
+stage, not the index in the full grid.
+
+The [archive writer](bench/archive/writer.py) stages each attempt and
+publishes it only after [validation](bench/archive/validation.py).
+Resume and offline replay use the same [archive reader](bench/archive/reader.py).
+The [aggregation](bench/report/aggregate.py) and
+[baseline comparison](bench/report/comparison.py) modules compute rows
+from validated samples. The [renderer](bench/report/render.py) writes
+CSV and Markdown for collections, comparisons and peak searches.
 
 The [backend registry](bench/backends/__init__.py) maps each backend to an
 adapter. The [TCP and common endpoint code](bench/backends/base.py),
