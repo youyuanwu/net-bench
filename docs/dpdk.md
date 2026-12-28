@@ -105,7 +105,9 @@ For each sample, after locking and validating the dedicated NIC but
 Four is a warning threshold, not an allocation guarantee. Counts do not
 account for every zone watermark or migration restriction and can change
 during handoff. In the [manual qualification](bench/azure-mana-f2als-v7/current/matched-echo.md#manual-compaction-follow-up)
-one trial succeeded with just two DMA32 blocks and none in Normal.
+one trial succeeded with just two DMA32 blocks and none in Normal. In the
+[automated follow-up](bench/azure-mana-f2als-v7/current/matched-echo.md#automated-compaction-follow-up)
+the client compacted before the first handoff and skipped the second.
 
 `dpdk_compact: 4` in the plan and results records the policy, not whether
 the kernel moved pages. The controller prints each endpoint's decision

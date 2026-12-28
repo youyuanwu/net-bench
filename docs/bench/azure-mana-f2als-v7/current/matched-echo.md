@@ -163,6 +163,33 @@ replacement for attempt 12. One successful trial does not establish
 that compaction caused the success or that another launch would succeed.
 It did not test the subsequently added `--dpdk-compact` supervisor option.
 
+### Automated compaction follow-up
+
+The [conditional compaction policy](../../../dpdk.md#conditional-memory-compaction)
+was tested separately with the controller, installed supervisor and
+handoff helper from `a37e52c`. Only the two Python files changed on each
+host. The DPDK executables were the same as in the interrupted rerun.
+The two trials used the same 64-byte depth-4 echo load, busy first and
+adaptive second, with `--dpdk-compact` enabled.
+
+| Trial | Server decision | Client decision | Echoes | Echoes/s | p99 us | Client CPU us/echo |
+|---|---|---|---:|---:|---:|---:|
+| `dpdk` | Skipped (281 blocks) | Compacted: 0 to 22 blocks | 74,948 | 24,983 | 343 | 79.66 |
+| `dpdk-adaptive` | Skipped (277 blocks) | Skipped (20 blocks) | 70,152 | 23,384 | 365 | 3.42 |
+
+The client spent 55.394 ms writing the compaction request before the
+first handoff. Immediately afterward it had three 4 MiB blocks in Normal
+and 19 in DMA32. By the second handoff it had zero in Normal and 20 in
+DMA32. Checking Normal alone would have triggered a second compaction.
+
+Both trials completed with zero request errors and one connection per
+queue on both hosts. The NICs and peer routes were restored, all 128
+hugepages per host were free, and aggregate RDMA resources and kernel
+taint were unchanged. Offline replay reproduced both report files.
+These checks exercised the trigger and skip paths, not the low-count
+warning path. They do not establish the reliability of the four-block
+threshold or a performance difference between polling modes.
+
 ## Completed five-flavor study
 
 **At depth 32, all four busy-poll RDMA paths beat kernel TCP on throughput
