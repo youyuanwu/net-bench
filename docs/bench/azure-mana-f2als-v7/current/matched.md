@@ -194,7 +194,7 @@ separate experiment, not a change to the scoreboard or transport defaults.
 
 Each WRITE with immediate data consumes a posted receive on the peer.
 The [native sender](../../../../rdma-io/rdma-io/src/v3/stream/ring/read.rs)
-and [libfabric sender](../../../../libfabric-io/libfabric-io/src/stream/read.rs)
+and [libfabric sender](../../../../libfabric-io/libfabric-io/src/stream/read/sender.rs)
 limit locally outstanding operations and check available **bytes** using
 a remote head READ. Neither limits the count of records sent since the last
 known peer head to the peer's posted receive count.
