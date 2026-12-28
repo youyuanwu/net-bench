@@ -212,6 +212,25 @@ class FlavorTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "does not support"):
                 plan("--workload", "http1", "--flavor", point.flavor.name)
 
+    def test_echo_diagnostics_are_client_only_and_preserve_nic_option_pairs(self):
+        _, points = plan("--profile", "smoke", "--flavor", ",".join(grid.FLAVORS),
+                         "--echo-diagnostics", "--rate", "1000")
+        for point in points:
+            backend = adapter(point)
+            if backend.privileged:
+                server = Nic("10.0.2.4", "10.0.2.5", "10.0.1.4", "10.0.2.1", "7870:00:00.0",
+                             "00:0d:3a:01:02:03", "mana", cores=(0,), vf="ens1d1")
+                point = replace(point, server=server, client=replace(server, ip=server.peer, peer=server.ip))
+            self.assertEqual(point.archive()["diagnostics"], "echo")
+            for role in ("server", "client"):
+                with self.subTest(flavor=point.flavor.name, role=role):
+                    args = backend.endpoint(point, role, "10.0.2.4:50051", local_device="rxe0").arguments
+                    flags = dict(zip(args[::2], args[1::2], strict=True))
+                    self.assertEqual(flags.get("--echo-diagnostics"), "true" if role == "client" else None)
+        for command, workloads in [("sweep", "echo,http1"), ("run", "grpc"), ("peak", "grpc")]:
+            with self.assertRaisesRegex(ValueError, "echo-only"):
+                cli.main([command, "--workload", workloads, "--echo-diagnostics", "--dry-run"])
+
     def test_grpc_all_flavors_use_tls_on_both_endpoints(self):
         _, points = plan("--profile", "smoke", "--workload", "grpc", "--flavor", ",".join(grid.FLAVORS),
                          "--connections", "2", "--in-flight", "4", "--rate", "5000")
@@ -1300,6 +1319,38 @@ class BaselineTests(unittest.TestCase):
 
 
 class ArchiveTests(unittest.TestCase):
+    def test_echo_diagnostics_validate_connections_and_aggregate_across_repeats(self):
+        settings, (point,) = plan("--profile", "smoke", "--flavor", "tcp", "--echo-diagnostics",
+                                  "--connections", "2", "--in-flight", "4", "--repeats", "2")
+        record = point.archive()
+        sample = dict(record, result_version=1, payload_bytes=64, duration_secs=3, total_requests=12,
+                      throughput_rps=4, errors=0, cpu_us_per_op=1, peak_rss_kb=1024, latency_us=dict(p50=1, p99=2))
+        fast = dict(completed=9, peak_outstanding=4, max_reply_gap_us=100, gaps_100ms=0)
+        slow = dict(completed=3, peak_outstanding=2, max_reply_gap_us=140000, gaps_100ms=2)
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            root = Path(tmp)
+            (root / "results").mkdir()
+            collect.save(root / "plan.json", dict(settings=settings.archive(), points=[record], revisions={}))
+            path = root / "results/00000-1.json"
+            for stats in (None, dict(connections=[fast], jain_fairness=1),
+                          dict(connections=[fast, slow], jain_fairness=1),
+                          dict(connections=[fast, dict(slow, completed=2)], jain_fairness=0.8),
+                          dict(connections=[fast, dict(slow, peak_outstanding=5)], jain_fairness=0.8),
+                          dict(connections=[fast, dict(slow, gaps_100ms=0)], jain_fairness=0.8)):
+                collect.save(path, dict(sample, echo_diagnostics=stats))
+                with self.subTest(stats=stats), self.assertRaises(ValueError):
+                    report.read_sample(path, record, archived=False)
+            collect.save(path, dict(sample, echo_diagnostics=dict(connections=[fast, slow], jain_fairness=0.8)))
+            balanced = [dict(fast, completed=6), dict(slow, completed=6, max_reply_gap_us=100000, gaps_100ms=1)]
+            collect.save(root / "results/00000-2.json",
+                         dict(sample, echo_diagnostics=dict(connections=balanced, jain_fairness=1.0)))
+            cli.main(["report", tmp])
+            with (root / "summary.csv").open() as stream:
+                row, = csv.DictReader(stream)
+            self.assertEqual((row["max_reply_gap_us"], row["gaps_100ms"], row["min_peak_outstanding"],
+                              row["jain_fairness"]), ("140000", "3", "2", "0.9"))
+            self.assertIn("| 140000 | 3 | 2 | 0.900000 |", (root / "report.md").read_text())
+
     def test_prefixed_sample_preserves_counters_and_logs_on_resume(self):
         settings, (point,) = plan("--profile", "smoke", "--local", "--flavor", "rdma-read", "--repeats", "1")
         counters = dict(rcvd_rnr_err=2, completer_retry_err=0, out_of_seq_request=0)

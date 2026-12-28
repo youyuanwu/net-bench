@@ -1,6 +1,6 @@
 //! Synchronized load and reporting for queue-local userspace TCP clients.
 
-use crate::echo::{merge_connections, stream_client_conn, stream_echo_conn};
+use crate::echo::{EchoConfig, merge_connections, stream_client_conn, stream_echo_conn};
 use crate::load::{RateSchedule, per_conn_rate};
 use crate::{
     BenchResult, ClientArgs, Measurement, ResourceSample, RunMeasurement, grpc,
@@ -83,6 +83,7 @@ pub struct Load {
 
 impl Load {
     pub fn validate_peer(&self, bind: Ipv4Addr) -> io::Result<()> {
+        self.client.validate_workload(self.mode == Mode::Echo)?;
         let peer = *self.connect.ip();
         if self.connect.port() == 0 || peer == bind || peer.octets()[..3] != bind.octets()[..3] {
             return Err(io::Error::new(
@@ -155,17 +156,16 @@ impl Group {
             Mode::Echo => {
                 let payload: Arc<[u8]> = vec![b'x'; load.payload.get()].into();
                 let (start, end, sampler) = self.window(queue).await;
+                let config = EchoConfig {
+                    depth: load.in_flight.get(),
+                    start,
+                    end,
+                    rate,
+                    diagnostics: load.client.echo_diagnostics,
+                };
                 let mut tasks = JoinSet::new();
                 for (id, stream) in streams.into_iter().enumerate() {
-                    tasks.spawn_local(stream_client_conn(
-                        id,
-                        stream,
-                        payload.clone(),
-                        load.in_flight.get(),
-                        start,
-                        end,
-                        rate,
-                    ));
+                    tasks.spawn_local(stream_client_conn(id, stream, payload.clone(), config));
                 }
                 (merge_connections(tasks).await?, sampler)
             }
@@ -258,7 +258,10 @@ fn merges_queue_histograms_with_one_process_sample() -> Result<(), Box<dyn std::
             payload: 64.try_into()?,
             warmup: 0,
             duration: 2.try_into()?,
-            client: ClientArgs::default(),
+            client: ClientArgs {
+                echo_diagnostics: true,
+                ..Default::default()
+            },
         },
         2,
     );
@@ -267,7 +270,8 @@ fn merges_queue_histograms_with_one_process_sample() -> Result<(), Box<dyn std::
     for (queue, latency, count) in [(1, 800, 1), (0, 100, 9)] {
         let mut results = RunMeasurement::new(group.connections(queue));
         for id in 0..group.connections(queue) {
-            let mut sample = crate::ConnectionMeasurement::new(id);
+            let mut sample = crate::ConnectionMeasurement::echo::<true>(id);
+            sample.observe_outstanding(1 + id);
             for _ in (id..count).step_by(group.connections(queue)) {
                 sample.record(Duration::from_micros(latency))?;
             }
@@ -292,5 +296,11 @@ fn merges_queue_histograms_with_one_process_sample() -> Result<(), Box<dyn std::
     assert_eq!(row["latency_us"]["p50"], 100.0);
     assert_eq!(row["latency_us"]["p99"], 800.0);
     assert_eq!(row["cpu_seconds"], 3.5);
+    let diagnostics = &row["echo_diagnostics"];
+    let connections = &diagnostics["connections"];
+    assert_eq!(connections[0]["completed"], 5);
+    assert_eq!(connections[1]["completed"], 4);
+    assert_eq!(connections[2]["completed"], 1);
+    assert_eq!(diagnostics["jain_fairness"], 100.0 / 126.0);
     Ok(())
 }

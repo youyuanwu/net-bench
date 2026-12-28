@@ -80,7 +80,8 @@ Each client task records latency and errors locally. Aggregation groups
 multiplexed RPC slots by connection and merges histograms before computing
 percentiles. Queue-local workers contribute to one process-wide CPU/RSS
 sample. The [client measurement](crates/bench-common/src/measurement.rs)
-reports run totals, not per-connection statistics.
+reports run totals by default. [Echo diagnostics](#echo-diagnostics)
+optionally retain per-connection statistics.
 
 **Redeploy both endpoints before collecting new samples.** The runners now
 require structured server events and versioned client results. Run `just deploy`
@@ -433,6 +434,46 @@ Both reports flag `unsustained` and `above target` throughput and count
 qualifying repeats. A missed rate is a measured outcome, not a failed
 request. The CSV retains unfiltered CPU medians and includes separate
 `matched_cpu_us_per_op` and `matched_cores` columns for one-rate runs.
+
+## Echo diagnostics
+
+Add `--echo-diagnostics` to an echo-only `run`, `collect`, `sweep` or
+`peak` command. It works with or without `--rate`. Only clients need the
+flag. Rebuild or redeploy the clients before using it.
+
+```sh
+just bench run --local --flavor tcp --connections 2 --in-flight 32 --echo-diagnostics
+just bench sweep --profile smoke --flavor fabric-send-busy,rdma-send-busy \
+    --connections 2 --in-flight 4,32,128 --echo-diagnostics
+```
+
+The plan records `diagnostics: "echo"` on each point. The client selects
+the echo loop once per connection. With the flag off, the compiler omits
+per-request diagnostic updates and the JSON, CSV and Markdown formats are
+unchanged. Diagnostic and ordinary points are distinct for resume and
+baseline comparison.
+
+In each result, `echo_diagnostics.connections` is ordered by connection
+index (queue order, then local index for DPDK and XDP). Each entry contains:
+
+- `completed`: measured replies, using the ordinary throughput window.
+  Divide by `duration_secs` for that connection's requests per second.
+- `peak_outstanding`: largest number of application requests awaiting
+  replies, not the configured depth or a hardware queue count.
+- `max_reply_gap_us` and `gaps_100ms`: longest interval between full
+  replies in microseconds and count of intervals **at least** 100 ms.
+  The first interval starts when the connection's echo loop starts.
+  Gaps include warmup and, for streams that drain, replies after cutoff.
+  Kernel TCP keeps its existing deadline and stops at the last observed
+  reply. No synthetic trailing gap is added. **Paced gaps include deliberate
+  idle time**, so they need not indicate a stall.
+
+`echo_diagnostics.jain_fairness` is `(sum x)^2 / (N * sum(x^2))` for the
+`N` measured completion counts `x`. Equal nonzero counts give 1. Reports
+show median fairness across repeats, worst gap, total long gaps and the
+lowest connection peak (`min_peak_outstanding`) across all repeats. Peak
+reports use fresh confirmations for winners and include diagnostics for
+each stage in `candidates.csv`.
 
 ## Hardware preflight
 
@@ -877,7 +918,7 @@ Each timestamped directory under `build/bench` (or `--output`) contains:
   The Markdown report lists excluded points separately.
   CPU and RSS are client-side. Local RXE counters in JSON are link-wide.
 
-With `--report json`, every client writes one flat JSON object to stdout.
+With `--report json`, every client writes one JSON object to stdout.
 `result_version: 1` identifies the client result format, independently of the
 plan schema. Results include `backend`, `mode`, `transport`, `connections`,
 `threads`, `in_flight`, measurement fields and applicable transport metadata.

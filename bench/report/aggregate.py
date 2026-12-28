@@ -130,6 +130,13 @@ def median_row(point, samples):
         row[key] = statistics.median(sample[key] for sample in samples)
     for key in ("p50", "p99"):
         row[key + "_us"] = statistics.median(sample["latency_us"][key] for sample in samples)
+    if point.get("diagnostics") == "echo":
+        stats = [sample["echo_diagnostics"] for sample in samples]
+        connections = [conn for run in stats for conn in run["connections"]]
+        row.update(max_reply_gap_us=max(c["max_reply_gap_us"] for c in connections),
+                   gaps_100ms=sum(c["gaps_100ms"] for c in connections),
+                   min_peak_outstanding=min(c["peak_outstanding"] for c in connections),
+                   jain_fairness=statistics.median(run["jain_fairness"] for run in stats))
     return row
 
 

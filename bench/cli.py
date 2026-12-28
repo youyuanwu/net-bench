@@ -34,6 +34,8 @@ def axis(choices=None):
 
 
 def load_options(p, *, single=False, named=False, search=False):
+    p.add_argument("--echo-diagnostics", dest="diagnostics", action="store_const", const="echo",
+                   help="echo only: record per-connection reply gaps, peak outstanding and fairness")
     p.add_argument("--flavor", type=axis(grid.FLAVORS), default=["rdma-read"] if single else None,
                    help=("one of: " if single else "comma-separated: ") + ", ".join(grid.FLAVORS))
     if search:
@@ -136,7 +138,7 @@ def main(argv=None):
             if search:
                 records, summary = peak.preview(settings, records)
             fields = ("flavor", "workload", "case", "payload", "connections", "in_flight", "threads", "target_rps",
-                      "completion_mode", "mana_provider", "poll_mode", "idle_poll_threshold",
+                      "diagnostics", "completion_mode", "mana_provider", "poll_mode", "idle_poll_threshold",
                       "dpdk_cores", "client_dpdk_cores", "xdp_mode",
                       "xdp_io", "xdp_cores", "xdp_vf", "client_xdp_vf")
             for p in records:

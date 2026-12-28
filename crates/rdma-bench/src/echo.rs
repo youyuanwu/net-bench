@@ -13,7 +13,7 @@ use tokio::sync::{Mutex, Semaphore};
 use crate::common::BenchResult;
 use crate::common::ClientOpts;
 pub(crate) use bench_common::echo::stream_echo_conn;
-use bench_common::echo::{merge_connections, stream_client_conn};
+use bench_common::echo::{EchoConfig, merge_connections, stream_client_conn};
 use bench_common::load::{RateSchedule, per_conn_rate};
 use bench_common::{ConnectionMeasurement, Measurement, RunMeasurement, spawn_resource_sampler};
 
@@ -58,11 +58,28 @@ async fn tcp_client_conn(
     connection: usize,
     stream: TcpStream,
     payload: Arc<[u8]>,
-    target: usize,
-    warmup_deadline: Instant,
-    bench_deadline: Instant,
-    open_loop: Option<f64>,
+    config: EchoConfig,
 ) -> Result<ConnectionMeasurement, tokio::task::JoinError> {
+    if config.diagnostics {
+        tcp_echo_loop::<true>(connection, stream, payload, config).await
+    } else {
+        tcp_echo_loop::<false>(connection, stream, payload, config).await
+    }
+}
+
+async fn tcp_echo_loop<const DIAGNOSTICS: bool>(
+    connection: usize,
+    stream: TcpStream,
+    payload: Arc<[u8]>,
+    config: EchoConfig,
+) -> Result<ConnectionMeasurement, tokio::task::JoinError> {
+    let EchoConfig {
+        depth: target,
+        start: warmup_deadline,
+        end: bench_deadline,
+        rate: open_loop,
+        ..
+    } = config;
     let (mut rd, mut wr) = stream.into_split();
     let plen = payload.len();
     let sem = Arc::new(Semaphore::new(target));
@@ -71,7 +88,9 @@ async fn tcp_client_conn(
 
     let sem_w = sem.clone();
     let times_w = times.clone();
+    let mut sample = ConnectionMeasurement::echo::<DIAGNOSTICS>(connection);
     let writer = tokio::spawn(async move {
+        let mut peak = 0;
         // Open-loop: pace at the per-connection rate and stamp each request with
         // its scheduled time; closed-loop: issue as fast as the permit allows and
         // stamp with the actual send time.
@@ -97,18 +116,23 @@ async fn tcp_client_conn(
                 Some(s) => s.issue(),
                 None => Instant::now(),
             };
-            times_w.lock().await.push_back(stamp);
+            {
+                let mut pending = times_w.lock().await;
+                pending.push_back(stamp);
+                if DIAGNOSTICS {
+                    peak = peak.max(pending.len());
+                }
+            }
             if wr.write_all(&payload[..]).await.is_err() {
-                return true;
+                return (true, peak);
             }
         }
         // Defer FIN until the reader drops its half. Otherwise a peer EOF
         // triggered by our own shutdown can race the reader's deadline.
         wr.forget();
-        false
+        (false, peak)
     });
 
-    let mut sample = ConnectionMeasurement::new(connection);
     let mut buf = vec![0u8; plen];
     let deadline = tokio::time::Instant::from_std(bench_deadline);
     loop {
@@ -121,6 +145,9 @@ async fn tcp_client_conn(
                 let done = Instant::now();
                 let start = times.lock().await.pop_front();
                 if let Some(start) = start {
+                    if DIAGNOSTICS {
+                        sample.observe_reply(done);
+                    }
                     let in_window = if open_loop.is_some() {
                         done >= warmup_deadline
                     } else {
@@ -141,7 +168,11 @@ async fn tcp_client_conn(
 
     // Stop the writer and collect any write failure.
     sem.close();
-    if writer.await? {
+    let (failed, peak) = writer.await?;
+    if DIAGNOSTICS {
+        sample.observe_outstanding(peak);
+    }
+    if failed {
         sample.record_error();
     }
     Ok(sample)
@@ -201,17 +232,20 @@ pub async fn run_tcp_echo_client(
 
     let sampler = spawn_resource_sampler(warmup_deadline, bench_deadline);
 
+    let config = EchoConfig {
+        depth: target,
+        start: warmup_deadline,
+        end: bench_deadline,
+        rate: open_loop,
+        diagnostics: opts.echo_diagnostics,
+    };
     let mut handles = Vec::with_capacity(connections);
     for (id, stream) in streams.into_iter().enumerate() {
-        let p = payload_buf.clone();
         handles.push(tokio::spawn(tcp_client_conn(
             id,
             stream,
-            p,
-            target,
-            warmup_deadline,
-            bench_deadline,
-            open_loop,
+            payload_buf.clone(),
+            config,
         )));
     }
 
@@ -250,14 +284,18 @@ where
     let end = warmup + Duration::from_secs(opts.duration);
     let sampler = spawn_resource_sampler(warmup, end);
     let mut tasks = tokio::task::JoinSet::new();
-    let depth = opts.in_flight;
-    let rate = per_conn_rate(opts.target_rps, opts.connections);
+    let config = EchoConfig {
+        depth: opts.in_flight,
+        start: warmup,
+        end,
+        rate: per_conn_rate(opts.target_rps, opts.connections),
+        diagnostics: opts.echo_diagnostics,
+    };
     let wait_for_eof = matches!(transport, "rrsocket" | "rsocket");
     for (id, mut stream) in streams.into_iter().enumerate() {
         let payload = payload.clone();
         tasks.spawn(async move {
-            let sample =
-                stream_client_conn(id, &mut stream, payload, depth, warmup, end, rate).await?;
+            let sample = stream_client_conn(id, &mut stream, payload, config).await?;
             if wait_for_eof {
                 // After SHUTDOWN, let the echo server send DISCONNECT before
                 // dropping our reader would request a competing DISCONNECT.
@@ -330,10 +368,13 @@ async fn paced_tcp_reader_can_finish_after_writer_deadline() {
         0,
         client,
         vec![b'x'; 64].into(),
-        4,
-        now,
-        now + Duration::from_millis(200),
-        Some(1.0),
+        EchoConfig {
+            depth: 4,
+            start: now,
+            end: now + Duration::from_millis(200),
+            rate: Some(1.0),
+            diagnostics: true,
+        },
     );
     tokio::pin!(conn);
     // Let the reader consume the only reply, then delay its next poll past
@@ -358,10 +399,13 @@ async fn stream_echo_pipelines_across_partial_reads_and_writes() {
         0,
         client,
         vec![b'x'; 64].into(),
-        4,
-        now,
-        now + Duration::from_millis(200),
-        None,
+        EchoConfig {
+            depth: 4,
+            start: now,
+            end: now + Duration::from_millis(200),
+            rate: None,
+            diagnostics: false,
+        },
     )
     .await
     .unwrap();
@@ -378,10 +422,13 @@ async fn open_loop_paces_requests_not_fragments() {
         0,
         client,
         vec![b'x'; 64].into(),
-        4,
-        now,
-        now + Duration::from_millis(150),
-        Some(1.0),
+        EchoConfig {
+            depth: 4,
+            start: now,
+            end: now + Duration::from_millis(150),
+            rate: Some(1.0),
+            diagnostics: false,
+        },
     )
     .await
     .unwrap();

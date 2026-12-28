@@ -119,6 +119,7 @@ pub struct ClientOpts {
     /// Payload size in bytes; the runner builds the request body from this.
     pub payload: usize,
     pub target_rps: Option<u64>,
+    pub echo_diagnostics: bool,
     pub cert: PathBuf,
     pub key: PathBuf,
     pub report: Report,

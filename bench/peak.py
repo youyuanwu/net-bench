@@ -47,7 +47,8 @@ def plan(args):
     extra = sorted({pair for c, d in coarse for pair in policy.adjacent(axes, c, d)})
     points = []
     for (count, depth), threads, flavor in product(coarse + extra, workers, flavors):
-        load = Load(args.workload, threads, args.payload, count, depth, 1, 1, target_rps=None, case="peak-throughput")
+        load = Load(args.workload, threads, args.payload, count, depth, 1, 1, target_rps=None, case="peak-throughput",
+                    diagnostics=args.diagnostics)
         points.append(BACKENDS[flavor.backend].plan(flavor, load, settings))
     return settings, points
 

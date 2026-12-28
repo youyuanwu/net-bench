@@ -29,6 +29,8 @@ struct Args {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
     let endpoint = args.endpoint;
+    args.client
+        .validate_workload(matches!(endpoint.mode.as_str(), "echo" | "stream-echo"))?;
     let runtime = endpoint.runtime(args.threads)?;
     let opts = ClientOpts {
         completion_mode: endpoint.completion_mode.unwrap_or_default(),
@@ -40,6 +42,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         duration: args.duration,
         payload: endpoint.payload,
         target_rps: args.client.target_rps.map(NonZeroU64::get),
+        echo_diagnostics: args.client.echo_diagnostics,
         cert: endpoint.cert,
         key: endpoint.key,
         report: args.client.report,

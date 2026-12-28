@@ -1,6 +1,7 @@
+use super::diagnostics::{EchoConnection, EchoDiagnostics, EchoProbe};
 use hdrhistogram::Histogram;
 use std::io;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::task::JoinSet;
 
 fn histogram() -> Histogram<u64> {
@@ -12,6 +13,7 @@ pub struct ConnectionMeasurement {
     connection: usize,
     latency: Histogram<u64>,
     errors: u64,
+    echo: Option<EchoProbe>,
 }
 
 impl ConnectionMeasurement {
@@ -20,6 +22,27 @@ impl ConnectionMeasurement {
             connection,
             latency: histogram(),
             errors: 0,
+            echo: None,
+        }
+    }
+
+    pub fn echo<const DIAGNOSTICS: bool>(connection: usize) -> Self {
+        let mut sample = Self::new(connection);
+        if DIAGNOSTICS {
+            sample.echo = Some(EchoProbe::new(Instant::now()));
+        }
+        sample
+    }
+
+    pub fn observe_outstanding(&mut self, depth: usize) {
+        if let Some(probe) = &mut self.echo {
+            probe.outstanding(depth);
+        }
+    }
+
+    pub fn observe_reply(&mut self, now: Instant) {
+        if let Some(probe) = &mut self.echo {
+            probe.reply(now);
         }
     }
 
@@ -52,6 +75,7 @@ impl ConnectionMeasurement {
 struct ConnectionTotals {
     completed: u64,
     errors: u64,
+    echo: Option<EchoConnection>,
 }
 
 /// Keep small per-connection totals but release each task's histogram on merge.
@@ -78,6 +102,9 @@ impl RunMeasurement {
             .map_err(io::Error::other)?;
         totals.completed += sample.completed();
         totals.errors += sample.errors;
+        if let Some(probe) = sample.echo {
+            totals.echo = Some(probe.finish(totals.completed));
+        }
         Ok(())
     }
 
@@ -110,6 +137,18 @@ impl RunMeasurement {
 
     pub(crate) fn errors(&self) -> u64 {
         self.connections.iter().map(|c| c.errors).sum()
+    }
+
+    pub(crate) fn echo_diagnostics(&self) -> Option<EchoDiagnostics> {
+        if self.connections.is_empty() {
+            return None;
+        }
+        let connections = self
+            .connections
+            .iter()
+            .map(|c| c.echo)
+            .collect::<Option<Vec<_>>>()?;
+        Some(EchoDiagnostics::new(connections))
     }
 }
 

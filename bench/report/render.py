@@ -11,6 +11,7 @@ from .aggregate import FD_CHANGES, LOAD, confirmed_peaks
 from .comparison import COMPARISON_METRICS
 
 RATE_FIELDS = ("target_rps", "rate_status", "matched_samples", "p999_us", "cpu_cores")
+ECHO_FIELDS = ("max_reply_gap_us", "gaps_100ms", "min_peak_outstanding", "jain_fairness")
 
 
 def write_csv(path, fields, rows):
@@ -28,6 +29,20 @@ def write_markdown(path, lines):
 
 def workload_label(point):
     return f"{point['workload']} / {point['case']}" if "case" in point else point["workload"]
+
+
+def echo_table(rows):
+    lines = ["", "## Echo diagnostics", "",
+             "Worst gap, total gaps >= 100 ms and lowest peak depth across connections and repeats. "
+             "Fairness is the median Jain index of measured completions. Gaps include intentional pacing.", "",
+             "| Flavor | Bytes | Workers | Conns | Depth | Target req/s | Worst gap us | Gaps >= 100 ms | Min peak | Fairness |",
+             "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
+    for row in rows:
+        if "jain_fairness" in row:
+            lines.append(f"| {row['flavor']} | {row['payload']} | {row['threads']} | {row['connections']} | "
+                         f"{row['in_flight']} | {row.get('target_rps', '-')} | {row['max_reply_gap_us']} | "
+                         f"{row['gaps_100ms']} | {row['min_peak_outstanding']} | {row['jain_fairness']:.6f} |")
+    return lines
 
 
 def exclusion(item):
@@ -193,6 +208,9 @@ def summary(directory, plan, rows):
                 line += f" {change:+.1f}% |" if change is not None else " n/a |"
                 line += "".join(f" {row.get(k, 'n/a')} |" for k in ("max_us", *RXE_COUNTERS))
             lines.append(line)
+    diagnostics = any("jain_fairness" in row for row in rows)
+    if diagnostics:
+        lines.extend(echo_table(rows))
     if exclusions:
         lines.extend(["", f"## Excluded points ({len(exclusions)})", ""])
         lines.extend("- " + exclusion(item) for item in exclusions)
@@ -209,6 +227,8 @@ def summary(directory, plan, rows):
         fields.extend(RATE_FIELDS)
         if matched:
             fields.extend(["matched_cpu_us_per_op", "matched_cores"])
+    if diagnostics:
+        fields.extend(ECHO_FIELDS)
     write_csv(directory / "summary.csv", fields, rows)
     write_markdown(directory / "report.md", lines)
 
@@ -218,6 +238,9 @@ def peak(directory, plan, rows, winners, grpc, payload):
     fields = [*LOAD, *METRICS, "p50_us", "p99_us", "case", "backend", "stage", "samples"]
     if grpc:
         fields.extend(["payload_gbps", "cpu_s_per_gib"])
+    diagnostics = any("jain_fairness" in row for row in rows)
+    if diagnostics:
+        fields.extend(ECHO_FIELDS)
     write_csv(directory / "summary.csv", fields, winners)
     write_csv(directory / "candidates.csv", fields, rows)
     title = "Peak echo throughput"
@@ -247,6 +270,8 @@ def peak(directory, plan, rows, winners, grpc, payload):
         if grpc:
             line += f" {row['payload_gbps']:.6f} | {row['cpu_s_per_gib']:.3f} |"
         lines.append(line)
+    if diagnostics:
+        lines.extend(echo_table(winners))
     if settings.get("split_networks"):
         lines.extend(["", "RDMA uses the primary network; TCP, DPDK and XDP use the secondary data network."])
     if private_mana(plan):

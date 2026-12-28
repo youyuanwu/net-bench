@@ -7,6 +7,7 @@ pub mod queue;
 mod report;
 
 pub use measurement::{
-    ConnectionMeasurement, Measurement, ResourceSample, RunMeasurement, spawn_resource_sampler,
+    ConnectionMeasurement, EchoConnection, EchoDiagnostics, Measurement, ResourceSample,
+    RunMeasurement, spawn_resource_sampler,
 };
 pub use report::{BenchResult, ClientArgs, Report};

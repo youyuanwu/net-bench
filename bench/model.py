@@ -68,6 +68,11 @@ class Load:
     duration: int
     target_rps: int | None
     case: str | None = None
+    diagnostics: Literal["echo"] | None = None
+
+    def __post_init__(self):
+        if self.diagnostics == "echo" and self.workload != "echo":
+            raise ValueError("--echo-diagnostics requires an echo-only workload")
 
     @property
     def client_timeout(self) -> int:
@@ -148,6 +153,8 @@ class BenchmarkPoint:
             del data["target_rps"]
         if self.load.case is None:
             del data["case"]
+        if self.load.diagnostics is None:
+            del data["diagnostics"]
         if self.ring_queue_depth:
             data.update(ring_max_msg=self.ring_max_msg, ring_queue_depth=self.ring_queue_depth)
         if self.ring_capacity:

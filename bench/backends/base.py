@@ -8,6 +8,9 @@ STREAM_MODES = {"echo": "stream-echo", "grpc": "rh2", "http1": "rh1"}
 
 def client_args(load: Load) -> list[str]:
     args = ["--report", "json", "--warmup", str(load.warmup), "--duration", str(load.duration)]
+    if load.diagnostics == "echo":
+        # NIC handoff validates arguments as option/value pairs.
+        args.extend(["--echo-diagnostics", "true"])
     if load.target_rps is not None:
         args.extend(["--target-rps", str(load.target_rps)])
     return args

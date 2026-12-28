@@ -1,9 +1,11 @@
 //! Workloads decide which operations count. Only the final run is serialized.
 
 mod aggregate;
+mod diagnostics;
 mod resources;
 
 pub use aggregate::{ConnectionMeasurement, RunMeasurement};
+pub use diagnostics::{EchoConnection, EchoDiagnostics};
 pub use resources::{ResourceSample, spawn_resource_sampler};
 
 use serde::Serialize;
@@ -22,6 +24,8 @@ pub struct Measurement {
     #[serde(skip_serializing_if = "Option::is_none")]
     cpu_us_per_op: Option<f64>,
     peak_rss_kb: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub echo_diagnostics: Option<EchoDiagnostics>,
 }
 
 #[derive(Serialize)]
@@ -49,6 +53,7 @@ impl Measurement {
         } = resources;
         let total_requests = run.completed();
         let errors = run.errors();
+        let echo_diagnostics = run.echo_diagnostics();
         let hist = run.latency;
         Self {
             duration_secs,
@@ -73,6 +78,7 @@ impl Measurement {
             cpu_seconds,
             cpu_us_per_op: (total_requests > 0).then(|| cpu_seconds / total_requests as f64 * 1e6),
             peak_rss_kb,
+            echo_diagnostics,
         }
     }
 
@@ -98,6 +104,9 @@ impl Measurement {
             println!("CPU/op:       {cpu_op:.3} µs");
         }
         println!("Peak RSS:     {} KB", self.peak_rss_kb);
+        if let Some(diagnostics) = &self.echo_diagnostics {
+            diagnostics.print_text();
+        }
     }
 }
 
@@ -125,6 +134,7 @@ fn report_distinguishes_offered_rate_from_completed_work() {
     assert_eq!(data["target_rps"], 10.0);
     assert_eq!(data["cpu_us_per_op"], 125000.0);
     assert_eq!(data["latency_us"]["avg"], 20.0);
+    assert!(data.get("echo_diagnostics").is_none());
     let mut run = RunMeasurement::new(1);
     let mut conn = ConnectionMeasurement::new(0);
     conn.record_error();

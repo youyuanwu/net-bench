@@ -39,6 +39,7 @@ fn main() -> Result {
     let args = Args::parse();
     let opts = args.opts;
     opts.validate()?;
+    args.client.validate_workload(opts.mode == "stream-echo")?;
     let target_rps = args.client.target_rps.map(NonZeroU64::get);
     let limit = Duration::from_secs(args.warmup)
         .checked_add(Duration::from_secs(args.duration))
@@ -85,7 +86,15 @@ fn main() -> Result {
                     Ok(opts.report(measurement))
                 }
                 Workload::Echo(streams) => {
-                    measure(streams, &opts, args.warmup, args.duration, target_rps).await
+                    measure(
+                        streams,
+                        &opts,
+                        args.warmup,
+                        args.duration,
+                        target_rps,
+                        args.client.echo_diagnostics,
+                    )
+                    .await
                 }
             }
         };
