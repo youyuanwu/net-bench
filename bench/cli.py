@@ -68,6 +68,8 @@ def load_options(p, *, single=False, named=False, search=False, paired=False):
     if not paired:
         p.add_argument("--mana-counters", action="store_true",
                        help="SSH RDMA only: sample whole-trial MANA port 1 counters on both hosts")
+        p.add_argument("--dpdk-compact", action="store_true",
+                       help="MANA DPDK only: request host-wide memory compaction if free 4 MiB blocks are scarce")
         p.add_argument("--xdp-cores", help="comma-separated CPU IDs in queue order on each XDP endpoint (default: unpinned)")
     preview = p.add_mutually_exclusive_group()
     preview.add_argument("--dry-run", action="store_true", help="preview offline without builds or host access")
@@ -147,6 +149,10 @@ def main(argv=None):
             if args.local or not all(adapter(p).uses_rdma for p in points):
                 raise ValueError("--mana-counters requires SSH and RDMA-only flavors")
             points = [replace(p, mana_counters=True) for p in points]
+        if not paired and args.dpdk_compact:
+            if args.local or not all(p.flavor.backend == "dpdk" for p in points):
+                raise ValueError("--dpdk-compact requires SSH and DPDK-only flavors")
+            points = [replace(p, dpdk_compact=True) for p in points]
         if args.local and (args.inventory or args.server_device or args.client_device):
             raise ValueError("inventory and server/client devices are SSH options")
         if args.device and (not args.local or not any(adapter(p).uses_rdma for p in points)):
@@ -167,7 +173,7 @@ def main(argv=None):
                 records, summary = peak.preview(settings, records)
             fields = ("flavor", "workload", "case", "payload", "connections", "in_flight", "threads", "target_rps",
                       "diagnostics", "completion_mode", "mana_provider", "mana_counters", "poll_mode", "idle_poll_threshold",
-                      "dpdk_cores", "client_dpdk_cores", "xdp_mode",
+                      "dpdk_compact", "dpdk_cores", "client_dpdk_cores", "xdp_mode",
                       "xdp_io", "xdp_cores", "xdp_vf", "client_xdp_vf")
             for p in records:
                 print(" ".join(f"{k}={p[k]}" for k in fields if k in p))

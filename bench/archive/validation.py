@@ -29,7 +29,7 @@ def sample(path, data, point, *, archived):
             expected["idle_poll_threshold"] = point.get("idle_poll_threshold")
         elif point["backend"] == "libfabric":
             expected["threading"] = point["threading"]
-    for key in ("backend", "threading", "provider", "flavor", "workload"):
+    for key in ("backend", "threading", "provider", "flavor", "workload", "dpdk_compact"):
         if key in data:
             expected[key] = point.get(key)
     for key, value in expected.items():

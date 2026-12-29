@@ -106,9 +106,7 @@ async fn run_channel_clients(
     // keeps several requests — and therefore several transport sends — pipelined
     // instead of the strict one-at-a-time ping-pong.
     //
-    // send-recv and credit-ring pipeline safely at depth > 1.
-    //
-    // read-ring also pipelines at depth > 1 now. Its former `in_flight = 1` cap
+    // Read-ring also pipelines at depth > 1 now. Its former `in_flight = 1` cap
     // guarded a *bidirectional* flow-control deadlock (both peers write-block
     // with spent doorbells, neither reads, so their Write+Imm RNR-stall with no
     // wakeup source). That is fixed by the doorbell-blocked RDMA-Read *heartbeat*
@@ -123,7 +121,7 @@ async fn run_channel_clients(
     // NOTE (perf, not correctness): read-ring at deep pipelines with larger
     // payloads (e.g. `conn=8 in_flight=32 payload=1024`) collapses to a
     // low-throughput byte-ring-saturation regime (RDMA-Read head-refresh RTT
-    // bubbles); prefer send-recv/credit-ring for large-payload pipelines.
+    // bubbles); prefer send-recv for large-payload pipelines.
     // See docs/archive/v1/bugs/read-ring-concurrent-stream-deadlock.md.
     let depth = opts.in_flight.max(1);
     let measurement = grpc::measure(

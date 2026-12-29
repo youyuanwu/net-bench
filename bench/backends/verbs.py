@@ -23,12 +23,11 @@ def registration_checks(host, role, caps, checks, registrations, largest, locked
 
 class Verbs(Backend):
     uses_rdma = True
-    credit_limits = (4096, 32)
     ring_capacity = 0
     read_window = 0
 
     def plan(self, flavor: Flavor, load: Load, settings: Settings) -> BenchmarkPoint:
-        sizes = {"send-recv": (0, 0), "rsocket": (0, 0), "read-ring": (4096, 43), "credit-ring": self.credit_limits}
+        sizes = {"send-recv": (0, 0), "rsocket": (0, 0), "read-ring": (4096, 43)}
         size, queue = sizes[flavor.transport]
         return BenchmarkPoint(load, flavor, STREAM_MODES[load.workload], size, queue,
                               ring_capacity=self.ring_capacity if queue else 0,
@@ -82,11 +81,9 @@ class Rsocket(Verbs):
         return replace(spec, supervisor_args=(*spec.supervisor_args, "--mana-rsocket", point.mana.rsocket_sha256))
 
 
-def read_limits(caps: DeviceLimits, checks, role: Role, transport: str):
-    if role == "client" or transport == "read-ring":
-        checks.append(("max_qp_init_rd_atom", 1, caps.max_qp_init_rd_atom))
-    if role == "server" or transport == "read-ring":
-        checks.append(("max_qp_rd_atom", 1, caps.max_qp_rd_atom))
+def read_limits(caps: DeviceLimits, checks):
+    checks.append(("max_qp_init_rd_atom", 1, caps.max_qp_init_rd_atom))
+    checks.append(("max_qp_rd_atom", 1, caps.max_qp_rd_atom))
 
 
 class Rdma(Verbs):
@@ -128,14 +125,10 @@ class Rdma(Verbs):
             # Send/receive storage, peer descriptor table, control pool and notifications.
             regions = [point.ring_capacity, point.ring_capacity, 2 * 16, controls * 16, recv]
         else:
-            read_limits(caps, checks, role, transport)
-            queue = point.ring_queue_depth
-            if transport == "read-ring":
-                depth = max(queue + 1, point.ring_recv_window + 2)
-                # Both payload rings, control words, feedback, notifications and retained FIN/READY slot.
-                regions = [point.ring_capacity, point.ring_capacity, 12, 8, point.ring_recv_window + 1, 32]
-            else:
-                depth, regions = max(16, 2 * queue + 3), [point.ring_capacity, queue * point.ring_max_msg]
+            read_limits(caps, checks)
+            depth = max(point.ring_queue_depth + 1, point.ring_recv_window + 2)
+            # Both payload rings, control words, feedback, notifications and retained FIN/READY slot.
+            regions = [point.ring_capacity, point.ring_capacity, 12, 8, point.ring_recv_window + 1, 32]
         mode = point.flavor.completion
         shared = mode in ("shared-fd", "busy-poll")
         cq_limit = min(caps.max_cqe, 1024) if mode == "busy-poll" else caps.max_cqe
@@ -157,18 +150,16 @@ def fabric_problem(transport: str, info: FabricInfo) -> str | None:
         return "rings require RMA and 32-bit CQ data"
     if not {"FI_ORDER_WAW", "FI_ORDER_WAS"}.issubset(info.order) or info.max_order_waw_size < FRAME:
         return "rings require ordered 64 KiB WRITEs"
-    if transport == "read-ring":
-        if info.protocol != "FI_PROTO_RDMA_CM_IB_RC" or not info.posted:
-            return "read-ring requires RC with FI_RX_CQ_DATA"
-        if "FI_MR_VIRT_ADDR" not in info.mr_mode or "FI_ORDER_SAW" not in info.order:
-            return "read-ring requires virtual addresses and SEND-after-WRITE"
+    if info.protocol != "FI_PROTO_RDMA_CM_IB_RC" or not info.posted:
+        return "read-ring requires RC with FI_RX_CQ_DATA"
+    if "FI_MR_VIRT_ADDR" not in info.mr_mode or "FI_ORDER_SAW" not in info.order:
+        return "read-ring requires virtual addresses and SEND-after-WRITE"
     return None
 
 
 class Libfabric(Verbs):
     family = "libfabric"
     drains = True
-    credit_limits = (65536, 8)
     read_window = 256
 
     def local_env(self, facts: dict) -> dict[str, str]:
@@ -219,22 +210,16 @@ class Libfabric(Verbs):
                 registration_checks(host, role, caps, checks, slots * point.load.connections, size,
                                     entries * size * point.load.connections)
             return None, []
-        if transport == "read-ring":
-            read_limits(caps, checks, role, transport)
-        queue = point.ring_queue_depth
-        required = {"read-ring": point.ring_recv_window + 2, "credit-ring": 2 * queue + 3}[transport]
-        depth = min(info.tx, info.rx, required if transport == "read-ring" else 128)
-        entries = 2 * depth + (128 if not info.posted else 0)
+        read_limits(caps, checks)
+        required = point.ring_recv_window + 2
+        depth = min(info.tx, info.rx, required)
+        entries = 2 * depth
         checks.extend([("verbs queue depth", required, depth), ("max_qp_wr", required, caps.max_qp_wr),
                        ("max_cq", qps, caps.max_cq), ("max_cqe", entries, caps.max_cqe)])
-        regions = []
-        if transport == "read-ring":
-            regions = [FRAME, 12]
-            if "FI_MR_LOCAL" in info.mr_mode:
-                # One notification pool, a READ sample and one reusable WRITE slot.
-                regions.extend([required - 1, 8, point.ring_max_msg])
-        elif transport == "credit-ring":
-            regions = [queue * FRAME + 1] + [FRAME] * queue
+        regions = [FRAME, 12]
+        if "FI_MR_LOCAL" in info.mr_mode:
+            # One notification pool, a READ sample and one reusable WRITE slot.
+            regions.extend([required - 1, 8, point.ring_max_msg])
         return None, regions
 
     def endpoint(self, point: BenchmarkPoint, role: Role, address: str, *,

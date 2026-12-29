@@ -70,9 +70,9 @@ class FlavorTests(unittest.TestCase):
     def test_latency_routes_explicit_flavors_once_and_preserves_selection_order(self):
         _, points = grid.plan(cli.parser().parse_args(
             ["collect", "--case", "latency-busy,latency", "--flavor",
-             "rdma-send-fd,xdp,fabric-credit-busy,tcp,rdma-send-busy,dpdk", "--xdp-cores", "1"]))
+             "rdma-send-fd,xdp,fabric-send-busy,tcp,rdma-send-busy,dpdk", "--xdp-cores", "1"]))
         self.assertEqual([(p.load.case, p.flavor.name) for p in points],
-                         [("latency-busy", "xdp"), ("latency-busy", "fabric-credit-busy"),
+                         [("latency-busy", "xdp"), ("latency-busy", "fabric-send-busy"),
                           ("latency-busy", "rdma-send-busy"), ("latency-busy", "dpdk"),
                           ("latency", "rdma-send-fd"), ("latency", "tcp")])
         self.assertEqual(points[0].xdp_cores, (1,))
@@ -129,18 +129,16 @@ class FlavorTests(unittest.TestCase):
                 self.assertEqual(settings.repeats * len(points), 216)
 
     def test_experiments_are_opt_in_and_deduplicated(self):
-        _, points = plan("--profile", "smoke", "--flavor", "fabric-read,rdma-credit,fabric-read",
+        _, points = plan("--profile", "smoke", "--flavor", "fabric-read,rdma-read-fd,fabric-read",
                          "--connections", "4,4")
-        shared, credit = points
+        shared, dedicated = points
         self.assertEqual(shared.flavor.threading, "shared")
-        self.assertEqual(credit.ring_queue_depth, 32)
+        self.assertEqual(dedicated.flavor.completion, "fd")
 
     def test_stream_matrix_maps_to_explicit_completion_and_fixed_ring_sizes(self):
         for backend, modes in (("rdma", {"": "shared-fd", "-fd": "fd", "-busy": "busy-poll"}),
                                ("fabric", {"": "fd", "-busy": "busy-poll"})):
-            credit = (4096, 32) if backend == "rdma" else (65536, 8)
-            for suffix, transport, ring in (("-read", "read-ring", (4096, 43)), ("-send", "send-recv", None),
-                                             ("-credit", "credit-ring", credit)):
+            for suffix, transport, ring in (("-read", "read-ring", (4096, 43)), ("-send", "send-recv", None)):
                 for mode, completion in modes.items():
                     name = backend + suffix + mode
                     with self.subTest(flavor=name):
@@ -159,7 +157,8 @@ class FlavorTests(unittest.TestCase):
 
     def test_retired_options_fail_before_host_access(self):
         options = [("--flavor", name) for name in ("fabric-local", "dpdk-both",
-                                                     "xdp-both", "dpdk-interrupt",
+                                                     "xdp-both", "dpdk-interrupt", "fabric-credit", "fabric-credit-busy",
+                                                     "rdma-credit", "rdma-credit-fd", "rdma-credit-busy",
                                                      "rdma", "rdma-fd", "rdma-busy", "fabric", "fabric-busy")]
         options += [("--case", name) for name in ("pipeline", "concurrency", "scaling", "bandwidth")]
         options += [("--comparison", "fd-compare"), ("--sampling", "two-stage"),
@@ -200,9 +199,9 @@ class FlavorTests(unittest.TestCase):
                 plan("--workload", "http1", "--flavor", name)
 
     def test_busy_streams_use_native_echo(self):
-        names = "rdma-send-busy,rdma-credit-busy,rdma-read-busy,rrsocket-busy"
+        names = "rdma-send-busy,rdma-read-busy,rrsocket-busy"
         _, points = plan("--profile", "smoke", "--flavor", names)
-        for point, transport in zip(points, ("send-recv", "credit-ring", "read-ring", "rrsocket"), strict=True):
+        for point, transport in zip(points, ("send-recv", "read-ring", "rrsocket"), strict=True):
             spec = adapter(point).endpoint(point, "server", "127.0.0.1:0")
             args = spec.arguments
             self.assertEqual(spec.binary, "rdma-bench-server")
@@ -450,9 +449,10 @@ class OfferedRateTests(unittest.TestCase):
 
 class LegacyFdReportTests(unittest.TestCase):
     def test_legacy_deltas_compare_medians_not_individual_ratios(self):
-        settings, points = plan("--profile", "smoke", "--flavor", "rdma-credit-fd,rdma-credit", "--repeats", "3")
+        settings, points = plan("--profile", "smoke", "--flavor", "rdma-read-fd,rdma-read", "--repeats", "3")
         legacy = dict(settings.archive(), comparison="fd-compare")
-        points = [replace(p, flavor=replace(p.flavor, name=name))
+        points = [replace(p, flavor=replace(p.flavor, name=name, transport="credit-ring"),
+                          ring_queue_depth=32, ring_recv_window=0)
                   for p, name in zip(points, ("rdma-credit", "rdma-credit-shared-fd"))]
         calls = []
 
@@ -619,6 +619,20 @@ class PreflightTests(unittest.TestCase):
                       ip="10.0.2.4", peer="10.0.2.5", management_ip="10.0.1.4", gateway="10.0.2.1")
         return server, dict(server, ip=server["peer"], peer=server["ip"], management_ip="10.0.1.5")
 
+    def test_compaction_requires_dpdk_only_and_mana_at_both_ends(self):
+        args = ["sweep", "--dpdk-compact", "--profile", "smoke", "--flavor"]
+        with patch.object(collect, "prepare", side_effect=AssertionError("unexpected discovery")):
+            with self.assertRaisesRegex(ValueError, "DPDK-only"):
+                cli.main([*args, "dpdk,tcp"])
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                cli.main([*args, "dpdk,dpdk-adaptive", "--dry-run"])
+            self.assertEqual(output.getvalue().count("dpdk_compact=4"), 2)
+        server, client = self.mana_pair(2)
+        hosts = {"vm1": {"dpdk": server}, "vm2": {"dpdk": client}}
+        with patch.object(collect.ssh_runner, "discover", return_value=hosts), \
+                patch.dict(client, pmd="mlx5"), self.assertRaisesRegex(ValueError, "MANA device on the client"):
+            cli.main([*args, "dpdk", "--preflight"])
+
     def test_adaptive_dpdk_selects_matching_latency_and_both_vf_endpoints(self):
         server, client = self.mana_pair(1)
         hosts = {"vm1": {"dpdk": server}, "vm2": {"dpdk": client}}
@@ -722,21 +736,15 @@ class PreflightTests(unittest.TestCase):
         self.assertIn("need 1040, limit 1024", excluded[0].reason)
         self.assertIn("need 2080, limit 2048", excluded[2].reason)
 
-    def test_native_ring_memory_and_credit_cq_boundaries(self):
-        _, rings = plan("--profile", "smoke", "--flavor", "rdma-read,rdma-credit")
+    def test_native_read_ring_memory_boundary(self):
+        _, rings = plan("--profile", "smoke", "--flavor", "rdma-read")
         client = self.hosts["vm2"]["limits"]
         client["memlock_bytes"] = 256 * 1024 + 12 + 8 + 129 + 32
-        self.assertEqual(len(preflight.partition(rings, self.hosts, False)[0]), 2)
+        self.assertEqual(preflight.partition(rings, self.hosts, False)[0], rings)
         client["memlock_bytes"] -= 1
-        self.assertEqual(preflight.partition(rings, self.hosts, False)[0], rings[1:])
-        client["memlock_bytes"] = 256 * 1024 - 1
-        self.assertEqual([e.kind for e in preflight.partition(rings, self.hosts, False)[1]],
-                         ["capacity", "capacity"])
-        client["memlock_bytes"] = -1
-        _, credit = plan("--profile", "smoke", "--flavor", "rdma-credit-busy", "--connections", "15,16")
-        allowed, (excluded,) = preflight.partition(credit, self.hosts, False)
-        self.assertEqual(allowed[0].load.connections, 15)
-        self.assertIn("need 1072, limit 1024", excluded.reason)
+        allowed, (excluded,) = preflight.partition(rings, self.hosts, False)
+        self.assertEqual(allowed, [])
+        self.assertEqual(excluded.kind, "capacity")
 
     def test_rrsocket_reserves_control_receives_and_two_sges_but_no_reads(self):
         for host in self.hosts.values():
@@ -934,7 +942,7 @@ class PreflightTests(unittest.TestCase):
         mr_mode: [ FI_MR_VIRT_ADDR ]
 """)
         self.assertIn("FI_MR_LOCAL", info["mr_mode"])
-        _, points = plan("--profile", "smoke", "--flavor", "fabric-read,fabric-credit")
+        _, points = plan("--profile", "smoke", "--flavor", "fabric-read,fabric-send")
         server = self.hosts["vm1"]["limits"]["devices"]["nic"]
         server["fabric"] = info
         self.hosts["vm2"]["limits"]["devices"]["other"] = dict(server, fabric=dict(info, rx=257))
@@ -944,7 +952,7 @@ class PreflightTests(unittest.TestCase):
         self.assertEqual(skip.role, "client")
         self.assertIn("need 258, limit 257", skip.reason)
         info["cq_data_size"] = 2
-        self.assertEqual(preflight.partition(points, self.hosts, False)[0], [])
+        self.assertEqual(preflight.partition(points, self.hosts, False)[0], allowed)
 
     def test_all_excluded_never_launches_and_preserves_report(self):
         self.hosts["vm1"]["limits"]["devices"]["nic"]["max_cqe"] = 512
@@ -1525,7 +1533,7 @@ class ArchiveTests(unittest.TestCase):
 
     def test_rxe_changes_match_native_mode_and_load_and_total_the_counters(self):
         settings, points = plan("--local", "--profile", "smoke", "--repeats", "3",
-                                "--flavor", "fabric-credit-busy,rdma-credit,rdma-credit-busy,"
+                                "--flavor", "fabric-read-busy,rdma-read,rdma-read-busy,"
                                 "fabric-send,tcp", "--connections", "1,2")
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
             root = Path(tmp)

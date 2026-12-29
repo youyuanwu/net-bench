@@ -2,12 +2,55 @@
 
 from contextlib import contextmanager
 import json
+import os
 from pathlib import Path
 import subprocess
+import sys
 import time
 from uuid import UUID
 
 import nic_probe
+
+COMPACT_BELOW = 4
+COMPACTION_LOG = "DPDK compaction:"
+BUDDYINFO = Path("/proc/buddyinfo")
+COMPACT_MEMORY = Path("/proc/sys/vm/compact_memory")
+
+
+def ring_blocks():
+    """Estimate free 4 MiB VMBus rings, excluding the protected DMA zone."""
+    order = (4 * 1024 * 1024 // os.sysconf("SC_PAGE_SIZE")).bit_length() - 1
+    blocks = {}
+    for line in BUDDYINFO.read_text().splitlines():
+        fields = line.split()
+        if len(fields) < 5 or fields[0] != "Node" or fields[2] != "zone":
+            raise ValueError(f"invalid buddyinfo line: {line}")
+        zone = fields[3]
+        if zone not in ("Normal", "DMA32"):
+            continue
+        counts = fields[4:]
+        if len(counts) <= order or not all(value.isdecimal() for value in counts):
+            raise ValueError(f"invalid buddyinfo counts for {zone}: {line}")
+        # Larger free blocks can split into multiple rings.
+        rings = sum(int(count) << shift for shift, count in enumerate(counts[order:]))
+        blocks[zone] = blocks.get(zone, 0) + rings
+    if not blocks:
+        raise ValueError("buddyinfo contains neither Normal nor DMA32")
+    return blocks
+
+
+def compact_if_low():
+    before = ring_blocks()
+    if sum(before.values()) >= COMPACT_BELOW:
+        print(f"{COMPACTION_LOG} skipped, blocks={before}", file=sys.stderr, flush=True)
+        return
+    start = time.monotonic_ns()
+    COMPACT_MEMORY.write_text("1\n")
+    elapsed_ms = (time.monotonic_ns() - start) / 1e6
+    after = ring_blocks()
+    warning = f" WARNING: still below {COMPACT_BELOW} blocks; proceeding" if sum(after.values()) < COMPACT_BELOW else ""
+    print(f"{COMPACTION_LOG} before={before} after={after} elapsed_ms={elapsed_ms:.3f}{warning}",
+          file=sys.stderr, flush=True)
 
 
 def link(name, state):
@@ -65,10 +108,12 @@ def netvsc_channel(interface):
 
 
 @contextmanager
-def handoff(management_ip, peer, args):
+def handoff(management_ip, peer, args, compact=False):
     options, data_ip = nic_probe.endpoint_options(args, peer)
     with nic_probe.dedicated_mana(management_ip, peer, data_ip, options["--mac"], options["--pci"]) as device:
         interface, vf = device["interface"], device["vf"]
+        if compact:
+            compact_if_low()
         try:
             link(interface, "down")
             link(vf, "down")

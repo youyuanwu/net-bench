@@ -48,6 +48,11 @@ The [default reservation](../README.md#azure-dpdk-host-preparation) is
 These are observed values, not limits. Leave ordinary memory available:
 the [NetVSC channel rings](bench/azure-mana-f2als-v7/current/peak-throughput.md#nic-failures-and-recovery)
 need contiguous kernel allocations outside the hugepage pool.
+On Linux 7.0 each additional UIO subchannel needs a single 4 MiB block.
+If NetVSC reports `open subchannel failed: -2`, check the kernel log for
+`vmbus_open subchannel failed: -12` and an order-10 allocation failure.
+Neither `MemAvailable` nor a count of free hugepages rules this out. See
+the [allocator dump and preflight limitations](bench/azure-mana-f2als-v7/current/matched-echo.md#why-available-memory-did-not-predict-startup).
 
 - **Multiple queues:** Use DPDK 25.11.3 on the build controller and DPDK
   hosts. Each endpoint selects the last RX queue to distribute ARP replies.
@@ -70,9 +75,47 @@ need contiguous kernel allocations outside the hugepage pool.
 before arming. This is a spin count, not a time budget. After arming, workers
 recheck the queue before sleeping. A 10 ms safety timer covers missed wakes.
 `latency-busy` and the other default DPDK loads keep continuous polling.
-Only single-queue adaptive polling has been tested on this hardware. MANA
-preflight requires DPDK 25.11.3 for adaptive polling even with one queue.
+In the [23-flavor study](bench/azure-mana-f2als-v7/current/matched-flavors.md#lifecycle-checks),
+all 24 two-queue DPDK trials used one connection per queue on both hosts.
+Placement is not guaranteed: in an [earlier adaptive trial](bench/azure-mana-f2als-v7/current/matched-echo.md#partial-rerun)
+both connections landed on the same server queue. MANA preflight requires
+DPDK 25.11.3 for adaptive polling even with one queue.
 On a direct port such as mlx5, the data port itself must provide RX interrupts.
+
+### Conditional memory compaction
+
+Use `--dpdk-compact` only on dedicated hosts. It is off by default and
+requires an SSH `run`, `collect`, `sweep` or `peak` containing only `dpdk`
+and/or `dpdk-adaptive`, with MANA on both endpoints. Update the root-owned
+supervisor and handoff code on both hosts with `just deploy-dpdk` first.
+Neither `--dry-run` nor `--preflight` triggers compaction.
+
+For each sample, after locking and validating the dedicated NIC but
+**before** taking either link down, each installed supervisor independently:
+
+1. Reads `/proc/buddyinfo` and counts free 4 MiB blocks in Normal and
+   DMA32 across nodes. Larger blocks count by how many 4 MiB blocks they
+   can supply. The protected DMA zone and smaller blocks do not count.
+2. If the total is below four, writes `1` to `/proc/sys/vm/compact_memory`
+   once and reads the counts again. This is a synchronous, system-wide
+   operation that can affect other applications. It does not change the
+   persistent VM settings or hugepage reservation.
+3. Warns and proceeds if the count remains below four. Unreadable or
+   malformed allocator data or a failed write stops that endpoint before
+   handoff. There is no automatic retry.
+
+Four is a warning threshold, not an allocation guarantee. Counts do not
+account for every zone watermark or migration restriction and can change
+during handoff. In the [manual qualification](bench/azure-mana-f2als-v7/current/matched-echo.md#manual-compaction-follow-up)
+one trial succeeded with just two DMA32 blocks and none in Normal. In the
+[automated follow-up](bench/azure-mana-f2als-v7/current/matched-echo.md#automated-compaction-follow-up)
+the client compacted before the first handoff and skipped the second.
+
+`dpdk_compact: 4` in the plan and results records the policy, not whether
+the kernel moved pages. The controller prints each endpoint's decision
+after a successful run. Endpoint logs contain the counts and, when
+triggered, the elapsed time for the write. Use `--save-logs` with `run`
+to keep them. Failed attempts retain their logs under `failures/`.
 
 ### NIC handoff and recovery
 

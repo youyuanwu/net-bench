@@ -90,33 +90,32 @@ The immediate value carries an offset and length for ring data. Reposting a noti
 
 ##### 02 / Native streams
 
-## Three ways to return capacity
+## Two ways to return capacity
 
 Each protocol delivers ordered bytes. **When can the sender reuse space?**
 
 | Protocol | How space returns | What to check |
 |---|---|---|
 | **SEND/RECV** | Peer reposts a buffer | SEND must fit a posted slot. |
-| **Credit ring** | Peer sends a count of released records | Requires free bytes and a record credit. |
-| **Read ring** | Sender reads the peer’s head offset | Requires outbound READs. |
+| **Read ring** | Sender reads the peer’s head and repost count | Requires outbound READs. |
 
 > Pick the same protocol at both ends. A stream read can split one write or combine several writes.
 
 Note:
-Start with SEND/RECV for portability, including iWARP. Both rings place bytes using WRITE with immediate. The credit ring uses a READ during its finish barrier, even though it pushes credits during normal traffic.
+Start with SEND/RECV for portability, including iWARP. The read ring places bytes using WRITE with immediate.
 
 ---
 
 ##### 02 / Native streams
 
-## Push credits or pull the head?
+## Read ring: two independent limits
 
-![Credit ring: reader sends the writer a released count. Read ring: writer reads a four-byte head published by the reader.](diagrams/rings.svg)
+![The reader reposts a notification and publishes the consumed byte head. The writer samples both counters in one READ.](diagrams/rings.svg)
 
-Both writers can pipeline work. A credit update can release several records; a head sample can refresh space for several WRITEs.
+Reposting a receive makes another notification possible. Only consuming the bytes makes the payload space reusable.
 
 Note:
-Here the arrows show who issues each operation. On the right, the READ request goes to the reader's NIC and the sampled offset comes back. The writer can use cached capacity in between samples.
+The writer can pipeline WRITEs using cached capacity between eight-byte READs. Local WRITE completion alone returns neither remote resource.
 
 ---
 

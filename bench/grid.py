@@ -29,9 +29,6 @@ FLAVORS = {f.name: f for f in (
     Flavor("rdma-send", "rdma", "send-recv", "shared-fd"),
     Flavor("rdma-send-fd", "rdma", "send-recv", "fd"),
     Flavor("rdma-send-busy", "rdma", "send-recv", "busy-poll"),
-    Flavor("rdma-credit", "rdma", "credit-ring", "shared-fd"),
-    Flavor("rdma-credit-fd", "rdma", "credit-ring", "fd"),
-    Flavor("rdma-credit-busy", "rdma", "credit-ring", "busy-poll"),
     Flavor("rrsocket", "rdma", "rrsocket", "shared-fd"),
     Flavor("rrsocket-fd", "rdma", "rrsocket", "fd"),
     Flavor("rrsocket-busy", "rdma", "rrsocket", "busy-poll"),
@@ -39,8 +36,6 @@ FLAVORS = {f.name: f for f in (
     Flavor("fabric-read-busy", "libfabric", "read-ring", "busy-poll"),
     Flavor("fabric-send", "libfabric", "send-recv", "fd"),
     Flavor("fabric-send-busy", "libfabric", "send-recv", "busy-poll"),
-    Flavor("fabric-credit", "libfabric", "credit-ring", "fd"),
-    Flavor("fabric-credit-busy", "libfabric", "credit-ring", "busy-poll"),
 )}
 CASES = {
     # Payload bytes, connections, in-flight requests per connection.

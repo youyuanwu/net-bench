@@ -4,6 +4,7 @@ from dataclasses import asdict, dataclass
 from types import MappingProxyType
 from typing import Iterable, Literal, Mapping
 
+from dpdk_handoff import COMPACT_BELOW
 from host_probe import MANA_PROVIDER
 
 Role = Literal["server", "client"]
@@ -139,6 +140,7 @@ class BenchmarkPoint:
     rrsocket_recv_window: int = 0
     ring_recv_window: int = 0
     mana_counters: bool = False
+    dpdk_compact: bool = False
 
     def nic(self, role: Role) -> Nic:
         binding = self.server if role == "server" else self.client
@@ -195,6 +197,8 @@ class BenchmarkPoint:
             data["mana_provider"] = MANA_PROVIDER
         if self.mana_counters:
             data["mana_counters"] = "port-1"
+        if self.dpdk_compact:
+            data["dpdk_compact"] = COMPACT_BELOW
         for role, binding in (("server", self.server), ("client", self.client)):
             if isinstance(binding, Nic):
                 prefix = ("" if role == "server" else "client_") + f.backend + "_"

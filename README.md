@@ -5,8 +5,11 @@ combining backend, provider, polling and threading flags. The collector owns
 planning, execution and reports. The [Rust workspace](Cargo.toml) owns all
 four endpoint pairs.
 
-See the [matched Azure scoreboard](docs/bench/azure-mana-f2als-v7/current/matched.md)
-for echo and TLS gRPC latency and worker scaling across six transport families.
+The [23-flavor Azure scoreboard](docs/bench/azure-mana-f2als-v7/current/matched-flavors.md)
+compares 64-byte echo and TLS gRPC at depths 4 and 32, including reference
+and Rust rsockets, kernel TCP, native RDMA, libfabric and DPDK.
+See the [earlier scaling study](docs/bench/azure-mana-f2als-v7/current/matched.md)
+for one vs two workers and larger payloads.
 See [benchmark results and methodology](docs/bench/README.md) for the
 historical Azure MANA and local RXE studies, how to read their tables,
 and what to record when publishing a new collection.
@@ -169,11 +172,9 @@ Select other polling modes and transports explicitly:
 |---|---|---|---|
 | Native read-ring | `rdma-read` | `rdma-read-fd` | `rdma-read-busy` |
 | Native SEND/RECV | `rdma-send` | `rdma-send-fd` | `rdma-send-busy` |
-| Native credit-ring | `rdma-credit` | `rdma-credit-fd` | `rdma-credit-busy` |
 | Native Rust rsocket | `rrsocket` | `rrsocket-fd` | `rrsocket-busy` |
 | Libfabric read-ring | — | `fabric-read` | `fabric-read-busy` |
 | Libfabric SEND/RECV | — | `fabric-send` | `fabric-send-busy` |
-| Libfabric credit-ring | — | `fabric-credit` | `fabric-credit-busy` |
 
 All flavors support echo and TLS gRPC. HTTP/1.1 is limited to kernel TCP
 and native RDMA FD and SharedFd. Libfabric's shared Tokio scheduling is
@@ -197,11 +198,9 @@ successful repost, independently of payload consumption. Native advertises
 The controller checks `--ring-recv-window` on both binaries and records
 the symmetric window, refresh threshold, wire version and queue requirements
 separately from workload depth.
-Native read-ring and credit-ring each use 128 KiB of receive space and
+Native read-ring uses 128 KiB of receive space and
 128 KiB of send storage per connection, matching rsocket's default payload
-buffers. Native credit-ring uses 32 credits of up to 4096 bytes each;
-libfabric retains its 65536-byte limit and eight credits.
-The custom rings are not wire-compatible with rsocket.
+buffers. Neither read-ring protocol is wire-compatible with rsocket.
 
 The opt-in [rrsocket](rdma-io/docs/design/rdma-io-v3/rrsocket.md) flavors
 implement the rsocket v1 stream protocol in Rust over native v3 RC QPs.
@@ -224,8 +223,8 @@ just bench sweep --profile smoke --workload echo,grpc \
 See the [matched Azure MANA comparison](docs/bench/azure-mana-f2als-v7/current/rrsocket.md)
 for latency, throughput, client CPU and shutdown results.
 
-**Upgrade both native endpoints together.** The larger rings require new
-setup tags and doorbells. Rebuild and redeploy before running remote
+**Upgrade both native endpoints together.** The read ring requires the
+same setup tag and doorbell format. Rebuild and redeploy before running remote
 native ring benchmarks. The controller passes `--ring-capacity 131072`
 to both endpoints and records `ring_capacity` in the archive.
 
@@ -241,6 +240,9 @@ The remote-only TCP flavors have additional requirements:
 **Migration:** `dpdk` and `xdp` replace `dpdk-both` and `xdp-both` and now
 take over **both** data NICs during each sample. Redeploy both endpoints.
 The old kernel-client variants and libfabric LocalSet are retired.
+Native and libfabric credit-ring flavors are retired. Use SEND/RECV or
+read-ring on both peers. `report` still reads historical credit-ring results;
+there is no automatic substitution for a retired flavor.
 Native read-ring flavors now start with `rdma-read` instead of `rdma`.
 Libfabric `fabric` and `fabric-busy` are now `fabric-read` and `fabric-read-busy`.
 Use `rdma-read` for SharedFd, `rdma-read-fd` for dedicated FD and
@@ -249,7 +251,7 @@ preflight excludes each point independently, without substituting another mode.
 
 ```sh
 just bench collect --flavor rdma-read-fd,fabric-read
-just bench collect --flavor rdma-read,rdma-send,rdma-credit
+just bench collect --flavor rdma-read,rdma-send
 just bench sweep --local --device rxe0 --flavor rdma-read,rdma-read-fd,fabric-read \
     --threads 1 --payload 64 --connections 1 --in-flight 4
 just bench sweep --workload grpc,http1 --flavor tcp,rdma-read --payload 8192 --connections 1,4
@@ -302,7 +304,7 @@ Regular exhaustive local RXE reports include worst latency across repeats
 and link-wide RNR, retry and out-of-sequence totals (including setup,
 warmup and unrelated traffic). For libfabric, the throughput change uses
 the native median at the same load, transport and completion mode. Select
-both flavors explicitly, e.g. `rdma-credit-busy,fabric-credit-busy`.
+both flavors explicitly, e.g. `rdma-read-busy,fabric-read-busy`.
 An absent or excluded native control yields `n/a`, not a different baseline.
 
 ## Peak discovery
@@ -558,8 +560,6 @@ seven busy-poll connections or 15 SharedFd connections on a device with a
 2,048-entry CQ. Use dedicated FD for larger cohorts. The native read ring
 retains six registrations: both payload rings, control, feedback sample,
 notification pool and the token buffer reused during shutdown.
-Native credit-ring reserves 33 send and 67 receive
-entries per connection, so a 1,024-entry busy-poll CQ fits 15 connections.
 Rrsocket requires two send SGEs for wrapped WRITEs. Each connection reserves
 384 send entries and 388 receives (384 advertised DATA credits plus four
 control slots). This fits two busy-poll connections or five SharedFd
@@ -800,7 +800,7 @@ just bench sweep --profile smoke --flavor tcp,xdp --connections 16 --in-flight 4
 just bench sweep --profile smoke --flavor xdp \
     --connections 16,64,120 --in-flight 4 --threads 2 --xdp-cores 0,1 --preflight
 # On a prepared combined pair with DPDK, XDP and RDMA deployed:
-just bench sweep --profile smoke --flavor dpdk,xdp,rdma-read-busy,rdma-credit-busy,rdma-read-fd,rdma-credit-fd \
+just bench sweep --profile smoke --flavor dpdk,xdp,rdma-read-busy,rdma-send-busy,rdma-read-fd,rdma-send-fd \
     --threads 2 --xdp-cores 0,1 --connections 16,64,120 --payload 64 --in-flight 4 \
     --warmup 1 --duration 4 --repeats 3
 ```
@@ -896,6 +896,16 @@ supervisor on each DPDK host. Deployment does not change sudo policy.
 Kernel TCP clients still run unprivileged. For libfabric comparisons on a
 `combined` pair also run `just deploy`.
 
+On dedicated MANA hosts, `--dpdk-compact` opts into [conditional memory
+compaction](docs/dpdk.md#conditional-memory-compaction) before each NIC
+handoff. **This affects the whole host.** Update both installed supervisors
+before using it. It is off by default; previews and preflight never compact.
+
+```sh
+just bench run --flavor dpdk --threads 2 --connections 2 --in-flight 4 \
+    --dpdk-compact --save-logs --dry-run
+```
+
 `run`, `collect` and `sweep` use the private data address for both server types.
 Both echo servers disable Nagle's algorithm on accepted TCP connections so
 small pipelined replies need not wait for earlier acknowledgments.
@@ -956,8 +966,8 @@ just deploy
 just bench collect --profile smoke --flavor rdma-read,fabric-read,rsocket --preflight
 just bench collect --profile smoke --flavor rdma-read,fabric-read,rsocket
 just bench sweep --profile smoke --workload grpc,http1 \
-    --flavor tcp,rdma-read,rdma-send,rdma-credit,rdma-read-fd --payload 64,8192
-just bench sweep --profile smoke --payload 64,8192 --flavor fabric-read,fabric-send,fabric-credit
+    --flavor tcp,rdma-read,rdma-send,rdma-read-fd --payload 64,8192
+just bench sweep --profile smoke --payload 64,8192 --flavor fabric-read,fabric-send
 ```
 
 The private libraries do not replace system packages. Deployment records

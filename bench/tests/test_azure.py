@@ -1,4 +1,5 @@
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, nullcontext, redirect_stderr
+import io
 import json
 from pathlib import Path
 import subprocess
@@ -164,7 +165,7 @@ class HostProbeTests(unittest.TestCase):
 
 
 class NicProbeTests(unittest.TestCase):
-    def handoff(self, default="eth0"):
+    def handoff(self, default="eth0", *, compact=False):
         stack = ExitStack()
         self.addCleanup(stack.close)
         lock = stack.enter_context(tempfile.TemporaryFile())
@@ -179,12 +180,54 @@ class NicProbeTests(unittest.TestCase):
             '[{"dev":"' + default + '"}]', '[{"dev":"eth1","prefsrc":"10.0.2.4"}]']))
         link = stack.enter_context(patch.object(dpdk_handoff, "link"))
         args = ["--bind", "10.0.2.4:50051", "--mac", "00:0d:3a:01:02:03", "--pci", device["pci"]]
-        return dpdk_handoff.handoff("10.0.1.4", "10.0.2.5", args), link
+        return dpdk_handoff.handoff("10.0.1.4", "10.0.2.5", args, compact), link
+
+    def test_dpdk_compacts_once_before_handoff_and_warns_below_threshold(self):
+        handoff, link = self.handoff(compact=True)
+        blocks = ("Node 0, zone DMA 0 0 0 0 0 0 0 0 0 0 2\n"
+                  "Node 0, zone DMA32 0 0 0 0 0 0 0 0 0 10 1\n"
+                  "Node 0, zone Normal 0 0 0 0 0 0 0 0 0 81 0\n")
+        with patch.object(dpdk_handoff, "BUDDYINFO") as info, patch.object(dpdk_handoff, "COMPACT_MEMORY") as trigger, \
+                patch.object(dpdk_handoff.os, "sysconf", return_value=4096), redirect_stderr(io.StringIO()) as log:
+            info.read_text.side_effect = [blocks, blocks.replace("10 1", "31 2")]
+            trigger.write_text.side_effect = lambda value: link.assert_not_called()
+            with handoff as channel:
+                self.assertEqual(channel, "test-guid")
+                trigger.write_text.assert_called_once_with("1\n")
+                self.assertIn("WARNING: still below 4", log.getvalue())
+                self.assertIn("'DMA32': 2", log.getvalue())
+        self.assertEqual(link.call_args_list[-2:], [call("eth1", "up"), call("ens1d1", "up")])
+
+    def test_dpdk_compaction_counts_split_blocks_and_skips_at_threshold(self):
+        with patch.object(dpdk_handoff, "BUDDYINFO") as info, patch.object(dpdk_handoff, "COMPACT_MEMORY") as trigger, \
+                patch.object(dpdk_handoff.os, "sysconf", return_value=4096), redirect_stderr(io.StringIO()) as log:
+            info.read_text.return_value = ("Node 0, zone DMA32 0 0 0 0 0 0 0 0 0 0 1 0\n"
+                                           "Node 0, zone Normal 0 0 0 0 0 0 0 0 0 0 0 1\n"
+                                           "Node 1, zone Normal 0 0 0 0 0 0 0 0 0 0 1 0\n")
+            dpdk_handoff.compact_if_low()
+            trigger.write_text.assert_not_called()
+            self.assertIn("skipped", log.getvalue())
+
+    def test_dpdk_compaction_errors_leave_nic_untouched(self):
+        handoff, link = self.handoff(compact=True)
+        with patch.object(dpdk_handoff, "BUDDYINFO") as info, patch.object(dpdk_handoff, "COMPACT_MEMORY") as trigger, \
+                patch.object(dpdk_handoff.os, "sysconf", return_value=4096):
+            info.read_text.return_value = "Node 0, zone Normal 0 0"
+            with self.assertRaisesRegex(ValueError, "buddyinfo"):
+                dpdk_handoff.compact_if_low()
+            trigger.write_text.assert_not_called()
+            info.read_text.return_value = "Node 0, zone Normal 0 0 0 0 0 0 0 0 0 5 0"
+            trigger.write_text.side_effect = PermissionError("compaction denied")
+            with self.assertRaisesRegex(PermissionError, "compaction denied"), handoff:
+                self.fail("started despite failed compaction")
+            link.assert_not_called()
 
     def test_mana_never_releases_the_default_route(self):
-        handoff, link = self.handoff(default="eth1")
-        with self.assertRaisesRegex(ValueError, "default-route"), handoff:
+        handoff, link = self.handoff(default="eth1", compact=True)
+        with patch.object(dpdk_handoff, "compact_if_low") as compact, \
+                self.assertRaisesRegex(ValueError, "default-route"), handoff:
             self.fail("started DPDK on the default route")
+        compact.assert_not_called()
         link.assert_not_called()
 
     def test_mana_restores_both_links_on_failed_server_start(self):
