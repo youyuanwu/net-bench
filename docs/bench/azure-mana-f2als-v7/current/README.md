@@ -2,7 +2,7 @@
 
 | Date (UTC) | Report | Samples |
 |---|---|---:|
-| 2026-12-29 | [Depth 32: rsocket versus read-ring](matched-depth32.md) | 96 echo and TLS gRPC trials across 16 flavors; DPDK startup failed before traffic |
+| 2026-12-29 | [Depth 32: rsocket versus read-ring](matched-depth32.md) | 108 completed trials across 18 flavors, including a [12-trial DPDK follow-up](matched-depth32.md#dpdk-follow-up) after a client reboot |
 | 2026-12-29 | [Matched echo and TLS gRPC across 23 flavors](matched-flavors.md) | 276 fresh trials; [RNRs and requester timeouts](matched-flavors.md#libfabric-credit-ring-counters) confined to libfabric credit-ring runs |
 | 2026-12-28 | [Conditional compaction before DPDK handoff](matched-echo.md#automated-compaction-follow-up) | Two separate two-queue startup checks; one compaction and three skips across both hosts |
 | 2026-12-28 | [Interrupted 23-flavor rerun](matched-echo.md#partial-rerun) | 11 depth-4 echo samples including `rsocket` and `rrsocket`; [DPDK subchannel allocation failed](matched-echo.md#dpdk-startup-failure) on attempt 12 |

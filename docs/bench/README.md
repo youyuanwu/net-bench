@@ -9,7 +9,7 @@ Their commands and defaults are not instructions for the standalone runner.
 
 | Date (UTC) | Environment | Case | Coverage |
 |---|---|---|---|
-| 2026-12-29 | [Azure MANA, Standard_F2als_v7](azure-mana-f2als-v7/current/README.md) | [Depth 32 after credit-ring removal](azure-mana-f2als-v7/current/matched-depth32.md) | 96 matched echo and TLS gRPC trials across 16 flavors; one DPDK startup failure |
+| 2026-12-29 | [Azure MANA, Standard_F2als_v7](azure-mana-f2als-v7/current/README.md) | [Depth 32 after credit-ring removal](azure-mana-f2als-v7/current/matched-depth32.md) | 108 completed echo and TLS gRPC trials across 18 flavors, including 12 DPDK trials after a client reboot |
 | 2026-12-29 | [Azure MANA, Standard_F2als_v7](azure-mana-f2als-v7/current/README.md) | [23-flavor matched scoreboard](azure-mana-f2als-v7/current/matched-flavors.md) | 276 fresh 64-byte echo and TLS gRPC trials at depths 4 and 32; throughput, p99, client CPU and RDMA counters |
 | 2026-12-28 | [Azure MANA, Standard_F2als_v7](azure-mana-f2als-v7/current/README.md) | [Interrupted 23-flavor rerun](azure-mana-f2als-v7/current/matched-echo.md#partial-rerun) | 11 depth-4 echo samples; DPDK client VMBus ring allocation failed before traffic on attempt 12 |
 | 2026-12-28 | [Azure MANA, Standard_F2als_v7](azure-mana-f2als-v7/current/README.md) | [Matched 64-byte echo](azure-mana-f2als-v7/current/matched-echo.md#completed-five-flavor-study) | 30 trials at depths 4 and 32 across TCP and native/libfabric SEND/RECV and read-ring |
