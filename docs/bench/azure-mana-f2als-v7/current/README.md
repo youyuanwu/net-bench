@@ -2,6 +2,7 @@
 
 | Date (UTC) | Report | Samples |
 |---|---|---:|
+| 2026-12-29 | [Matched echo and TLS gRPC across 23 flavors](matched-flavors.md) | 276 fresh trials; [RNRs and requester timeouts](matched-flavors.md#libfabric-credit-ring-counters) confined to libfabric credit-ring runs |
 | 2026-12-28 | [Conditional compaction before DPDK handoff](matched-echo.md#automated-compaction-follow-up) | Two separate two-queue startup checks; one compaction and three skips across both hosts |
 | 2026-12-28 | [Interrupted 23-flavor rerun](matched-echo.md#partial-rerun) | 11 depth-4 echo samples including `rsocket` and `rrsocket`; [DPDK subchannel allocation failed](matched-echo.md#dpdk-startup-failure) on attempt 12 |
 | 2026-12-28 | [Matched 64-byte echo at depths 4 and 32](matched-echo.md#completed-five-flavor-study) | 30 trials across TCP and native/libfabric SEND/RECV and read-ring; no RDMA RNRs or timeouts observed |

@@ -2,6 +2,9 @@
 
 2026-12-28 UTC | [Environment](README.md#test-environment) | [DPDK failure](#dpdk-startup-failure) | [Completed five-flavor study](#completed-five-flavor-study)
 
+For the subsequent complete comparison, see the [23-flavor scoreboard](matched-flavors.md).
+It uses 276 fresh trials, not the samples below.
+
 **The expanded run stopped on attempt 12 of 276.** Eleven flavors completed
 one depth-4 echo trial each. The DPDK client then failed during setup, before
 it could send a request. No depth-32 or TLS gRPC trials ran in this campaign.

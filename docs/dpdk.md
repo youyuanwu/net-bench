@@ -75,9 +75,11 @@ the [allocator dump and preflight limitations](bench/azure-mana-f2als-v7/current
 before arming. This is a spin count, not a time budget. After arming, workers
 recheck the queue before sleeping. A 10 ms safety timer covers missed wakes.
 `latency-busy` and the other default DPDK loads keep continuous polling.
-The [two-queue adaptive smoke](bench/azure-mana-f2als-v7/current/matched-echo.md#partial-rerun)
-completed, but both connections landed on the same server queue. MANA
-preflight requires DPDK 25.11.3 for adaptive polling even with one queue.
+In the [23-flavor study](bench/azure-mana-f2als-v7/current/matched-flavors.md#lifecycle-checks),
+all 24 two-queue DPDK trials used one connection per queue on both hosts.
+Placement is not guaranteed: in an [earlier adaptive trial](bench/azure-mana-f2als-v7/current/matched-echo.md#partial-rerun)
+both connections landed on the same server queue. MANA preflight requires
+DPDK 25.11.3 for adaptive polling even with one queue.
 On a direct port such as mlx5, the data port itself must provide RX interrupts.
 
 ### Conditional memory compaction

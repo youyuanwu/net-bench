@@ -5,11 +5,11 @@ combining backend, provider, polling and threading flags. The collector owns
 planning, execution and reports. The [Rust workspace](Cargo.toml) owns all
 four endpoint pairs.
 
-The [64-byte echo report](docs/bench/azure-mana-f2als-v7/current/matched-echo.md)
-separates a completed five-flavor comparison from the expanded rerun
-that stopped on a DPDK startup failure.
-See the [matched Azure scoreboard](docs/bench/azure-mana-f2als-v7/current/matched.md)
-for echo and TLS gRPC latency and worker scaling across six transport families.
+The [23-flavor Azure scoreboard](docs/bench/azure-mana-f2als-v7/current/matched-flavors.md)
+compares 64-byte echo and TLS gRPC at depths 4 and 32, including reference
+and Rust rsockets, kernel TCP, native RDMA, libfabric and DPDK.
+See the [earlier scaling study](docs/bench/azure-mana-f2als-v7/current/matched.md)
+for one vs two workers and larger payloads.
 See [benchmark results and methodology](docs/bench/README.md) for the
 historical Azure MANA and local RXE studies, how to read their tables,
 and what to record when publishing a new collection.
