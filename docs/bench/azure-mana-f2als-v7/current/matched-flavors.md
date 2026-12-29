@@ -257,7 +257,9 @@ All verbs flavors used the private CQ rearm backport. Only reference
 `rsocket` loaded the patched librdmacm. XDP was excluded because of the
 [kernel issue](README.md#af_xdp-kernel-warning).
 
-The following commands reproduce the grids on prepared hosts. Use
+The following commands reproduce the grids on prepared hosts using
+controller `4d1ac19` and its pinned submodules. Five credit-ring flavors
+were subsequently retired; current controllers can still replay these archives. Use
 `--dry-run` for an offline preview. Echo diagnostics were off across all
 flavors to match the older installed DPDK pair; achieved per-connection
 depth and reply gaps were not measured. `--dpdk-compact` can trigger
@@ -280,7 +282,7 @@ Rather than run the sweeps sequentially, the controller interleaved
 their trials in three rounds. Blocks A/B/C/D were echo 4, gRPC 32,
 echo 32 and gRPC 4, respectively. Round orders were ABCD, CDAB and DCBA.
 For each block in A/B/C/D order, Python `Random(20261228)` shuffled a
-fresh copy of the [registered flavors](../../../../bench/grid.py) in
+fresh copy of the registered flavors from `bench/grid.py` at `4d1ac19` in
 declaration order, excluding XDP, using the same generator across blocks.
 Each block's order rotated left by 8 positions per subsequent round.
 

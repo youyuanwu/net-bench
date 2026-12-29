@@ -18,7 +18,7 @@ pub struct EndpointArgs {
     /// V3: shared-fd (default), fd or busy-poll. Rsocket: blocking (default) or busy-poll.
     #[arg(long, value_enum, default_value_if("transport", "rsocket", "blocking"))]
     pub completion_mode: Option<PollMode>,
-    #[arg(long, default_value = "send-recv", value_parser = ["tcp", "send-recv", "read-ring", "credit-ring", "rrsocket", "rsocket"])]
+    #[arg(long, default_value = "send-recv", value_parser = ["tcp", "send-recv", "read-ring", "rrsocket", "rsocket"])]
     pub transport: String,
     #[arg(long, default_value_t = 2)]
     pub connections: usize,
@@ -29,7 +29,7 @@ pub struct EndpointArgs {
     pub payload: usize,
     #[arg(long, default_value_t = DEFAULT_RING_MAX_MESSAGE_SIZE)]
     ring_max_msg: usize,
-    /// Read-ring pipeline (43) or credit-ring window (32).
+    /// Read-ring pipeline (43).
     #[arg(long, default_value_t = 0)]
     ring_queue_depth: usize,
     /// Require the native ring capacity expected by the controller.
@@ -77,8 +77,7 @@ impl EndpointArgs {
         } else if self.rrsocket_send_depth.is_some() || self.rrsocket_recv_window.is_some() {
             return Err("rrsocket queue settings require --transport rrsocket".into());
         } else if let Some(capacity) = self.ring_capacity
-            && (!matches!(self.transport.as_str(), "read-ring" | "credit-ring")
-                || capacity != DEFAULT_RING_CAPACITY)
+            && (self.transport != "read-ring" || capacity != DEFAULT_RING_CAPACITY)
         {
             return Err(format!(
                 "--ring-capacity requires a {DEFAULT_RING_CAPACITY}-byte native ring"

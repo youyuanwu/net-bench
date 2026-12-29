@@ -31,7 +31,7 @@ pub struct Options {
     pub mode: String,
     #[arg(long, default_value = "build/certs/cert.pem")]
     pub cert: std::path::PathBuf,
-    #[arg(long, default_value = "read-ring", value_parser = ["send-recv", "read-ring", "credit-ring"])]
+    #[arg(long, default_value = "read-ring", value_parser = ["send-recv", "read-ring"])]
     pub transport: String,
     #[arg(long, value_enum, default_value = "fd")]
     pub completion_mode: PollMode,
@@ -86,21 +86,14 @@ impl Options {
         }) {
             return Err("unsupported libfabric read-ring notification window".into());
         }
-        let limits = match self.transport.as_str() {
-            "read-ring" => Some((4096, 43)),
-            "credit-ring" => Some((65536, 8)),
-            _ => None,
-        };
         if self
             .ring_max_msg
-            .is_some_and(|n| Some(n) != limits.map(|l| l.0))
+            .is_some_and(|n| self.transport != "read-ring" || n != 4096)
             || self
                 .ring_queue_depth
-                .is_some_and(|n| Some(n) != limits.map(|l| l.1))
+                .is_some_and(|n| self.transport != "read-ring" || n != 43)
         {
-            return Err(
-                "unsupported ring limits: read-ring uses 4096/43, credit-ring uses 65536/8".into(),
-            );
+            return Err("unsupported ring limits: read-ring uses 4096/43".into());
         }
         Ok(())
     }
@@ -146,8 +139,6 @@ impl Options {
             ("read-ring", false) => fabric.connect_read_ring(SETUP)?,
             ("send-recv", true) => fabric.connect_stream_fd(SETUP, self.send_recv_config()?)?,
             ("send-recv", false) => fabric.connect_stream(SETUP, self.send_recv_config()?)?,
-            ("credit-ring", true) => fabric.connect_fd(SETUP)?.into_shared_credit_ring()?,
-            ("credit-ring", false) => fabric.connect(SETUP)?.into_shared_credit_ring()?,
             _ => return Err("unsupported libfabric stream".into()),
         };
         Ok(self.start(connection, tasks))
@@ -159,8 +150,6 @@ impl Options {
             ("read-ring", false) => listener.accept_read_ring(SETUP)?,
             ("send-recv", true) => listener.accept_stream_fd(SETUP, self.send_recv_config()?)?,
             ("send-recv", false) => listener.accept_stream(SETUP, self.send_recv_config()?)?,
-            ("credit-ring", true) => listener.accept_fd(SETUP)?.into_shared_credit_ring()?,
-            ("credit-ring", false) => listener.accept(SETUP)?.into_shared_credit_ring()?,
             _ => return Err("unsupported libfabric stream".into()),
         };
         Ok(self.start(connection, tasks))

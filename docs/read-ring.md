@@ -23,7 +23,7 @@ Those earlier prototype studies are separate from the integrated comparison.
 
 This design covers native RDMA and libfabric read rings. It changes both
 wire formats, not the stream I/O API. The two transports remain separate
-protocols. No changes to credit rings, SEND/RECV, rsocket or rrsocket are
+protocols. No changes to SEND/RECV, rsocket or rrsocket are
 required.
 
 ## Decision
@@ -130,9 +130,6 @@ Three independently published, aligned, native-endian `u32` words:
 Normal feedback is one **8-byte READ at offset 0** into a reusable
 registered sample. READY is a separate **4-byte READ at offset 8** after
 the FIN barrier. Never interpret a repost count of `u32::MAX` as READY.
-Native credit-ring still uses an 8-byte region and READY at offset 4;
-parameterize the shared shutdown helper by protocol rather than changing
-the offset globally.
 
 ### Publication assumptions
 
@@ -283,7 +280,7 @@ reading, independent notification replenishment cannot guarantee progress.
 | Layer | Change |
 |---|---|
 | [Native wire](../rdma-io/rdma-io/src/v3/stream/ring/wire.rs) and [stream](../rdma-io/rdma-io/src/v3/stream/read.rs) | Encode/decode the advertised window, use three registered words and an 8-byte sample. Keep `send_pipeline` local; `recv_pipeline` provides `W_local`. Pass the decoded `W_peer` to the sender. |
-| [Native sender](../rdma-io/rdma-io/src/v3/stream/ring/read.rs), [byte ledger](../rdma-io/rdma-io/src/v3/stream/ring/ledger.rs) and [notification driver](../rdma-io/rdma-io/src/v3/stream/ring_io/receive.rs) | Separate notification debt from span count. Publish successful reposts independently of `ReceiveRing::credits()`, which counts released records. Select the correct READY word for each ring. |
+| [Native sender](../rdma-io/rdma-io/src/v3/stream/ring/read.rs), [byte ledger](../rdma-io/rdma-io/src/v3/stream/ring/ledger.rs) and [notification driver](../rdma-io/rdma-io/src/v3/stream/ring_io/receive.rs) | Separate notification debt from span count. Publish successful reposts independently of the consumed byte head. |
 | [Libfabric wire](../libfabric-io/libfabric-io/src/stream/read/wire.rs), [window](../libfabric-io/libfabric-io/src/stream/read/window.rs), [receiver](../libfabric-io/libfabric-io/src/stream/read/receive.rs) and [control memory](../libfabric-io/libfabric-io/src/rma.rs) | Update token, grant checks, sample slot and READY. Count successful slot reposts in the notification loop, not in `release()`. Keep the byte ledger for validating whole-prefix head advances. |
 | [Libfabric endpoint](../libfabric-io/libfabric-io/src/endpoint.rs) and [completion state](../libfabric-io/libfabric-io/src/completion.rs) | For larger windows request sufficient CQ capacity before opening active and passive endpoints. Validate the stream's asynchronous depth against the actual endpoint. Do not raise unrelated transports' defaults. |
 | [Controller](../bench/backends/verbs.py) and [archive](../bench/model.py) | Keep send pipeline, advertised receive window and application depth distinct. Record protocol version, both effective windows, queue reservations and binary hashes. Verify endpoint configuration against the plan. Preserve old archives without inventing new fields. |
@@ -323,7 +320,7 @@ points before launch; never silently reduce the advertised value.
    writes must progress while bytes remain. Withhold receiver progress
    instead: the sender must stop before using FIN's slot. Exercise full
    duplex, partial reads, abandoned readers, failure during refresh,
-   shutdown with exhausted notifications and credit-ring compatibility.
+   shutdown with exhausted notifications.
    Run native RXE and libfabric verbs tests, including FD and busy polling.
 3. **Stage 1: isolate the counter.** Hold `S = W_local = 43`, stock CQs,
    ring capacities and WRITE limits fixed. Compare against fresh original
