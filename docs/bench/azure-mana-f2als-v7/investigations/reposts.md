@@ -1,6 +1,6 @@
 # Independent read-ring repost counters on Azure MANA
 
-2026-12-27 UTC | [Design](../../../read-ring.md) | [Previous guards](matched.md#sender-guard-experiment) | [Environment](README.md#test-environment)
+2026-12-27 UTC | [Design](../../../read-ring.md) | [Previous guards](../archive/2026-12-29/matched.md#sender-guard-experiment) | [Environment](../archive/2026-12-29/README.md#test-environment)
 
 **Keep this experimental.** Returning notification slots independently of
 payload bytes avoided observed workload receiver-not-ready (RNR) events.
@@ -39,7 +39,7 @@ These are not peak rates or evidence of a consistent speedup.
 
 ## Discovery
 
-The [head-only guard](matched.md#sender-guard-experiment) refreshed on
+The [head-only guard](../archive/2026-12-29/matched.md#sender-guard-experiment) refreshed on
 record pressure, not at half the window. The counter instead charged each
 successful data or padding WRITE until the receiver reposted its slot.
 One eight-byte READ sampled the byte head and cumulative repost count
@@ -125,9 +125,9 @@ probes instead reported byte pressure and no notification blocking.
 
 ## Reproduction and provenance
 
-Same [two-core UK South Azure pair](README.md#test-environment), primary
+Same [two-core UK South Azure pair](../archive/2026-12-29/README.md#test-environment), primary
 MANA RoCEv2 port, Ubuntu 26.04.1, kernel `7.0.0-1024-azure`, libfabric
-2.1.0 verbs and [private MANA provider](README.md#measured-software).
+2.1.0 verbs and [private MANA provider](../archive/2026-12-29/README.md#measured-software).
 Isolated builds used net-bench `d1c352e`, rdma-io `d18d659` and
 libfabric-io `7f0f79c`. The transport patches implement native tag 8
 and `LFR2`; set `REPOST_WINDOW` on **both** prototype endpoints. Native
@@ -149,7 +149,7 @@ The runner rotated discovery order and alternated confirmation pairs.
 It verified staged hashes and used `warn` logging. Discovery client gap
 probes were common to all arms; only counter builds collected internal
 feedback timing. The eight original and head-only discovery executables
-matched the [previous control and pressure hashes](matched.md#sender-guard-experiment).
+matched the [previous control and pressure hashes](../archive/2026-12-29/matched.md#sender-guard-experiment).
 
 <details>
 <summary>Additional SHA-256 digests</summary>
@@ -186,7 +186,7 @@ selected notification windows as above. After an accepted write the sender
 requests feedback if the number of remaining notification slots is at or
 below the threshold and no READ is outstanding. It can still use the
 remaining slots. This changes neither the hard limit nor the release rules.
-Unlike the [earlier half-window guard](matched.md#sender-guard-experiment),
+Unlike the [earlier half-window guard](../archive/2026-12-29/matched.md#sender-guard-experiment),
 the threshold tracks successful receive replacements, not unread records.
 
 ### Threshold selection

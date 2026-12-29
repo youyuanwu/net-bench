@@ -1,6 +1,6 @@
 # Native rrsocket vs librdmacm rsocket on Azure MANA
 
-2026-12-27 UTC | [Test environment](README.md#test-environment) | [FIFO experiment](#fifo-send-storage) | [Shutdown checks](#shutdown-and-interoperability) | [Reproduction](#reproduction)
+2026-12-27 UTC | [Test environment](../archive/2026-12-29/README.md#test-environment) | [FIFO experiment](#fifo-send-storage) | [Shutdown checks](#shutdown-and-interoperability) | [Reproduction](#reproduction)
 
 **At two connections, native Rust `rrsocket` led on 64-byte throughput with
 two workers, but used more client CPU per operation at every busy-poll
@@ -56,7 +56,7 @@ implementations default to 128 KiB of send and receive storage per connection.
 Native rrsocket reserves 384 sends (four for controls) and 388 receives
 (384 DATA credits plus four control slots). The shared busy-poll CQs hold
 1,024 entries per direction, so a third native connection would not fit.
-The reference can run larger cohorts; its [peak results](peak-throughput.md)
+The reference can run larger cohorts; its [peak results](../archive/2026-12-29/peak-throughput.md)
 answer a different question.
 
 Rate change is relative to rsocket, computed before rounding. CPU is client
@@ -161,8 +161,8 @@ replace the installed endpoints.
 ## Reproduction
 
 The SSH runs used temporarily staged release binaries on the
-[Azure VM pair](README.md#test-environment) with Ubuntu rdma-core
-`61.0-2ubuntu3` and the [private libraries](README.md#measured-software).
+[Azure VM pair](../archive/2026-12-29/README.md#test-environment) with Ubuntu rdma-core
+`61.0-2ubuntu3` and the [private libraries](../archive/2026-12-29/README.md#measured-software).
 The following sweeps describe the 72 timing samples on hosts prepared
 with matching binaries. They reproduce the loads, not the custom interleaving
 or replacement of failed attempts. Add `--dry-run` to preview offline.

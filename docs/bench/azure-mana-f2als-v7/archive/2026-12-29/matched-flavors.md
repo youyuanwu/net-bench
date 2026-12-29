@@ -197,7 +197,7 @@ turns. Each trial uses the same flavor at both ends.
 There were 138 echo and 138 TLS gRPC trials: **39,374,189 echoes and
 30,819,865 RPCs**, zero client request errors. All 276 had successful
 endpoint exits and server readiness and shutdown events. No measurements
-from the [interrupted study or its follow-ups](matched-echo.md) were
+from the [interrupted study or its follow-ups](../../investigations/matched-echo.md) were
 included. Offline replay of all three archives reproduced all six CSV
 and Markdown files byte for byte.
 
@@ -263,7 +263,7 @@ were subsequently retired; current controllers can still replay these archives. 
 `--dry-run` for an offline preview. Echo diagnostics were off across all
 flavors to match the older installed DPDK pair; achieved per-connection
 depth and reply gaps were not measured. `--dpdk-compact` can trigger
-host-wide [memory compaction](../../../dpdk.md#conditional-memory-compaction).
+host-wide [memory compaction](../../../../dpdk.md#conditional-memory-compaction).
 
 ```sh
 verbs=rsocket,rsocket-busy,rdma-read,rdma-read-fd,rdma-read-busy,rdma-send,rdma-send-fd,rdma-send-busy,rdma-credit,rdma-credit-fd,rdma-credit-busy,rrsocket,rrsocket-fd,rrsocket-busy,fabric-read,fabric-read-busy,fabric-send,fabric-send-busy,fabric-credit,fabric-credit-busy
@@ -291,7 +291,7 @@ Each block's order rotated left by 8 positions per subsequent round.
 
 Controller `4d1ac19`, native RDMA `6473a70`, libfabric-io `cedfc20`,
 dpdk-net `6c8cfe0`. The temporary unprivileged TCP/verbs release binaries
-matched the [five-flavor study](matched-echo.md#completed-five-flavor-study).
+matched the [five-flavor study](../../investigations/matched-echo.md#completed-five-flavor-study).
 The installed DPDK 25.11.3 pair matched the [gRPC efficiency deployment](README.md#measured-software);
 the root-owned supervisor and DPDK handoff helper matched `a37e52c`.
 

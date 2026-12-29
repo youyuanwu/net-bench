@@ -1,23 +1,23 @@
 # Read-ring flow control: independent notification and byte windows
 
 **Status: implemented locally; the shallow native result varied across runs.**
-The [72-run integrated MANA comparison](bench/azure-mana-f2als-v7/current/read-ring-scaling.md#integrated-read-ring-comparison)
+The [72-run integrated MANA comparison](bench/azure-mana-f2als-v7/investigations/read-ring-scaling.md#integrated-read-ring-comparison)
 recorded no RNRs, requester timeouts or 100 ms stalls on the new protocols.
 Eleven of 12 loads met the throughput target. Native 64 B echo at depth
 32 retained 89.6% of control throughput in that campaign. A separate
-[balanced repeat](bench/azure-mana-f2als-v7/current/read-ring-scaling.md#native-depth-32-balanced-repeat)
+[balanced repeat](bench/azure-mana-f2als-v7/investigations/read-ring-scaling.md#native-depth-32-balanced-repeat)
 with identical timing binaries reached 112.7% across eight pairs. The
 loss did not reproduce; the measurements do not establish a stable gain.
 
 Tag 8 and `LFR2` replace tag 6 and `LFR1` respectively. Rebuild both
-peers before use. The [first Azure prototype](bench/azure-mana-f2als-v7/current/reposts.md)
-missed the throughput target at shallow depth. [Early feedback](bench/azure-mana-f2als-v7/current/reposts.md#early-feedback-experiment)
+peers before use. The [first Azure prototype](bench/azure-mana-f2als-v7/investigations/reposts.md)
+missed the throughput target at shallow depth. [Early feedback](bench/azure-mana-f2als-v7/investigations/reposts.md#early-feedback-experiment)
 reached at least 95% of original throughput at all six confirmed echo
-loads. The [connection scaling and TLS gRPC study](bench/azure-mana-f2als-v7/current/read-ring-scaling.md)
+loads. The [connection scaling and TLS gRPC study](bench/azure-mana-f2als-v7/investigations/read-ring-scaling.md)
 met the rate target on completed pairs but stopped after two native
-setup failures. A [libfabric gRPC follow-up](bench/azure-mana-f2als-v7/current/read-ring-scaling.md#libfabric-grpc-release-experiment)
+setup failures. A [libfabric gRPC follow-up](bench/azure-mana-f2als-v7/investigations/read-ring-scaling.md#libfabric-grpc-release-experiment)
 isolated long final RPCs to concurrent teardown. [Preposting the setup
-receive on both endpoints](bench/azure-mana-f2als-v7/current/read-ring-scaling.md#libfabric-token-preposting)
+receive on both endpoints](bench/azure-mana-f2als-v7/investigations/read-ring-scaling.md#libfabric-token-preposting)
 eliminated observed setup RNRs in a small, stopped experiment.
 Those earlier prototype studies are separate from the integrated comparison.
 
@@ -51,11 +51,11 @@ It still needs driver progress, and unread bytes still exert backpressure.
 
 With 44 posted receives, the original sender could recycle locally
 completed WRITEs before the peer replenished its queue. At 64 B/depth
-256, [increasing the receive count to 258](bench/azure-mana-f2als-v7/current/matched.md#read-ring-stall-investigation)
+256, [increasing the receive count to 258](bench/azure-mana-f2als-v7/archive/2026-12-29/matched.md#read-ring-stall-investigation)
 eliminated the observed long gaps, but did not bound notification use for
 arbitrary streams. It also reduced native busy-poll connection capacity.
 
-The [experimental sender guards](bench/azure-mana-f2als-v7/current/matched.md#sender-guard-experiment)
+The [experimental sender guards](bench/azure-mana-f2als-v7/archive/2026-12-29/matched.md#sender-guard-experiment)
 charged every record until the sampled **byte head** passed it. Both
 prevented long gaps in the test, but reduced 64-byte throughput by
 25-57%, even at depth 32. Refreshing at half the window did not reliably
@@ -324,7 +324,7 @@ points before launch; never silently reduce the advertised value.
    Run native RXE and libfabric verbs tests, including FD and busy polling.
 3. **Stage 1: isolate the counter.** Hold `S = W_local = 43`, stock CQs,
    ring capacities and WRITE limits fixed. Compare against fresh original
-   and head-only guard controls. Use the [matched echo grid](bench/azure-mana-f2als-v7/current/matched.md#sender-guard-experiment):
+   and head-only guard controls. Use the [matched echo grid](bench/azure-mana-f2als-v7/archive/2026-12-29/matched.md#sender-guard-experiment):
    two connections, two workers, 64 B at depths 32 and 256 and 64 KiB at
    depth four. Separate setup, warmup, measurement and drain. Record
    stalls per connection through drain, phase-specific RNRs and timeouts,

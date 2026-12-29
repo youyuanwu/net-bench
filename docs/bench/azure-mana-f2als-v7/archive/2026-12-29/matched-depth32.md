@@ -74,7 +74,7 @@ archives' CSV and Markdown reports byte for byte.
 
 Attempt 7 (`dpdk-adaptive` echo) failed before traffic. The client kernel
 could not allocate a contiguous 4 MiB VMBus ring for the second queue.
-The [conditional compaction check](../../../dpdk.md#conditional-memory-compaction)
+The [conditional compaction check](../../../../dpdk.md#conditional-memory-compaction)
 had skipped compaction: it counted nine DMA32 blocks and zero Normal.
 At failure all six remaining DMA32 blocks were CMA-only. The server saw
 no VF traffic. Both NICs and aggregate resource counts returned to baseline.

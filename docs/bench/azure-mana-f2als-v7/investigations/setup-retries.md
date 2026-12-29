@@ -1,6 +1,6 @@
 # Azure MANA: setup retry exhaustion after RDMA-CM source-port reuse
 
-2026-12-27 UTC | [Scaling study](read-ring-scaling.md#failures-and-tail-latency) | [Environment](README.md#test-environment)
+2026-12-27 UTC | [Scaling study](read-ring-scaling.md#failures-and-tail-latency) | [Environment](../archive/2026-12-29/README.md#test-environment)
 
 **Open.** On the tested Azure MANA pair, three native read-ring
 connections reached `ESTABLISHED` but failed on the first 32-byte setup
@@ -46,7 +46,7 @@ the fault in the RNIC, firmware or network.
    `hw_counters/requester_retries_exceeded` and `hw_counters/total_fatal_error`.
    These are port totals, not per-QP events. None of the three failures
    increased requester or responder RNR counters. They occurred before
-   TLS, gRPC or ring payload traffic, unlike [notification exhaustion](matched.md#read-ring-stall-investigation).
+   TLS, gRPC or ring payload traffic, unlike [notification exhaustion](../archive/2026-12-29/matched.md#read-ring-stall-investigation).
 
 ### Mitigation status
 
@@ -426,7 +426,7 @@ Provider-side evidence is still needed to locate the loss of progress.
 Original tag-6 ring, 128 KiB per direction, 4 KiB WRITE limit, pipeline
 43 and 44 notification receives plus the token. Isolated diagnostic
 builds used net-bench `d1c352e` and rdma-io `d18d659`, Ubuntu rdma-core
-`61.0-2ubuntu3`, system librdmacm and the [private CQ rearm provider](README.md#measured-software).
+`61.0-2ubuntu3`, system librdmacm and the [private CQ rearm provider](../archive/2026-12-29/README.md#measured-software).
 The diagnostic did not alter wire messages, retry parameters or queue
 sizes. The following previews the planned load, not the tracing or stop
 condition:

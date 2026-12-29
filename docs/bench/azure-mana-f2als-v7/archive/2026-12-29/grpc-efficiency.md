@@ -109,7 +109,7 @@ outstanding RPCs. Only replies completed during measurement counted.
 
 Client cores are process CPU seconds divided by five seconds, including
 rsocket's blocking polling thread. CPU us/RPC divides process CPU time by
-completed RPCs. The [matched-rate rule](../../../../README.md#fixed-rates-and-loaded-latency)
+completed RPCs. The [matched-rate rule](../../../../../README.md#fixed-rates-and-loaded-latency)
 requires median throughput within 95-105% of target and at least one
 in-range repeat. Only in-range repeats contribute to matched CPU medians.
 All three qualified for each row.

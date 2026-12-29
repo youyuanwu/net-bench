@@ -1,6 +1,6 @@
 # Rsocket and native RDMA rings on Azure MANA
 
-2026-12-26 to 27 UTC | [Test environment](README.md#test-environment) | [Read rings](#rsocket-versus-native-read-rings) | [Pipelines](#send-depth-and-receive-coverage) | [Credit rings](#two-region-credit-ring) | [rrsocket](#rrsocket-busy-polling) | [Open questions](#open-questions)
+2026-12-26 to 27 UTC | [Test environment](../archive/2026-12-29/README.md#test-environment) | [Read rings](#rsocket-versus-native-read-rings) | [Pipelines](#send-depth-and-receive-coverage) | [Credit rings](#two-region-credit-ring) | [rrsocket](#rrsocket-busy-polling) | [Open questions](#open-questions)
 
 ## Consistent findings
 
@@ -443,7 +443,7 @@ echoes without reported errors. Neither probe was retained.
 
 ## Method and source identity
 
-The [environment record](README.md#test-environment) describes the two
+The [environment record](../archive/2026-12-29/README.md#test-environment) describes the two
 `Standard_F2als_v7` hosts, primary MANA RoCEv2 port and private provider
 backport. Only rsocket used the patched librdmacm. These are not stock
 rdma-core results. No TCP reference or XDP run is included.

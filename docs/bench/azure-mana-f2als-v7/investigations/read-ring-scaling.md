@@ -1,6 +1,6 @@
 # Read-ring connection scaling and TLS gRPC on Azure MANA
 
-2026-12-27 UTC | [Design](../../../read-ring.md) | [Early feedback](reposts.md#early-feedback-experiment) | [Environment](README.md#test-environment)
+2026-12-27 UTC | [Design](../../../read-ring.md) | [Early feedback](reposts.md#early-feedback-experiment) | [Environment](../archive/2026-12-29/README.md#test-environment)
 
 **2026-12-28 update:** In the [integrated comparison](#integrated-read-ring-comparison),
 both new protocols avoided the observed stalls, but native 64 B echo at
@@ -100,7 +100,7 @@ and fatal errors each rose by one. Neither interval recorded an RNR.
 - Sixteen dedicated-FD connections, original: the third attempt failed.
   The campaign stopped without another retry.
 
-The same status occurred [before the prototype](grpc-peak-bandwidth.md).
+The same status occurred [before the prototype](../archive/2026-12-29/grpc-peak-bandwidth.md).
 These logs do not identify the failed work request or prove a shared root
 cause. A subsequent [instrumented setup failure](setup-retries.md)
 identified the server's first token SEND, before ring traffic began.
@@ -374,7 +374,7 @@ client and 12 server requester timeouts including setup and shutdown;
 the original recorded none. No new kernel warnings or residual resources
 were observed. Staging was removed and installed hashes were unchanged.
 
-Same [UK South Azure VM pair](README.md#test-environment) and
+Same [UK South Azure VM pair](../archive/2026-12-29/README.md#test-environment) and
 [software revisions](reposts.md#reproduction-and-provenance). All eight
 executables matched the earlier confirmation hashes: `cleanctrl` in
 [the original study](reposts.md#reproduction-and-provenance) and
@@ -413,7 +413,7 @@ of the stopped prototype series.
 ### Matched loads
 
 Each row is three adjacent control/new pairs on the same
-[Azure MANA hosts](README.md#test-environment). One second of warmup,
+[Azure MANA hosts](../archive/2026-12-29/README.md#test-environment). One second of warmup,
 three measured seconds, unpaced. Echo used two workers, two connections
 and busy polling. TLS unary gRPC used one worker and seven connections
 with busy polling, or two workers and 16 connections with dedicated FD.

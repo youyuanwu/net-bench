@@ -14,7 +14,7 @@ These are **matched loads, not peaks**. Two connections fit the default
 1,024 total). Other transports can use many more connections. In particular,
 do not compare these rates directly to the [independent peak searches](README.md).
 This study used the final native gRPC drain and deadline fixes, unlike the
-[earlier matched timings](rrsocket.md).
+[earlier matched timings](../../investigations/rrsocket.md).
 
 ## Latency
 
@@ -193,8 +193,8 @@ separate experiment, not a change to the scoreboard or transport defaults.
 ### Why the send pipeline does not protect the receiver
 
 Each WRITE with immediate data consumes a posted receive on the peer.
-The [native sender](../../../../rdma-io/rdma-io/src/v3/stream/ring/read.rs)
-and [libfabric sender](../../../../libfabric-io/libfabric-io/src/stream/read/sender.rs)
+The [native sender](../../../../../rdma-io/rdma-io/src/v3/stream/ring/read.rs)
+and [libfabric sender](../../../../../libfabric-io/libfabric-io/src/stream/read/sender.rs)
 limit locally outstanding operations and check available **bytes** using
 a remote head READ. Neither limits the count of records sent since the last
 known peer head to the peer's posted receive count.
@@ -205,7 +205,7 @@ the peer replenishes its 44 receives, only three receives remain. A fourth
 new WRITE can hit receiver-not-ready (RNR) even though the 45 records use
 just 2,880 bytes. An unchanged head sample does not prevent that WRITE.
 Local completion does not imply remote software has processed the
-notification. The [earlier pipeline study](ring-posting.md#send-depth-and-receive-coverage)
+notification. The [earlier pipeline study](../../investigations/ring-posting.md#send-depth-and-receive-coverage)
 found the same distinction between send depth and receive coverage.
 
 ### Paired test
@@ -226,7 +226,7 @@ latency column uses only the normal measurement window.
 | Libfabric | 44 | 8/8 | 18 | 626-1,019 | 1/8 | 843,775 | 249,388 |
 | Libfabric | 258 | 0/8 | 0 | - | 0/8 | 5,179 | 253,243 |
 
-The [echo client](../../../../crates/bench-common/src/echo.rs) records
+The [echo client](../../../../../crates/bench-common/src/echo.rs) records
 an unpaced request only if its first byte was accepted after warmup and
 its reply completed before cutoff. Sixteen of 18 libfabric gaps began
 in the first 100 ms. Two native gaps ended after cutoff. Even when a
