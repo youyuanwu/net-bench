@@ -1,3 +1,5 @@
+//! DPDK device setup, queue configuration and TCP serving for the benchmark endpoints.
+
 use bench_common::queue::Server;
 use dpdk_net::api::rte::eal::{Eal, EalBuilder};
 use dpdk_net::api::rte::eth::{EthDev, format_mac_addr, iter_all_ports, iter_ports};

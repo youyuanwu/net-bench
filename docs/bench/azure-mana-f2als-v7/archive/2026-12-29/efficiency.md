@@ -97,7 +97,7 @@ used blocking polling. DPDK used one queue and armed MANA VF interrupts
 after eight idle turns. AF_XDP was intentionally omitted due to the
 [kernel warning](README.md#af_xdp-kernel-warning).
 
-The [matched-rate rule](../../../../../README.md#fixed-rates-and-loaded-latency)
+The [matched-rate rule](../../../../usage.md#fixed-rates-and-loaded-latency)
 requires median throughput within 95-105% of target and at least one
 in-range repeat. Only in-range repeats contribute to matched CPU medians.
 Here all three repeats qualified for every row.

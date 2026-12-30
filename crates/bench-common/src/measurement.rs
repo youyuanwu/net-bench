@@ -76,7 +76,11 @@ impl Measurement {
             },
             errors,
             cpu_seconds,
-            cpu_us_per_op: (total_requests > 0).then(|| cpu_seconds / total_requests as f64 * 1e6),
+            cpu_us_per_op: if total_requests > 0 {
+                Some(cpu_seconds / total_requests as f64 * 1e6)
+            } else {
+                None
+            },
             peak_rss_kb,
             echo_diagnostics,
         }

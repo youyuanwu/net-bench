@@ -117,7 +117,7 @@ read-ring retained 128 KiB and 4 KiB WRITEs. SEND/RECV used 64 KiB slots:
 at depth `d`, `d + 1` sends and `max(2*d, 8)` receives plus three client
 or two server control slots. DPDK used one queue per worker.
 
-The [peak controller](../../../../README.md#peak-discovery) probed one
+The [peak controller](../../../usage.md#peak-discovery) probed one
 and two workers per endpoint with unpaced traffic. Discovery and refinement
 used 1 s warmup and 1 s measurement. Refinement tested adjacent integer
 midpoints on one axis at a time at the fastest probe's worker count.

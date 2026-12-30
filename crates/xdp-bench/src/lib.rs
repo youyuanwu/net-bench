@@ -1,3 +1,5 @@
+//! AF_XDP worker setup, TCP options, connection draining and queue statistics for benchmarks.
+
 use anyhow::{Context, Result, ensure};
 use nix::sched::{CpuSet, sched_getaffinity, sched_setaffinity};
 use nix::unistd::Pid;

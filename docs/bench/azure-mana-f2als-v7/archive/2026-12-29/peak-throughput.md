@@ -71,7 +71,7 @@ search, including the first, shallower native busy search.
 
 ## Reproduction
 
-The [peak controller](../../../../../README.md#peak-discovery) ran unpaced
+The [peak controller](../../../../usage.md#peak-discovery) ran unpaced
 echo without TLS, with the same flavor on both hosts. Discovery measured
 each eligible load once (1 s warmup, 1 s measured). Refinement tried
 adjacent midpoints on one axis at a time at the fastest worker count.

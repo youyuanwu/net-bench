@@ -91,7 +91,7 @@ memory available for [VMBus channel rings](peak-throughput.md#nic-failures-and-r
 
 **These are not stock rdma-core results.** Both VMs had Ubuntu rdma-core,
 ibverbs-providers, libibverbs and librdmacm `61.0-2ubuntu3`. All three RDMA
-paths used the [private MANA CQ rearm backport](../../../../../README.md#azure-mana-smoke-checks)
+paths used the [private MANA CQ rearm backport](../../../../deployment.md#azure-mana-smoke-checks)
 (`2e9811b6`). Only rsocket also used the [patched librdmacm](../../../../../infra/mana_rsocket.patch)
 with inline data disabled and the address and key initialized for empty
 control writes.
@@ -195,7 +195,7 @@ The client established the connections before warmup. Each reply contained
 the request name prefixed by `Hello `. DPDK ran Hyper HTTP/2 on each
 socket's owning queue; the other clients used Tonic channels.
 
-The [peak controller](../../../../../README.md#peak-discovery) measured each
+The [peak controller](../../../../usage.md#peak-discovery) measured each
 eligible load once (1 s warmup, 1 s measured). At the fastest probe's
 worker count it tried adjacent integer midpoints, varying connections or
 depth separately. The two fastest distinct probes advanced to three fresh

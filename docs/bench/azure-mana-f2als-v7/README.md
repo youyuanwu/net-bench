@@ -38,7 +38,7 @@ These are device limits, not the queue sizes requested by each flavor.
 | Scatter/gather entries | 15 |
 
 The December hosts used rdma-core `61.0-2ubuntu3` and libfabric 2.1.0.
-All verbs paths used the [MANA CQ rearm backport](../../../README.md#azure-mana-smoke-checks)
+All verbs paths used the [MANA CQ rearm backport](../../deployment.md#azure-mana-smoke-checks)
 (`2e9811b6`). Only reference `rsocket` used the
 [patched librdmacm](../../../infra/mana_rsocket.patch), not Rust `rrsocket`.
 Record provider hashes and queue settings for each campaign. For connection
@@ -46,7 +46,7 @@ setup failures, see the [CM port reuse investigation](investigations/setup-retri
 
 ## DPDK prerequisites
 
-Follow [Azure DPDK host preparation](../../../README.md#azure-dpdk-host-preparation)
+Follow [Azure DPDK host preparation](../../deployment.md#azure-dpdk-host-preparation)
 and verify both data routes, VFs and queue counts. The two-worker setup
 uses DPDK 25.11.3 and two queues per host. Check for at least 128 free
 2 MiB hugepages per VM with the default configuration, especially after

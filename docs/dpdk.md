@@ -1,7 +1,7 @@
 # DPDK driver limitations and debugging
 
-For [Azure host preparation](../README.md#azure-dpdk-host-preparation) and
-[deployment and collection](../README.md#dpdk-tcp-echo), see the README.
+See the deployment guide for [Azure host preparation](deployment.md#azure-dpdk-host-preparation)
+and [deployment and collection](deployment.md#dpdk-tcp-echo).
 `dpdk` and `dpdk-adaptive` run remote TCP echo or TLS gRPC with a DPDK client and server.
 
 ## DPDK client
@@ -41,7 +41,7 @@ hugepages on each DPDK endpoint. It does not reduce the requested worker count.
 **Counts above two are unverified on hardware.** Check both TCP reply
 placement and ARP ingress before relying on results from a larger configuration.
 
-The [default reservation](../README.md#azure-dpdk-host-preparation) is
+The [default reservation](deployment.md#azure-dpdk-host-preparation) is
 256 MiB per VM. On the F2als_v7 pair with DPDK 25.11.3, sampling free
 2 MiB hugepages every 20 ms showed peak use of 24 MiB with one queue and
 44 MiB with two on each host (64-byte echo, 16 connections, depth 4).
