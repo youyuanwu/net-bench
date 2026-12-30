@@ -1,3 +1,5 @@
+//! Kernel TCP, native RDMA and rsocket endpoints for echo, HTTP/1.1 and gRPC benchmarks.
+
 pub use bench_common::grpc::greeter;
 
 pub mod common;

@@ -158,7 +158,7 @@ read-ring retained 128 KiB and 4 KiB WRITEs. SEND/RECV used depth-derived
 pools at depth `d`: `d + 1` sends and `max(2*d, 8)` receives plus three
 client or two server controls. DPDK used one queue per worker.
 
-The [peak controller](../../../../README.md#peak-discovery) planned one
+The [peak controller](../../../usage.md#peak-discovery) planned one
 and two workers at each original discovery load. The follow-up ran
 `rdma-read`, `rdma-send` and `rrsocket` in that order with `--threads 2`
 instead of `--threads 1,2`. Discovery and refinement used

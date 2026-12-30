@@ -73,7 +73,7 @@ its cause is unresolved. These three runs are not included in the ranking.
 
 ## Reproduction
 
-The [peak search](../../../../../README.md#peak-discovery) used unpaced echo
+The [peak search](../../../../usage.md#peak-discovery) used unpaced echo
 without TLS. Each flavor ran separately with symmetric endpoints. The
 common grid capped outstanding request payload at 32 MiB (64 connections
 times depth 8 times 64 KiB), not counting transport or process overhead.

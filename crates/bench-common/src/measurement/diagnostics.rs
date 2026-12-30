@@ -54,8 +54,11 @@ impl EchoDiagnostics {
             .iter()
             .map(|c| (c.completed as f64).powi(2))
             .sum();
-        let jain_fairness =
-            (total > 0.0).then(|| total * total / (connections.len() as f64 * squares));
+        let jain_fairness = if total > 0.0 {
+            Some(total * total / (connections.len() as f64 * squares))
+        } else {
+            None
+        };
         Self {
             connections,
             jain_fairness,

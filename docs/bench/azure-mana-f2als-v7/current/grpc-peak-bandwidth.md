@@ -141,7 +141,7 @@ read-ring retained 128 KiB and 4 KiB WRITEs. At depth `d`, SEND/RECV
 used 64 KiB slots with `d + 1` sends and `max(2*d, 8)` receives plus
 three client or two server control slots.
 
-The [peak controller](../../../../README.md#peak-discovery) used unpaced
+The [peak controller](../../../usage.md#peak-discovery) used unpaced
 traffic. Discovery and refinement used 1 s warmup and 1 s measurement.
 Refinement tested adjacent integer midpoints on one axis at a time at
 the fastest probe's worker count. The two fastest distinct probes each

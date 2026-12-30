@@ -1,0 +1,155 @@
+# Development
+
+The [Python CLI](../bench/cli.py) plans runs and builds reports. The
+[Rust workspace](../Cargo.toml) provides four client/server pairs that share
+workloads and measurement code. For running a benchmark rather than building
+the individual crates, see the [quick start](running.md#tcp-quick-start).
+
+## Build prerequisites
+
+Use Linux, Git, Python 3.10+ and Rust via rustup. Install `just` for the
+repository recipes, or replace `just bench` with `python3 bench/cli.py`.
+Previews, local execution and offline reports need no Python packages.
+
+For **TCP, native RDMA and rsocket**, the Ubuntu packages are:
+
+```sh
+sudo apt install build-essential pkg-config libclang-dev libibverbs-dev \
+    librdmacm-dev rdma-core protobuf-compiler libssl-dev util-linux
+```
+
+All endpoint builds require `protoc` and OpenSSL development headers.
+Local runs use `taskset` from `util-linux` and need two physical cores per
+configured worker, one for each endpoint. TLS runs also use `openssl`.
+
+- **RXE:** Install `iproute2` for `rdma` and `ip`, and `ibverbs-utils` for
+  `ibv_devinfo`. Configure an active software RDMA link before running.
+  See [rdma-io](../rdma-io/README.md).
+- **Libfabric:** Install `libfabric-dev` and `libfabric-bin` for `fi_info`.
+  See [libfabric-io](../libfabric-io/README.md).
+- **DPDK and AF_XDP:** See the [DPDK SDK](deployment.md#dpdk-tcp-echo)
+  and [XDP build tools](deployment.md#xdp-tcp-echo).
+
+## Build and test
+
+Run these recipes from the repository root:
+
+```sh
+just init    # git submodule update --init --recursive
+just test    # offline Python tests, including SSH supervisor process tests
+just build   # RDMA and libfabric release binaries
+```
+
+`just build` builds the RDMA and libfabric pairs under `build/target/release`
+from the root [Cargo.lock](../Cargo.lock). `just build-dpdk` and `just build-xdp`
+build the DPDK and AF_XDP pairs respectively.
+Local collection builds only the required pairs, except `ab`, which uses
+prebuilt binaries.
+
+Local builds with rustup and CI use the Rust version pinned in
+[rust-toolchain.toml](../rust-toolchain.toml).
+
+[CI](../.github/workflows/ci.yml) builds the entire workspace in release mode on
+Ubuntu 26.04, runs Clippy with warnings denied, and runs shared echo and TLS gRPC, DPDK
+virtual-ring and XDP tests plus a one-second TCP loopback smoke test. These tests require no
+physical NIC or hugepages.
+
+Full workspace builds and tests require every backend's development libraries.
+For benchmark measurements, build one package at a time to avoid enabling the
+other backend's dependency features. Only the selected backend needs its native
+development libraries.
+
+```sh
+cargo build --locked --release -j 2 -p rdma-io-bench
+cargo build --locked --release -j 2 -p libfabric-io-bench
+cargo build --locked --release -j 2 -p dpdk-net-bench
+cargo build --locked --release -j 2 -p xdp-net-bench
+cargo test --locked --release -j 2 --workspace
+```
+
+## Rust endpoints
+
+- [rdma-bench](../crates/rdma-bench) builds `rdma-bench-{client,server}` for
+  native RDMA, TCP and rsocket.
+- [libfabric-bench](../crates/libfabric-bench) builds `libfabric-bench-{client,server}`
+  for verbs streams with shared Tokio scheduling.
+- [dpdk-bench](../crates/dpdk-bench) builds `dpdk-bench-{client,server}` for
+  userspace TCP over DPDK.
+- [xdp-bench](../crates/xdp-bench) builds `xdp-bench-{client,server}` for
+  userspace TCP over AF_XDP.
+- [bench-common](../crates/bench-common) shares the stream echo and TLS gRPC loops, request
+  schedule, [measurement aggregation](../crates/bench-common/src/measurement/aggregate.rs),
+  [client CPU/RSS sampler](../crates/bench-common/src/measurement/resources.rs), pacing and report arguments,
+  [result format](../crates/bench-common/src/report.rs) and
+  [server lifecycle events](../crates/bench-common/src/lifecycle.rs).
+
+Workloads decide which completions fall inside the measurement window.
+Each client task records latency and errors locally. Aggregation groups
+multiplexed RPC slots by connection and merges histograms before computing
+percentiles. Queue-local workers contribute to one process-wide CPU/RSS
+sample. The [client measurement](../crates/bench-common/src/measurement.rs)
+reports run totals by default. [Echo diagnostics](usage.md#echo-diagnostics)
+optionally retain per-connection statistics.
+
+The endpoint sources were imported from the MIT-licensed
+[RDMA](https://github.com/youyuanwu/rust-rdma-io/tree/a90e8dfdb736e3ffe2620202bc7a1f02f21c03bf/tests/rdma-io-bench)
+and [libfabric](https://github.com/youyuanwu/rust-libfabric-io/tree/9fc09d8aca1aa96907c58a82be426f9d84941a89/libfabric-io-bench)
+benchmarks. Updating a submodule now updates its library, not the workload.
+Redeploy after changing endpoints, the workspace lockfile or library pins.
+
+## Endpoint lifecycle and results
+
+Both runners wait for a `ready` event without consuming a connection.
+Local servers bind port zero and report the assigned port directly. The
+runner requests graceful shutdown for native servers and waits for
+libfabric to finish its connection cohort. A slow controller link can still
+miss libfabric's five-second accept timeout. Remote supervisors cancel on
+stdin EOF and enforce deadlines if the controller disconnects.
+
+With `--report json`, every client writes one JSON object to stdout.
+`result_version: 1` identifies the client result format, independently of the
+plan schema. Results include `backend`, `mode`, `transport`, `connections`,
+`threads`, `in_flight`, measurement fields and applicable transport metadata.
+
+Server stdout is a JSON Lines stream saved as `server.events.log`. For example:
+
+```jsonl
+{"event":"ready","backend":"tcp","address":"127.0.0.1:50051"}
+{"event":"shutdown","status":"ok"}
+```
+
+The [runner](../bench/lifecycle.py) checks the backend and bound address before
+starting the client. A successful sample requires the shutdown event, clean
+process exits and successful NIC restoration where applicable. Human-readable
+diagnostics remain on stderr in `server.log` and `client.log`.
+
+## Controller and archive layout
+
+Internally, the [planner](../bench/grid.py) creates immutable [settings and
+benchmark points](../bench/model.py). Discovery produces resolved copies with
+per-endpoint bindings. The models' `archive()` methods preserve the flat JSON
+fields used for reports and exact resume checks.
+
+The [scheduler](../bench/experiment/schedule.py) assigns each trial a point
+position, repeat number and optional stage prefix. The
+[executor](../bench/experiment/execute.py) uses that identity to revalidate
+existing results on resume, then runs missing trials in schedule order.
+The [peak search policy](../bench/experiment/peak.py) selects each stage from
+validated results, using the same ranking rules during collection and
+offline replay. Peak filenames use the position within the selected
+stage, not the index in the full grid.
+
+The [archive writer](../bench/archive/writer.py) stages each attempt and
+publishes it only after [validation](../bench/archive/validation.py).
+Resume and offline replay use the same [archive reader](../bench/archive/reader.py).
+The [aggregation](../bench/report/aggregate.py) and
+[baseline comparison](../bench/report/comparison.py) modules compute rows
+from validated samples. The [renderer](../bench/report/render.py) writes
+CSV and Markdown for collections, comparisons and peak searches.
+
+The [backend registry](../bench/backends/__init__.py) maps each backend to an
+adapter. The [TCP and common endpoint code](../bench/backends/base.py),
+[verbs adapters](../bench/backends/verbs.py) and [NIC adapters](../bench/backends/nic.py)
+own workload support, device selection, capacity checks and endpoint arguments.
+Local and SSH execution use the same endpoint specifications.
+The remote supervisor still selects installed binaries and owns NIC recovery.

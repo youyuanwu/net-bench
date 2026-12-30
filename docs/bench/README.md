@@ -1,6 +1,6 @@
 # Benchmark results and methodology
 
-For new measurements, use the [net-bench CLI](../../README.md#quick-start).
+For new measurements, see [Running benchmarks](../running.md).
 The [historical reports](#historical-reports) below came from rust-rdma-io.
 They document the software, hardware and sampling methods used at the time.
 Their commands and defaults are not instructions for the standalone runner.
@@ -72,16 +72,16 @@ Their commands and defaults are not instructions for the standalone runner.
   one million. Average client cores are CPU seconds divided by elapsed
   measurement seconds. Neither includes server CPU. Peak RSS is a process
   high-water mark, not average memory usage.
-- **Peak vs matched TCP:** [peak discovery](../../README.md#peak-discovery)
+- **Peak vs matched TCP:** [peak discovery](../usage.md#peak-discovery)
   ranks each flavor at its own best confirmed load. Use a matched sweep to
   compare against TCP at the same load. Historical two-stage reports used
   TCP at the winning flavor's load, whereas the December 22 regular scoreboard
   used each side's own best confirmed load.
 
-Use [FD comparisons](../../README.md#comparisons-scaling-and-experiments) to isolate
-completion mode and [fixed rates](../../README.md#fixed-rates-and-loaded-latency)
+Use [FD comparisons](../transports.md#polling-modes) to isolate
+completion mode and [fixed rates](../usage.md#fixed-rates-and-loaded-latency)
 to compare cost at a common achieved rate. For a regression check, compare
-[two compatible net-bench archives](../../README.md#compare-a-collection-with-a-baseline).
+[two compatible net-bench archives](../usage.md#compare-a-collection-with-a-baseline).
 Published Markdown tables are not raw archives and cannot be passed to
 `just bench report` or `--resume`.
 
@@ -124,7 +124,7 @@ refer to the original publication.
 ## Publishing a standalone collection
 
 1. Keep `plan.json`, `environment.json`, samples, logs and failures together
-   in the ignored [collection archive](../../README.md#results). Regenerate
+   in the ignored [collection archive](../usage.md#results). Regenerate
    the report from the raw data before preparing a table.
 2. Publish curated Markdown under `docs/bench/<environment>/current/`.
    When replacing it, move the previous collection to a dated

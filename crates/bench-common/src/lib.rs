@@ -1,3 +1,5 @@
+//! Shared echo and gRPC workloads, request scheduling, measurement and endpoint reporting.
+
 pub mod echo;
 pub mod grpc;
 pub mod lifecycle;
