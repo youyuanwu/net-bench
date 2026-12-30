@@ -1,8 +1,8 @@
 # Azure MANA: matched 64-byte echo and the interrupted 23-flavor rerun
 
-2026-12-28 UTC | [Environment](README.md#test-environment) | [DPDK failure](#dpdk-startup-failure) | [Completed five-flavor study](#completed-five-flavor-study)
+2026-12-28 UTC | [Environment](../archive/2026-12-29/README.md#test-environment) | [DPDK failure](#dpdk-startup-failure) | [Completed five-flavor study](#completed-five-flavor-study)
 
-For the subsequent complete comparison, see the [23-flavor scoreboard](matched-flavors.md).
+For the subsequent complete comparison, see the [23-flavor scoreboard](../archive/2026-12-29/matched-flavors.md).
 It uses 276 fresh trials, not the samples below.
 
 **The expanded run stopped on attempt 12 of 276.** Eleven flavors completed
@@ -15,7 +15,7 @@ separate dataset, not a source of replacement samples.
 
 The plan covered 23 flavors: kernel TCP, two reference `rsocket` modes,
 three native Rust `rrsocket` modes, nine other native RDMA modes, six
-libfabric modes and two DPDK modes. [XDP remained excluded](README.md#af_xdp-kernel-warning).
+libfabric modes and two DPDK modes. [XDP remained excluded](../archive/2026-12-29/README.md#af_xdp-kernel-warning).
 All 92 combinations of flavor, workload (echo or TLS gRPC) and depth
 (4 or 32) passed preflight. Each was scheduled once in each of three rounds.
 
@@ -42,7 +42,7 @@ performance difference between `rsocket` and `rrsocket` or rank the flavors.
 | 12 | `dpdk` | No sample | - | - |
 
 This rerun used the same TCP and verbs binaries as the completed study
-and the [installed DPDK pair](README.md#measured-software) from the gRPC
+and the [installed DPDK pair](../archive/2026-12-29/README.md#measured-software) from the gRPC
 efficiency study (`dpdk-net` `6c8cfe0`, DPDK 25.11.3). Echo diagnostics
 were disabled for every flavor to match those older DPDK clients. The
 table therefore reports configured depth, not achieved depth. Only the
@@ -70,7 +70,7 @@ via `hv_uio_new_channel`, followed by `vmbus_open subchannel failed: -12`
 (`ENOMEM`). The Normal and DMA32 zones both reported zero free 4 MiB
 blocks. The ring needs **4 MiB of physically contiguous kernel memory**;
 the 107 free 2 MiB hugepages out of 128 reserved at that instant could
-not satisfy the request. This matches the [previous NetVSC failure](peak-throughput.md#nic-failures-and-recovery).
+not satisfy the request. This matches the [previous NetVSC failure](../archive/2026-12-29/peak-throughput.md#nic-failures-and-recovery).
 Passing the hugepage and free-memory checks does not guarantee a ring
 allocation will succeed.
 
@@ -266,7 +266,7 @@ medians at each path's own achieved rate and exclude server CPU.
 
 ### Reproducing the five-flavor study
 
-The [UK South VM pair](README.md#test-environment) used the secondary
+The [UK South VM pair](../archive/2026-12-29/README.md#test-environment) used the secondary
 network for kernel TCP and `roceP30832p0s0/1` on the primary network for
 RDMA. This compares end-to-end paths, not just APIs. Both RDMA families
 used the private MANA CQ rearm backport, depth-sized SEND/RECV pools and

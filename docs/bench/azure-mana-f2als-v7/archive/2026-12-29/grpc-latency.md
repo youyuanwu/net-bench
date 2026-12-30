@@ -15,7 +15,7 @@ winner among them.
 |---|---:|---:|---:|---:|---:|---:|
 | 64 B | 1 | 1 | 1 | 2 s | 5 s | 3 |
 
-The client waited for each [Greeter](../../../../crates/bench-common/proto/greeter.proto)
+The client waited for each [Greeter](../../../../../crates/bench-common/proto/greeter.proto)
 `SayHello` reply before sending the next request. The request name was
 64 ASCII bytes; the reply contained the same name prefixed by `Hello `
 (70 bytes total before encoding). Latency is the client round trip,

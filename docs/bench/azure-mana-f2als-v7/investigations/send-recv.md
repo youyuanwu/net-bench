@@ -1,6 +1,6 @@
 # Azure MANA: SEND/RECV readiness and pipeline sizing
 
-2026-12-28 UTC | [Environment](README.md#test-environment) | [Libfabric protocol](../../../../libfabric-io/docs/protocol/send-recv.md) | [Native protocol](../../../../rdma-io/docs/protocol/send-recv.md)
+2026-12-28 UTC | [Environment](../archive/2026-12-29/README.md#test-environment) | [Libfabric protocol](../../../../libfabric-io/docs/protocol/send-recv.md) | [Native protocol](../../../../rdma-io/docs/protocol/send-recv.md)
 
 **Posting receives before establishment fixed startup in these tests, but
 did not keep an eight-slot window from emptying under load.** With both
@@ -122,7 +122,7 @@ The sizing trials used isolated release builds with matching client
 diagnostics within each comparison. The production sources correspond to
 net-bench `8521dd2` / libfabric `906a190` (fixed) and net-bench `02c7e97`
 / libfabric `0ab0769` (sized). Both used libfabric 2.1.0 verbs and the
-[private MANA CQ rearm backport](README.md#test-environment). The echo
+[private MANA CQ rearm backport](../archive/2026-12-29/README.md#test-environment). The echo
 and gRPC probes differed; do not pool them or the earlier prototype runs.
 
 | Local evidence ID | Coverage |

@@ -5,10 +5,12 @@ combining backend, provider, polling and threading flags. The collector owns
 planning, execution and reports. The [Rust workspace](Cargo.toml) owns all
 four endpoint pairs.
 
-The [23-flavor Azure scoreboard](docs/bench/azure-mana-f2als-v7/current/matched-flavors.md)
-compares 64-byte echo and TLS gRPC at depths 4 and 32, including reference
-and Rust rsockets, kernel TCP, native RDMA, libfabric and DPDK.
-See the [earlier scaling study](docs/bench/azure-mana-f2als-v7/current/matched.md)
+The [Azure MANA guide](docs/bench/azure-mana-f2als-v7/README.md) links to the
+current campaign, investigations and archived results. The
+[18-flavor scoreboard](docs/bench/azure-mana-f2als-v7/archive/2026-12-29/matched-depth32.md)
+compares 64-byte echo and TLS gRPC at depth 32 after credit-ring removal.
+The [earlier 23-flavor study](docs/bench/azure-mana-f2als-v7/archive/2026-12-29/matched-flavors.md)
+also covers depth 4. See the [scaling study](docs/bench/azure-mana-f2als-v7/archive/2026-12-29/matched.md)
 for one vs two workers and larger payloads.
 See [benchmark results and methodology](docs/bench/README.md) for the
 historical Azure MANA and local RXE studies, how to read their tables,
@@ -220,7 +222,7 @@ just bench sweep --profile smoke --workload echo,grpc \
     --flavor rrsocket,rsocket,rrsocket-busy,rsocket-busy --connections 1,2
 ```
 
-See the [matched Azure MANA comparison](docs/bench/azure-mana-f2als-v7/current/rrsocket.md)
+See the [matched Azure MANA comparison](docs/bench/azure-mana-f2als-v7/investigations/rrsocket.md)
 for latency, throughput, client CPU and shutdown results.
 
 **Upgrade both native endpoints together.** The read ring requires the
@@ -935,7 +937,7 @@ local to each queue.
 **Known issue:** repeated native RDMA runs can reach `ESTABLISHED` and
 then fail during ring setup with WC 12 (`vendor_err=0x1c6`). Three traced
 failures followed recent reuse of the client's RDMA-CM source port.
-See [MANA port reuse: symptoms, counters and mitigation status](docs/bench/azure-mana-f2als-v7/current/setup-retries.md).
+See [MANA port reuse: symptoms, counters and mitigation status](docs/bench/azure-mana-f2als-v7/investigations/setup-retries.md).
 The compatibility libraries below do not prevent this failure.
 
 `just prepare-rdma` checks both hosts for MANA and the affected Ubuntu

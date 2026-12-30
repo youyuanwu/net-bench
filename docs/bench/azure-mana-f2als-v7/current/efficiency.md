@@ -1,127 +1,154 @@
-# Client CPU efficiency: 64-byte echo
+# Fixed-rate client CPU efficiency: 64-byte echo and TLS gRPC
 
-2026-12-25 UTC | [Azure MANA, Standard_F2als_v7](README.md)
+2026-12-30 UTC | [Azure MANA environment](../README.md) | [Echo](#echo) | [TLS gRPC](#tls-grpc) | [Reproduction](#reproduction)
 
-**Adaptive DPDK used the least client CPU per completed echo at all three
-rates.** At 100,000 req/s it used 0.416 cores, compared with 0.498 for
-native RDMA SharedFd and 0.646 for kernel TCP. Its p99 was 680 us, close
-to blocking rsocket's 683 us, but rsocket used 1.140 client cores.
+**Kernel TCP used the least client CPU per echo and adaptive DPDK used
+the least per RPC at both rates.** All 216 trials sustained the offered
+load. The largest deviation was 0.028%, well inside the runner's +/-5%
+criterion.
 
-## CPU cost at matched throughput
+- At 10,000 echoes/s, TCP used 0.062 cores and had a p99 of 1,901 us.
+  Native shared FD read-ring (`rdma-read`) used 0.080 cores but cut
+  p99 to 721 us. Busy-poll SEND/RECV (`rdma-send-busy`) reached 587 us
+  at the cost of a full core.
+- At 10,000 RPC/s, `dpdk-adaptive` used 50.48% less CPU per RPC than
+  TCP, with a similar p99 (2,191 vs 2,261 us). Even its most expensive
+  repeat (10.398 us/op) cost less than the cheapest repeat of any other
+  flavor (13.399 for `rdma-read-fd`).
+- At 5,000 RPC/s, adaptive DPDK saved 38.89% versus TCP by median. It
+  led two rounds and tied `rdma-send` at 14.400 us/op in the third.
+  The echo results varied more: TCP had the lowest median CPU cost at
+  both rates but led only one round at 5,000 and two at 10,000.
 
-Median client CPU microseconds per completed request, **lower is better**.
-All 54 runs achieved the requested rate within 0.04%. Each column compares
-the same offered load, unlike the [peak throughput search](peak-throughput.md).
+## Method and achieved rates
 
-| Flavor | 10,000 req/s | 50,000 req/s | 100,000 req/s |
+One worker per endpoint, two total connections, depth four per connection.
+The aggregate target was split evenly between connections. Each trial
+used 2 s warmup and 5 s measurement. Echo payloads and unary Greeter
+request names were 64 bytes. The [previous echo](../archive/2026-12-29/efficiency.md)
+and [gRPC](../archive/2026-12-29/grpc-efficiency.md) studies used 16
+connections, not two. Two fit the shared completion queues of all 18
+flavors. Results are not pooled across studies.
+
+| Workload | Target ops/s | Achieved ops/s across all 54 runs | Within +/-5% |
 |---|---:|---:|---:|
-| `tcp` | 10.000 | 6.760 | 6.459 |
-| `rdma-read` | 7.600 | 7.320 | 4.980 |
-| `rdma-read-fd` | 10.000 | 9.360 | 6.620 |
-| `fabric-read` | 9.400 | 8.440 | 6.080 |
-| `rsocket` | 16.200 | 17.960 | 11.400 |
-| `dpdk-adaptive` | 6.600 | 6.520 | 4.160 |
+| Echo | 5,000 | 4,999.0-5,001.0 | 54/54 |
+| Echo | 10,000 | 9,998.4-10,000.4 | 54/54 |
+| TLS gRPC | 5,000 | 4,998.8-5,000.8 | 54/54 |
+| TLS gRPC | 10,000 | 9,997.2-10,002.8 | 54/54 |
 
-- Relative to TCP at each target, adaptive DPDK used **34.0%, 3.5% and
-  35.6% less client CPU per echo**, respectively. Its advantage over TCP
-  was smallest at 50,000 req/s: 0.240 us/op.
-- Native SharedFd used less CPU than native dedicated FD at every target.
-  At 100,000 req/s its p99 was also lower (1,364 vs 5,191 us).
-- These are client process costs, not total system or server CPU.
-  TCP and DPDK used the secondary NIC, while all RDMA paths used the
-  primary NIC with [private MANA fixes](README.md#test-environment).
+Tables show independent medians of three runs, ordered by unrounded
+10k CPU cost. **CPU** is client process microseconds per completed
+operation, **cores** is client CPU seconds divided by five, and **p99**
+is client latency in microseconds from scheduled issue time, including
+dispatch delay. Percentiles are not pooled. One 10 ms CPU accounting
+tick corresponds to about 0.4 us/op at 5k or 0.2 us/op at 10k; smaller
+differences should not be treated as meaningful wins.
 
-## Achieved rates and loaded latency
+The reference is kernel TCP at the same target and workload. CPU excludes
+the server and NIC handoff. These are end-to-end comparisons: DPDK uses
+queue-local Hyper HTTP/2 connections for TLS gRPC, while the other clients
+use Tonic channels. TCP and DPDK also use a different NIC from verbs.
 
-Each cell is the median of three runs; percentiles are not pooled.
-Latency starts at the **scheduled** issue time and includes any delay
-before sending. The higher p50s at 10,000 req/s therefore do not establish
-that the network itself was slower. Cores are client CPU seconds divided
-by the five-second measurement interval, summed across process threads.
-Blocking rsocket has a separate polling thread, so it can exceed one core
-with one configured worker.
+## Echo
 
-| Target req/s | Flavor | Achieved req/s | Cores | p50 (us) | p99 (us) | p99.9 (us) |
-|---:|---|---:|---:|---:|---:|---:|
-| 10,000 | `tcp` | 10,000.0 | 0.100 | 1,333 | 2,389 | 2,481 |
-| 10,000 | `rdma-read` | 10,000.0 | 0.076 | 1,149 | 2,271 | 2,381 |
-| 10,000 | `rdma-read-fd` | 10,000.0 | 0.100 | 1,140 | 2,321 | 4,387 |
-| 10,000 | `fabric-read` | 10,000.0 | 0.094 | 1,129 | 2,297 | 2,489 |
-| 10,000 | `rsocket` | 10,000.0 | 0.162 | 1,122 | 2,291 | 2,341 |
-| 10,000 | `dpdk-adaptive` | 10,000.0 | 0.066 | 1,106 | 2,301 | 2,385 |
-| 50,000 | `tcp` | 50,006.6 | 0.338 | 1,110 | 2,195 | 4,551 |
-| 50,000 | `rdma-read` | 50,000.6 | 0.366 | 471 | 1,129 | 1,511 |
-| 50,000 | `rdma-read-fd` | 50,000.2 | 0.468 | 484 | 3,017 | 6,519 |
-| 50,000 | `fabric-read` | 49,999.6 | 0.422 | 483 | 2,361 | 5,783 |
-| 50,000 | `rsocket` | 50,000.4 | 0.898 | 489 | 1,031 | 1,255 |
-| 50,000 | `dpdk-adaptive` | 49,999.6 | 0.326 | 475 | 1,115 | 1,292 |
-| 100,000 | `tcp` | 100,010.2 | 0.646 | 903 | 2,549 | 6,067 |
-| 100,000 | `rdma-read` | 99,999.8 | 0.498 | 446 | 1,364 | 5,407 |
-| 100,000 | `rdma-read-fd` | 100,000.4 | 0.662 | 471 | 5,191 | 7,479 |
-| 100,000 | `fabric-read` | 99,999.8 | 0.608 | 453 | 4,475 | 7,459 |
-| 100,000 | `rsocket` | 100,000.8 | 1.140 | 447 | 683 | 871 |
-| 100,000 | `dpdk-adaptive` | 100,000.0 | 0.416 | 440 | 680 | 926 |
-
-### CPU repeat variability
-
-Each cell shows runs 1 / 2 / 3 in client CPU us/op, rounded to three
-decimals. Rates were tested in ascending order. At each rate the collector
-ran each row three times before advancing; these are not paired trials.
-
-| Flavor | 10,000 req/s | 50,000 req/s | 100,000 req/s |
-|---|---|---|---|
-| `tcp` | 10.000 / 9.603 / 10.000 | 6.838 / 6.760 / 6.679 | 6.459 / 6.440 / 6.739 |
-| `rdma-read` | 7.600 / 7.202 / 8.400 | 7.000 / 7.320 / 7.480 | 5.140 / 4.980 / 4.780 |
-| `rdma-read-fd` | 10.200 / 9.400 / 10.000 | 9.360 / 9.080 / 9.400 | 6.260 / 6.620 / 6.660 |
-| `fabric-read` | 9.000 / 10.600 / 9.400 | 8.200 / 8.440 / 8.560 | 6.020 / 6.180 / 6.080 |
-| `rsocket` | 16.600 / 15.401 / 16.200 | 17.960 / 17.560 / 18.080 | 11.400 / 12.000 / 10.940 |
-| `dpdk-adaptive` | 6.600 / 6.798 / 6.400 | 6.520 / 6.520 / 6.520 | 4.160 / 4.160 / 4.160 |
-
-## Method
-
-| Payload | Total connections | Max in flight per connection | Workers per endpoint | Warmup | Measurement | Repeats per rate and flavor |
+| Flavor | 5k CPU | 5k cores | 5k p99 | 10k CPU | 10k cores | 10k p99 |
 |---|---:|---:|---:|---:|---:|---:|
-| 64 B | 16 | 4 | 1 | 2 s | 5 s | 3 |
+| `tcp` | 7.201 | 0.036 | 1,961 | 6.201 | 0.062 | 1,901 |
+| `dpdk-adaptive` | 10.000 | 0.050 | 1,505 | 7.600 | 0.076 | 786 |
+| `rdma-read` | 9.200 | 0.046 | 1,789 | 8.000 | 0.080 | 721 |
+| `rdma-send` | 8.399 | 0.042 | 1,771 | 8.200 | 0.082 | 644 |
+| `rrsocket` | 9.200 | 0.046 | 1,832 | 8.400 | 0.084 | 728 |
+| `fabric-read` | 9.600 | 0.048 | 1,681 | 8.400 | 0.084 | 709 |
+| `rdma-send-fd` | 10.400 | 0.052 | 1,566 | 9.000 | 0.090 | 745 |
+| `rrsocket-fd` | 10.400 | 0.052 | 1,745 | 9.000 | 0.090 | 656 |
+| `rdma-read-fd` | 10.000 | 0.050 | 1,825 | 9.000 | 0.090 | 748 |
+| `fabric-send` | 10.400 | 0.052 | 1,729 | 9.200 | 0.092 | 674 |
+| `rsocket` | 27.598 | 0.138 | 1,642 | 16.800 | 0.168 | 761 |
+| `dpdk` | 199.600 | 0.998 | 1,158 | 99.800 | 0.998 | 715 |
+| `fabric-send-busy` | 200.000 | 1.000 | 943 | 99.800 | 0.998 | 593 |
+| `fabric-read-busy` | 200.000 | 1.000 | 1,060 | 99.802 | 0.998 | 645 |
+| `rsocket-busy` | 129.600 | 0.648 | 1,694 | 100.000 | 1.000 | 612 |
+| `rdma-send-busy` | 200.400 | 1.002 | 945 | 100.000 | 1.000 | 587 |
+| `rdma-read-busy` | 200.000 | 1.000 | 974 | 100.002 | 1.000 | 622 |
+| `rrsocket-busy` | 200.000 | 1.000 | 1,227 | 100.004 | 1.000 | 592 |
 
-```sh
-for rate in 10000 50000 100000; do
-    just bench collect --case efficiency --rate "$rate" \
-        --flavor tcp,rdma-read,rdma-read-fd,fabric-read,rsocket,dpdk-adaptive
-done
-```
+## TLS gRPC
 
-Each target was split evenly across the 16 connections. Both endpoints
-used the same flavor, without TLS. TCP used Tokio readiness, native RDMA
-used SharedFd or dedicated FD, libfabric used dedicated FD, and rsocket
-used blocking polling. DPDK used one queue and armed MANA VF interrupts
-after eight idle turns. AF_XDP was intentionally omitted due to the
-[kernel warning](README.md#af_xdp-kernel-warning).
-
-The [matched-rate rule](../../../../README.md#fixed-rates-and-loaded-latency)
-requires median throughput within 95-105% of target and at least one
-in-range repeat. Only in-range repeats contribute to matched CPU medians.
-Here all three repeats qualified for every row.
+| Flavor | 5k CPU | 5k cores | 5k p99 | 10k CPU | 10k cores | 10k p99 |
+|---|---:|---:|---:|---:|---:|---:|
+| `dpdk-adaptive` | 13.200 | 0.066 | 2,133 | 10.200 | 0.102 | 2,191 |
+| `rrsocket-fd` | 18.400 | 0.092 | 1,942 | 14.001 | 0.140 | 2,189 |
+| `rdma-read-fd` | 17.599 | 0.088 | 1,953 | 14.198 | 0.142 | 2,155 |
+| `rdma-read` | 18.000 | 0.090 | 1,951 | 14.199 | 0.142 | 2,195 |
+| `rrsocket` | 18.000 | 0.090 | 2,037 | 14.200 | 0.142 | 2,223 |
+| `rdma-send-fd` | 16.800 | 0.084 | 1,886 | 15.201 | 0.152 | 2,139 |
+| `rdma-send` | 17.999 | 0.090 | 1,934 | 15.803 | 0.158 | 2,165 |
+| `fabric-read` | 18.800 | 0.094 | 2,053 | 16.000 | 0.160 | 2,213 |
+| `fabric-send` | 21.597 | 0.108 | 2,039 | 16.797 | 0.168 | 2,153 |
+| `tcp` | 21.600 | 0.108 | 2,079 | 20.596 | 0.206 | 2,261 |
+| `rsocket` | 29.600 | 0.148 | 2,157 | 24.999 | 0.250 | 2,173 |
+| `rdma-send-busy` | 200.000 | 1.000 | 1,338 | 99.800 | 0.998 | 1,363 |
+| `fabric-send-busy` | 200.000 | 1.000 | 1,286 | 99.994 | 1.000 | 1,378 |
+| `fabric-read-busy` | 200.000 | 1.000 | 1,423 | 99.996 | 1.000 | 1,357 |
+| `rsocket-busy` | 200.000 | 1.000 | 1,272 | 100.000 | 1.000 | 1,350 |
+| `dpdk` | 200.000 | 1.000 | 1,329 | 100.000 | 1.000 | 1,290 |
+| `rdma-read-busy` | 200.000 | 1.000 | 1,199 | 100.000 | 1.000 | 1,373 |
+| `rrsocket-busy` | 200.000 | 1.000 | 1,342 | 100.000 | 1.000 | 1,282 |
 
 ## Validation
 
-| Target req/s | Archive (UTC) | Matched | Completed requests |
-|---:|---|---:|---:|
-| 10,000 | `20261225T045910.487248Z` | 18/18 | 899,985 |
-| 50,000 | `20261225T050317.332403Z` | 18/18 | 4,500,109 |
-| 100,000 | `20261225T050724.631907Z` | 18/18 | 9,000,120 |
+- All 216 attempts ran in the planned order without deferral or replacement.
+  Clients recorded 4,049,989 echoes and 4,050,049 RPCs with zero errors.
+  Offline replay reproduced all three CSV and Markdown reports byte for byte.
+- All 5,040 MANA readings across 180 verbs trials matched independent
+  snapshots. No hardware counter increments were observed. The
+  [64 KiB SEND/RECV tail delays](matched-bandwidth.md#port-events-and-tail-latency)
+  did not appear at these smaller paced loads: the largest measured
+  latency across all 216 runs was 3,601 us.
+- The TCP server logged two peer resets in the second 5k echo trial.
+  Raw TCP clients stop reading at cutoff without a drain. Echo diagnostics
+  were off; depth is configured, not independently observed. Successful
+  RPCs do not establish TLS `close_notify`.
+- All 24 DPDK trials used one queue carrying both connections on each
+  host and showed bidirectional VF traffic. Both NICs returned to Linux
+  after each handoff. Minimum eligible 4 MiB block counts were 146 server
+  and 14 client under the [four-block gate](latency.md#reproduction).
+  Neither host needed compaction. Both ended with unchanged boot IDs,
+  kernel taint, aggregate RDMA resources and installed hashes, 128 free
+  2 MiB hugepages and no temporary endpoints.
 
-- **14,400,214 requests, zero reported client errors.** No failed attempts
-  or preflight exclusions. Server ready and shutdown events were present
-  for every run. Offline regeneration reproduced all three reports and CSVs
-  byte for byte. See [software revisions and hashes](README.md#measured-software).
-- TCP servers logged 24 peer resets before drain: eight at 50,000 req/s
-  and 16 at 100,000 req/s. Client requester and server responder RNR
-  counters each rose by 34 across the study. These are port-wide counts,
-  not attributable to a specific flavor. No increase in requester timeouts,
-  exhausted retries or fatal errors.
-- Both DPDK endpoints logged the eight-turn threshold and bidirectional
-  VF traffic in all nine runs. The hosts used 2 MiB pages, not the 1 GiB
-  pages reported unavailable by DPDK. Neither host logged a new kernel
-  warning or page allocation failure. Both data NICs, peer routes, VF
-  channels, RSS tables, RDMA resources and 128 free hugepages per VM
-  returned to baseline.
+## Reproduction
+
+The [UK South pair](../README.md#test-environment) ran Ubuntu 26.04.1 LTS
+on `Standard_F2als_v7`, kernel `7.0.0-1024-azure`, with two physical cores
+per host. Verbs used `roceP30832p0s0/1` and the private MANA CQ rearm
+backport. Only reference rsocket used the patched librdmacm. TCP and
+DPDK used the secondary NIC. XDP remained
+[excluded](../README.md#af_xdp-kernel-warning).
+
+The [six endpoint hashes, providers and ring settings](latency.md#reproduction)
+were unchanged: controller `d409bea`, local native `4213865` rather than
+the parent pin, libfabric-io `088603f` and dpdk-net `6c8cfe0`. Native and
+libfabric SEND/RECV reserved five sends and 11 client or 10 server
+receives per connection, including control slots.
+
+```sh
+verbs=rsocket,rsocket-busy,rdma-read,rdma-read-fd,rdma-read-busy,rdma-send,rdma-send-fd,rdma-send-busy,rrsocket,rrsocket-fd,rrsocket-busy,fabric-read,fabric-read-busy,fabric-send,fabric-send-busy
+just bench sweep --profile standard --workload echo,grpc --payload 64 \
+    --connections 2 --in-flight 4 --threads 1 --rate 5000,10000 --warmup 2 \
+    --duration 5 --repeats 3 --flavor "$verbs" --mana-counters
+just bench sweep --profile standard --workload echo,grpc --payload 64 \
+    --connections 2 --in-flight 4 --threads 1 --rate 5000,10000 --warmup 2 \
+    --duration 5 --repeats 3 --flavor tcp
+just bench sweep --profile standard --workload echo,grpc --payload 64 \
+    --connections 2 --in-flight 4 --threads 1 --rate 5000,10000 --warmup 2 \
+    --duration 5 --repeats 3 --flavor dpdk,dpdk-adaptive
+```
+
+These commands describe the grids, not the extra block checks or
+interleaving. Blocks A/B/C/D were echo 5k, gRPC 10k, echo 10k and
+gRPC 5k. In that order, one Python `Random(20261230)` generator shuffled
+a fresh copy of the 18 non-XDP flavors in declaration order for each
+block. The rounds ran ABCD, CDAB and DCBA, rotating each block's flavor
+order left by six positions per subsequent round.

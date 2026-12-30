@@ -1,194 +1,191 @@
 # Peak throughput: 64-byte echo
 
-2026-12-25 UTC | [Azure MANA, Standard_F2als_v7](README.md)
+2026-12-30 UTC | [Azure MANA environment](../README.md) | [Interrupted searches](#interrupted-searches) | [Reproduction](#reproduction)
 
-**Busy-poll DPDK completed 8.87 million echoes/s** with two workers per
-endpoint, 64 connections and 256 requests in flight per connection.
-Reducing depth to 192 retained **97.9% of the rate** (8.69 million/s)
-and cut p99 by 20%, from 2,065 to 1,651 us.
+**Adaptive DPDK reached 8.76 million echoes/s** with two workers, 64
+connections and depth 128. Continuous DPDK reached 8.70 million/s at
+depth 192. The median difference was only 0.72%, and the repeat ranges
+overlapped. At the same depth of 192, adaptive DPDK reached 8.65 million/s.
 
-These are the best **confirmed loads we tested**, not hardware ceilings.
-DPDK and several RDMA searches required smaller grids after runtime
-failures. AF_XDP did not reach confirmation and is not ranked. For CPU
-cost at the same rate, see [client CPU efficiency](efficiency.md).
+**17 of 18 flavors have confirmed results.** Four original searches
+stopped early. Three shared-FD flavors completed [fresh two-worker
+searches](#two-worker-shared-fd-follow-up). The reference rsocket busy
+poller remains unranked after a fatal port error during confirmation.
 
 ## Best confirmed loads
 
-All winners used **two workers on each VM**. Connections are totals across
-workers. Depth is per connection, not the RDMA read-ring depth of 43.
-Each metric is the median of three fresh runs. Latency and CPU are
-client-side; p99 is the median of the runs' p99s, not a pooled percentile.
+Each flavor was tuned independently. Workers are per endpoint, connections
+are totals and depth is the configured maximum per connection. Each metric
+is the median of three fresh runs at the winning load. The range spans
+the three rates. Latency and CPU are client-side. These are best tested
+loads, not hardware limits; several winners reached a grid boundary.
 
-| Flavor | Connections | Depth | Req/s | p50 (us) | p99 (us) | CPU (us/op) |
+| Flavor | Workers | Connections | Depth | Echoes/s | Min-max echoes/s | p99 us | CPU us/op |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `dpdk-adaptive` | 2 | 64 | 128 | 8,762,291 | 8,706,405-8,765,167 | 1,125 | 0.227 |
+| `dpdk` | 2 | 64 | 192 | 8,699,772 | 8,458,956-8,723,606 | 1,714 | 0.228 |
+| `rsocket` | 2 | 48 | 256 | 3,968,521 | 3,743,015-4,134,985 | 7,775 | 0.499 |
+| `rrsocket-fd` | 2 | 64 | 64 | 2,616,338 | 2,616,226-2,629,185 | 2,749 | 0.759 |
+| `rrsocket` | 2 | 5 | 256 | 2,298,598 | 2,293,016-2,299,377 | 556 | 0.861 |
+| `rdma-read-fd` | 2 | 64 | 32 | 2,218,786 | 2,198,671-2,219,746 | 1,216 | 0.894 |
+| `fabric-read` | 2 | 64 | 32 | 1,655,621 | 1,618,662-1,657,801 | 2,143 | 1.200 |
+| `rdma-read` | 2 | 15 | 128 | 1,632,194 | 1,627,216-1,651,979 | 469 | 1.206 |
+| `fabric-read-busy` | 2 | 32 | 32 | 1,600,671 | 1,202,503-1,693,727 | 1,237 | 1.239 |
+| `rdma-send-fd` | 2 | 64 | 32 | 1,582,469 | 1,574,089-1,592,628 | 1,679 | 1.250 |
+| `rdma-send` | 2 | 22 | 32 | 1,512,192 | 1,491,156-1,522,318 | 574 | 1.295 |
+| `rdma-send-busy` | 2 | 15 | 32 | 1,324,765 | 1,315,846-1,340,545 | 458 | 1.460 |
+| `rrsocket-busy` | 1 | 2 | 256 | 1,226,003 | 1,206,228-1,239,466 | 465 | 0.816 |
+| `rdma-read-busy` | 2 | 7 | 192 | 911,210 | 887,688-933,537 | 395 | 2.015 |
+| `fabric-send` | 2 | 16 | 16 | 533,756 | 527,805-537,659 | 619 | 3.698 |
+| `fabric-send-busy` | 2 | 48 | 16 | 530,268 | 485,246-538,655 | 645 | 3.753 |
+| `tcp` | 2 | 64 | 16 | 365,745 | 347,717-367,321 | 4,415 | 5.414 |
+
+- Adaptive DPDK reached 23.96 times the independently tuned kernel TCP
+  rate. Its winning load allowed eight times as many outstanding requests.
+  See [matched throughput](matched-throughput.md) for equal loads.
+- Blocking reference `rsocket` was the fastest confirmed verbs flavor.
+  Rust `rrsocket-fd` beat native `rdma-read-fd` by 17.92%, but at twice
+  the depth and with over twice the p99. At 48 rather than 64 connections,
+  native dedicated FD retained 98.86% of its rate and reduced p99 from
+  1,216 to 976 us.
+- Native busy read-ring had the lowest p99 among winners. Its 1,024-entry
+  shared CQ fits seven connections at 130 receive entries each, not the
+  22 connections in the [earlier search](../archive/2026-12-29/peak-throughput.md).
+  Rust rsocket busy polling fits two at 388 entries each. The dedicated
+  FD variants do not share that budget across connections.
+
+## Interrupted searches
+
+None of the four incomplete searches contributed to the ranking. Their
+probes were preserved, not counted as zero throughput or reused in the
+follow-up. Attempt numbers below refer to the original run and are one-based.
+
+| Flavor | Workers | Connections | Depth | Attempts | Outcome |
+|---|---:|---:|---:|---|---|
+| `rdma-read` | 1 | 15 | 256 | 31, 32 | Discovery: at least one connection completed no measured requests, including on identical retry |
+| `rdma-send` | 1 | 30 | 16 | 122, 123 | Same discovery failure and identical retry |
+| `rsocket-busy` | 2 | 48 | 256 | 239 | First confirmation: client I/O error, retry exhaustion and fatal port error; not retried |
+| `rrsocket` | 1 | 5 | 256 | 266, 267 | Same discovery failure and identical retry |
+
+The three zero-completion loads used shared FD. The client requires every
+connection to complete at least one echo in the one-second measurement
+window. All six attempts had clean port counters and reconciled connection
+counts. Without echo diagnostics, these failures do not establish why a
+connection made no measured progress.
+
+### Reference rsocket busy-poll fault
+
+At attempt 239 the client recorded 49 CM requests including one retry,
+48 replies and 48 ready-to-use (RTU) messages. The client RTU count
+paused at 33: the interval between observed increases was 5.043 s, with
+no monitor sampling gap over 256 ms. The earlier 48-connection probe at
+the same depth and worker count (attempt 237) spanned just 1.008 s from
+first to last observed RTU increase, with no request retry. The echo
+client connects all streams before starting warmup.
+
+After the last RTU, server/client requester timeouts rose by 8/9, and
+client `requester_retries_exceeded` and `total_fatal_error` each rose by
+one. This resembles the [earlier MANA setup failures](../investigations/setup-retries.md#recognizing-the-issue),
+but the port counters and client I/O error do not identify a connection,
+completion status or source port. They cannot establish source-port reuse
+or attribute the failure to echo depth. The server shut down successfully.
+Both hosts returned to idle. Only the five untouched Rust rsocket and
+DPDK searches ran in the original campaign after fresh stability checks;
+no new faults were observed.
+
+## Two-worker shared-FD follow-up
+
+Fresh searches kept the original connection and depth axes but used
+**two workers only**. The one-worker failures remain unresolved. At the
+three previously interrupted connection/depth combinations, the fresh
+one-second probes completed 1,631,110 echoes for `rdma-read` (15/256),
+1,303,219 for `rdma-send` (30/16) and 2,312,607 for `rrsocket` (5/256).
+These are discovery counts, not confirmation medians.
+
+| Flavor | Connections | Depth | Confirmation 1 | Confirmation 2 | Confirmation 3 | Median p99 us |
 |---|---:|---:|---:|---:|---:|---:|
-| `dpdk` | 64 | 256 | 8,874,615.4 | 1,854 | 2,065 | 0.225 |
-| `rsocket-busy` | 64 | 256 | 4,431,367.0 | 3,393 | 6,855 | 0.441 |
-| `rdma-read-fd` | 64 | 32 | 2,155,819.4 | 823 | 1,224 | 0.925 |
-| `rdma-read-busy` | 22 | 32 | 1,875,397.8 | 374 | 470 | 1.052 |
-| `fabric-read-busy` | 48 | 32 | 1,773,843.4 | 869 | 1,285 | 1.125 |
-| `fabric-read` | 64 | 32 | 1,734,788.6 | 1,187 | 1,962 | 1.151 |
-| `tcp` | 64 | 16 | 372,097.8 | 2,695 | 4,049 | 5.348 |
+| `rdma-read` | 15 | 128 | 1,632,194.0 | 1,627,215.6 | 1,651,978.6 | 469 |
+| `rdma-read` | 15 | 256 | 1,678,012.8 | 1,614,883.4 | 1,593,883.8 | 449 |
+| `rdma-send` | 30 | 32 | 1,519,424.2 | 1,509,662.6 | 1,492,993.0 | 862 |
+| `rdma-send` | 22 | 32 | 1,491,155.6 | 1,522,318.4 | 1,512,192.4 | 574 |
+| `rrsocket` | 5 | 256 | 2,293,015.6 | 2,299,377.4 | 2,298,598.2 | 556 |
+| `rrsocket` | 5 | 160 | 2,006,271.8 | 2,149,515.6 | 2,237,491.8 | 464 |
 
-- DPDK and busy rsocket selected the same load. DPDK reached twice the
-  rsocket rate and 23.9 times the **independently tuned** TCP rate. The
-  TCP winner allowed 1,024 outstanding requests versus 16,384 for DPDK.
-  RDMA used the primary NIC; DPDK and TCP used the secondary. DPDK ran
-  later with a smaller hugepage reservation. These were not paired runs.
-- At 48 connections, busy rsocket retained 99.9% of its winning rate
-  with a lower p99 (5,103 us). The repeat ranges overlap.
-- Native dedicated FD led the read-ring flavors. Its 48-connection finalist
-  gave up 1.1% throughput for a p99 of 959 us. Native busy polling had the
-  lowest p99 among the winners, but its shared CQ budget capped connections
-  at 22 (45 receive entries each, 1,024 available).
-- DPDK and all five RDMA winners reached their search's maximum depth. Only TCP
-  completed the entire default grid. The data do not establish whether
-  deeper pipelines or more connections would improve these results.
+Rates are echoes/s. Both native finalists' rate ranges overlapped within
+each transport. For SEND/RECV, 22 connections delivered nearly the same
+median throughput as 30 with lower p99. Rust rsocket had the highest
+shared-FD median, with five connections at the shared CQ limit.
 
-## Confirmation runs
+## Validation
 
-Rates are completed request/reply pairs per second. Rows are in execution
-order, not paired trials. Both finalists are shown for each completed
-search, including the first, shallower native busy search.
-
-| Flavor | Workers | Connections | Depth | Run 1 | Run 2 | Run 3 |
-|---|---:|---:|---:|---:|---:|---:|
-| `tcp` | 2 | 4 | 64 | 288,514.0 | 328,039.6 | 293,591.8 |
-| `tcp` | 2 | 64 | 16 | 377,744.0 | 369,999.0 | 372,097.8 |
-| `rdma-read-busy` | 2 | 22 | 16 | 1,019,516.0 | 1,018,262.2 | 1,043,011.8 |
-| `rdma-read-busy` | 1 | 22 | 16 | 948,598.2 | 952,493.6 | 930,442.8 |
-| `fabric-read-busy` | 2 | 48 | 32 | 1,780,941.4 | 1,773,843.4 | 1,769,063.0 |
-| `fabric-read-busy` | 2 | 32 | 32 | 1,155,004.2 | 1,722,613.0 | 1,504,531.6 |
-| `fabric-read` | 2 | 64 | 32 | 1,734,788.6 | 1,728,518.4 | 1,742,700.4 |
-| `fabric-read` | 2 | 48 | 32 | 1,696,179.2 | 1,691,457.6 | 1,712,593.0 |
-| `rdma-read-fd` | 2 | 64 | 32 | 2,159,508.4 | 2,152,435.0 | 2,155,819.4 |
-| `rdma-read-fd` | 2 | 48 | 32 | 2,138,409.2 | 2,131,674.4 | 2,114,190.2 |
-| `rsocket-busy` | 2 | 48 | 256 | 4,443,382.0 | 4,421,753.8 | 4,425,884.0 |
-| `rsocket-busy` | 2 | 64 | 256 | 4,414,125.8 | 4,431,367.0 | 4,431,912.0 |
-| `rdma-read-busy` | 2 | 22 | 32 | 1,881,657.4 | 1,875,397.8 | 1,844,851.2 |
-| `rdma-read-busy` | 2 | 20 | 32 | 1,742,919.6 | 1,742,354.0 | 1,800,135.6 |
-| `dpdk` | 2 | 64 | 256 | 8,874,615.4 | 8,873,158.0 | 8,947,112.6 |
-| `dpdk` | 2 | 64 | 192 | 8,689,577.8 | 8,602,426.2 | 8,741,545.4 |
+- Original 314 attempts: 192 accepted discovery probes, 31 refinements, 84 fresh
+  confirmations and seven failures. The 307 accepted trials completed
+  1,435,968,408 echoes with zero client request errors. This includes 38
+  probes from incomplete searches. The 14 complete searches reproduced
+  both CSVs and the Markdown report byte for byte on offline replay.
+- The separate follow-up completed all 41 attempts without retries:
+  16 discovery probes, seven refinements and 18 fresh confirmations.
+  The 188,698,759 echoes had zero client request errors. All 1,148 MANA
+  readings matched independent snapshots with no observed increments.
+  All three searches reproduced both CSVs and Markdown byte for byte.
+  Together the two campaigns yielded 348 accepted samples in 355 attempts.
+- All 7,140 MANA readings from accepted verbs trials and 196 from failed
+  attempts matched independent snapshots. No counters increased in an
+  accepted trial. TCP servers logged 614 peer resets across 20 trials;
+  the raw TCP client stops reading at cutoff without draining replies.
+- All 32 DPDK trials had bidirectional VF traffic. Clients split connections
+  evenly across active queues. Of 24 two-queue server trials, 20 had
+  uneven splits; all were retained. Both NICs returned to Linux after each
+  handoff. Eligible 4 MiB block counts never fell below 145 server and 14
+  client at the [four-block gate](latency.md#reproduction). No compaction
+  was needed.
+- Both VMs finished with unchanged boots, zero kernel taint, 128 free
+  2 MiB hugepages, unchanged aggregate RDMA resources and installed hashes.
+  Temporary endpoints were removed.
 
 ## Reproduction
 
-The [peak controller](../../../../README.md#peak-discovery) ran unpaced
-echo without TLS, with the same flavor on both hosts. Discovery measured
-each eligible load once (1 s warmup, 1 s measured). Refinement tried
-adjacent midpoints on one axis at a time at the fastest worker count.
-The two fastest probes advanced to three **new** runs each (2 s warmup,
-5 s measured). Only confirmation medians determined the ranking. For
-native busy, the higher of the two completed searches' medians is shown.
-No probe or aborted search contributed to a median.
+The [UK South pair](../README.md#test-environment) used `Standard_F2als_v7`
+with two physical cores per VM, Ubuntu 26.04.1 LTS and kernel
+`7.0.0-1024-azure`. Verbs used `roceP30832p0s0/1` with the private MANA
+CQ rearm backport; only reference rsocket used patched librdmacm. TCP and
+DPDK used the secondary NIC. XDP remained [excluded](../README.md#af_xdp-kernel-warning).
 
-Run once per row below, substituting the listed axes:
+The [latency study's endpoint hashes, providers and ring settings](latency.md#reproduction)
+were unchanged: controller `d409bea`, local native `4213865` rather than
+the parent pin, libfabric-io `088603f` and dpdk-net `6c8cfe0`. Native
+read-ring retained 128 KiB and 4 KiB WRITEs. SEND/RECV used depth-derived
+pools at depth `d`: `d + 1` sends and `max(2*d, 8)` receives plus three
+client or two server controls. DPDK used one queue per worker.
+
+The [peak controller](../../../../README.md#peak-discovery) planned one
+and two workers at each original discovery load. The follow-up ran
+`rdma-read`, `rdma-send` and `rrsocket` in that order with `--threads 2`
+instead of `--threads 1,2`. Discovery and refinement used
+1 s warmup and 1 s measurement. Refinement tried adjacent integer midpoints
+on one axis at a time at the fastest probe's worker count. The two fastest
+distinct probes advanced to three fresh runs each (2 s warmup, 5 s
+measurement). Only confirmation medians determined the ranking.
+
+Equivalent grid example; substitute each flavor and its axes below.
+Omit `--mana-counters` for TCP and DPDK. The command alone does not
+implement the extra health checks, retry policy or handoff gate.
 
 ```sh
-just bench peak --flavor rdma-read-fd --payload 64 --threads 1,2 \
-    --connections 4,16,32,64 --in-flight 4,16,32
-just bench peak --flavor dpdk --payload 64 --threads 2 \
-    --connections 16,32,64,96,128 --in-flight 16,64,128,256
+just bench peak --workload echo --payload 64 --threads 1,2 --flavor rdma-read-fd \
+    --connections 16,32,64 --in-flight 16,32 --mana-counters
 ```
 
-Archive IDs omit the shared `20261225T` prefix. Midpoints are
-`connections/depth`; all were tested with two workers. The TCP defaults
-were connections `1,4,16,32,64,128,256,512,1024` and depths `1,4,16,64,256`.
-
-| Archive (UTC) | Flavor | Workers | Connections | Depths | Midpoints | Accepted |
-|---|---|---|---|---|---|---:|
-| `022331.145423Z` | `tcp` | 1,2 | default | default | 2/64, 10/64, 4/40, 4/160 | 100 |
-| `023814.179817Z` | `rdma-read-busy` | 1,2 | 1,4,16,22 | 1,4,16 | 19/16, 22/10 | 32 |
-| `025311.130539Z` | `fabric-read-busy` | 1,2 | 4,16,32,64 | 4,16,32 | 24/32, 48/32, 32/24 | 33 |
-| `025751.091312Z` | `fabric-read` | 1,2 | 4,16,32,64 | 4,16,32 | 48/32, 64/24 | 32 |
-| `030225.670915Z` | `rdma-read-fd` | 1,2 | 4,16,32,64 | 4,16,32 | 48/32, 64/24 | 32 |
-| `031443.801664Z` | `rsocket-busy` | 1,2 | 4,16,32,64 | 16,64,256 | 48/256, 64/160 | 32 |
-| `032058.076900Z` | `rdma-read-busy` | 2 | 16,19,22 | 16,32 | 20/32, 22/24 | 14 |
-| `045000.380464Z` | `dpdk` | 2 | 16,32,64,96,128 | 16,64,128,256 | 48/256, 80/256, 64/192 | 29 |
-
-The [host and binary identities](README.md) matched the latency deployment.
-The original searches used the uncommitted peak implementation on `0502c6f`.
-The DPDK-only searches used clean revision `6b1459e`. Both had the same
-Python controller fingerprint:
-`94b1248dd15003337b28112535033cddc5cda272b060b4e4c3a42fd77bc475ad`
-(`LC_ALL=C` sorted paths under `bench/`, Python sources excluding tests,
-`sha256sum` of the `sha256sum` listing from the repository root).
-
-## Failures and validation
-
-**Eight completed searches:** 236 discovery, 20 refinement and 48
-confirmation samples, **972,953,647 requests with zero reported client
-errors**. No hardware exclusions on these grids. Offline regeneration
-reproduced all eight reports and both CSVs per search byte for byte.
-Server readiness and shutdown events were present for each accepted sample.
-
-- Two native FD attempts failed during connection setup (completion status
-  12, vendor `0x1c6`): discovery at 32/4 and the second confirmation at
-  64/32, both with two workers. Strict resume succeeded at both loads.
-  The table measures successful runs, not connection reliability.
-- TCP servers logged 16,487 peer resets, including 203 across the six
-  confirmations. Each confirmation's resets clustered within 1.3 ms
-  before server drain, consistent with closing pipelined connections with
-  outstanding replies. The clients reported no request errors.
-
-**Seven interrupted single-flavor searches:** 236 accepted probes and ten
-failed attempts, all outside the ranking. The following failures motivated
-the revised grids; they were not counted as zero throughput.
-
-| Archive (UTC) | Flavor | Failed load (workers, connections, depth) | Observation |
-|---|---|---|---|
-| `023447.023573Z` | `rdma-read-busy` | 1, 16, 64 | A stream completed no measured requests, including on retry |
-| `024207.562792Z` | `fabric-read-busy` | 2, 16, 256 | A stream completed no measured requests |
-| `024543.734829Z` | `fabric-read-busy` | 1, 128, 16 | `fi_mr_reg` protocol error 71 |
-| `025130.921553Z` | `fabric-read-busy` | 2, 16, 64 | A stream completed no measured requests |
-| `030800.368178Z` | `rsocket-busy` | 2, 64, 1 and 1, 128, 4 | Client timeouts; the first passed on resume |
-| `031852.509880Z` | `rdma-read-busy` | 1, 22, 32 | A stream completed no measured requests; followed up with two workers only |
-| `043242.829984Z` | `dpdk` | 1, 128, 256 | A stream completed no measured requests, including on strict resume |
-
-Across the single-flavor campaign, **including failures**, MANA requester
-timeouts rose by 74 on the server and 577 on the client. Client retry
-exhaustion and fatal error counters each rose by four; neither increased
-on the server. Both ports recorded receiver-not-ready notifications.
-These are port-wide counters, not errors attributable to individual
-confirmed runs. RDMA resources returned to the idle baseline.
-
-### NIC failures and recovery
-
-The initial `just bench peak` archive `014759.711889Z` admitted 525 of
-720 discovery loads. Preflight excluded 100 for queue-pair limits, 40
-for native busy CQ capacity, 20 for libfabric memory-region limits and
-35 for XDP socket capacity. It stopped after 123 accepted probes, before
-refinement. None of those probes entered the independent searches.
-
-**DPDK:** All 16 NetVSC subchannel failures (`ENOENT`, ten server and six
-client) coincided with order-10 allocation failures on the same host.
-The [UIO driver](https://github.com/torvalds/linux/blob/v7.0/drivers/uio/uio_hv_generic.c#L169-L190)
-opens the subchannel before publishing its ring. When
-[`vmbus_alloc_ring`](https://github.com/torvalds/linux/blob/v7.0/drivers/hv/channel.c#L168-L186)
-could not allocate 4 MiB of physically contiguous memory, the ring never
-appeared and [NetVSC exhausted its retries](https://github.com/DPDK/dpdk/blob/v25.11.3/drivers/net/netvsc/hn_ethdev.c#L577-L592).
-The final failure was earlier, at primary channel bind on the server.
-The kernel reported zero free 4 MiB blocks in both Normal and DMA32,
-despite all 1,024 reserved 2 MiB hugepages being free. Those pages are
-not available to the normal kernel allocator. One queue avoids the
-subchannel, not the primary allocation.
-
-**AF_XDP:** Both hosts recorded [MANA page-pool warnings](README.md#af_xdp-kernel-warning)
-in all 15 probes, with one and two queues, despite zero reported AF_XDP
-RX drops or ring-full events. Client SSH temporarily stalled. The logs
-do not establish that XDP caused the DPDK allocation failures or the SSH
-stall. AF_XDP stayed paused for the follow-up.
-
-Both VMs recovered without a reboot or redeployment. The data NICs had
-their original `hv_netvsc` driver, addresses, routes, two VF channels and
-RSS tables, no XDP attachment, and all 1,024 hugepages free per host.
-
-**DPDK follow-up:** After reducing the reservation to 128 pages per VM,
-the default DPDK-only grid passed 58 probes before the one-worker stall
-above. Both attempts established 128 connections but at least one stream
-made no measured progress. This was not a channel startup failure.
-The fastest probes used two workers, so a new search covered those loads
-and confirmed both finalists. All 29 samples passed on the first attempt,
-totaling 422,281,165 requests. All accepted samples showed bidirectional
-VF traffic. DPDK reported no free 1 GiB pages; the pool used 2 MiB pages.
-Neither host logged a new kernel warning or page allocation failure during
-the DPDK follow-up. Both NICs returned to their original state with all
-128 pages free.
+| Flavors in search order | Total connections | Depth per connection |
+|---|---|---|
+| `tcp` | 4,32,64 | 16,64 |
+| `rdma-read` | 4,15 | 32,128,256 |
+| `rdma-read-busy` | 2,7 | 32,128,256 |
+| `rdma-read-fd`, `fabric-read`, `fabric-read-busy` | 16,32,64 | 16,32 |
+| `rdma-send` | 4,15,30 | 16,32 |
+| `rdma-send-busy` | 4,8,15 | 16,32 |
+| `rdma-send-fd`, `fabric-send`, `fabric-send-busy` | 16,32,64 | 16,32 |
+| `rsocket`, `rsocket-busy`, `rrsocket-fd` | 16,32,64 | 64,256 |
+| `rrsocket` | 2,5 | 64,256 |
+| `rrsocket-busy` | 1,2 | 64,256 |
+| `dpdk`, `dpdk-adaptive` | 32,64 | 128,256 |

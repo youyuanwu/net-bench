@@ -46,13 +46,13 @@ The [default reservation](../README.md#azure-dpdk-host-preparation) is
 2 MiB hugepages every 20 ms showed peak use of 24 MiB with one queue and
 44 MiB with two on each host (64-byte echo, 16 connections, depth 4).
 These are observed values, not limits. Leave ordinary memory available:
-the [NetVSC channel rings](bench/azure-mana-f2als-v7/current/peak-throughput.md#nic-failures-and-recovery)
+the [NetVSC channel rings](bench/azure-mana-f2als-v7/archive/2026-12-29/peak-throughput.md#nic-failures-and-recovery)
 need contiguous kernel allocations outside the hugepage pool.
 On Linux 7.0 each additional UIO subchannel needs a single 4 MiB block.
 If NetVSC reports `open subchannel failed: -2`, check the kernel log for
 `vmbus_open subchannel failed: -12` and an order-10 allocation failure.
 Neither `MemAvailable` nor a count of free hugepages rules this out. See
-the [allocator dump and preflight limitations](bench/azure-mana-f2als-v7/current/matched-echo.md#why-available-memory-did-not-predict-startup).
+the [allocator dump and preflight limitations](bench/azure-mana-f2als-v7/investigations/matched-echo.md#why-available-memory-did-not-predict-startup).
 
 - **Multiple queues:** Use DPDK 25.11.3 on the build controller and DPDK
   hosts. Each endpoint selects the last RX queue to distribute ARP replies.
@@ -75,9 +75,9 @@ the [allocator dump and preflight limitations](bench/azure-mana-f2als-v7/current
 before arming. This is a spin count, not a time budget. After arming, workers
 recheck the queue before sleeping. A 10 ms safety timer covers missed wakes.
 `latency-busy` and the other default DPDK loads keep continuous polling.
-In the [23-flavor study](bench/azure-mana-f2als-v7/current/matched-flavors.md#lifecycle-checks),
+In the [23-flavor study](bench/azure-mana-f2als-v7/archive/2026-12-29/matched-flavors.md#lifecycle-checks),
 all 24 two-queue DPDK trials used one connection per queue on both hosts.
-Placement is not guaranteed: in an [earlier adaptive trial](bench/azure-mana-f2als-v7/current/matched-echo.md#partial-rerun)
+Placement is not guaranteed: in an [earlier adaptive trial](bench/azure-mana-f2als-v7/investigations/matched-echo.md#partial-rerun)
 both connections landed on the same server queue. MANA preflight requires
 DPDK 25.11.3 for adaptive polling even with one queue.
 On a direct port such as mlx5, the data port itself must provide RX interrupts.
@@ -106,9 +106,9 @@ For each sample, after locking and validating the dedicated NIC but
 
 Four is a warning threshold, not an allocation guarantee. Counts do not
 account for every zone watermark or migration restriction and can change
-during handoff. In the [manual qualification](bench/azure-mana-f2als-v7/current/matched-echo.md#manual-compaction-follow-up)
+during handoff. In the [manual qualification](bench/azure-mana-f2als-v7/investigations/matched-echo.md#manual-compaction-follow-up)
 one trial succeeded with just two DMA32 blocks and none in Normal. In the
-[automated follow-up](bench/azure-mana-f2als-v7/current/matched-echo.md#automated-compaction-follow-up)
+[automated follow-up](bench/azure-mana-f2als-v7/investigations/matched-echo.md#automated-compaction-follow-up)
 the client compacted before the first handoff and skipped the second.
 
 `dpdk_compact: 4` in the plan and results records the policy, not whether
