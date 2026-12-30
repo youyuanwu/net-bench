@@ -8,7 +8,15 @@ Their commands and defaults are not instructions for the standalone runner.
 ## Current results
 
 - [Azure MANA on Standard_F2als_v7](azure-mana-f2als-v7/README.md):
-  [current campaign](azure-mana-f2als-v7/current/README.md),
+  [current campaign](azure-mana-f2als-v7/current/README.md) covering
+  [single-request latency](azure-mana-f2als-v7/current/latency.md),
+  [matched throughput](azure-mana-f2als-v7/current/matched-throughput.md),
+  [matched bandwidth](azure-mana-f2als-v7/current/matched-bandwidth.md) and
+  [fixed-rate CPU efficiency](azure-mana-f2als-v7/current/efficiency.md) across 18 flavors,
+  [peak echo throughput](azure-mana-f2als-v7/current/peak-throughput.md) with 17 confirmed flavors,
+  [peak TLS gRPC throughput](azure-mana-f2als-v7/current/grpc-peak-throughput.md) with 18 confirmed flavors,
+  [peak echo bandwidth](azure-mana-f2als-v7/current/peak-bandwidth.md) with 18 confirmed flavors,
+  [peak TLS gRPC bandwidth](azure-mana-f2als-v7/current/grpc-peak-bandwidth.md) with 18 confirmed flavors,
   [investigations](azure-mana-f2als-v7/investigations/README.md) and
   [December 24-29 collection](azure-mana-f2als-v7/archive/2026-12-29/README.md).
 
