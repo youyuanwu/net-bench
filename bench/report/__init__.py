@@ -5,7 +5,7 @@ from archive.validation import METRICS
 from . import comparison, render
 from .aggregate import LOAD, fd_metrics, median_row, rate_status, summarize
 from .comparison import comparison_input
-from .render import exclusion, workload_label
+from .render import exclusion, infrastructure, workload_label
 
 
 def generate(directory, plan=None):

@@ -1,10 +1,11 @@
 """Write CSV and Markdown from benchmark rows, without reading raw samples."""
 
 import csv
+import json
 from collections import defaultdict
 
 import mana_counters
-from archive.reader import private_mana
+from archive.reader import private_mana, read_environment
 from archive.validation import METRICS
 from backends import RDMA_BACKENDS
 from model import GRPC_BANDWIDTH_BYTES, RXE_COUNTERS
@@ -29,6 +30,29 @@ def write_markdown(path, lines):
 
 def workload_label(point):
     return f"{point['workload']} / {point['case']}" if "case" in point else point["workload"]
+
+
+def infrastructure(hosts, rtt):
+    placement = hosts["azure"]
+    endpoints = []
+    for vm, role in (("vm1", "server"), ("vm2", "client")):
+        zone = placement[f"{role}_zone"]
+        location = f"zone {zone}" if zone else "regional"
+        endpoints.append(f"{role} {hosts[vm]['sku']} ({location})")
+    times = ", ".join(f"{path} {value:g} us" for path, value in rtt.items())
+    return (f"Azure: {placement['region']} / {placement['topology']}, "
+            f"shared PPG: {placement['ppg_alignment'] or 'none'}. {'; '.join(endpoints)}. "
+            f"Client-to-server ICMP median (5 probes per path): {times}.")
+
+
+def archived_infrastructure(directory):
+    if not (directory / "environment.json").is_file():
+        return []
+    hosts = read_environment(directory)
+    if "azure" not in hosts:
+        return []
+    network = json.loads((directory / "network.json").read_text())
+    return [infrastructure(hosts, network["icmp_median_us"]), ""]
 
 
 def echo_table(rows):
@@ -144,6 +168,7 @@ def comparison(directory, baseline, plan, previous, rows):
     for label, path, archive in (("Baseline", baseline, previous), ("Current", directory, plan)):
         revisions = ", ".join(f"{k} `{v}`" for k, v in archive["revisions"].items())
         lines.append(f"- {label}: `{path.name}`, {archive['settings']['repeats']} repeat(s). {revisions}")
+        lines.extend(archived_infrastructure(path))
     if private_mana(plan):
         lines.append("- Both collections used the private MANA CQ rearm backport (`2e9811b6`).")
         if any(p["backend"] == "rsocket" for p in plan["points"]):
@@ -193,6 +218,7 @@ def summary(directory, plan, rows):
             groups[workload_label(row), row["payload"], row["connections"], row["in_flight"]].append(row)
 
     lines = ["# Dedicated FD vs SharedFd" if paired else "# Network benchmark", "",
+             *archived_infrastructure(directory),
              f"{settings['profile']} / {settings['runner']} / {settings['threads']} worker(s) per endpoint / "
              f"median of {settings['repeats']} run(s). CPU and RSS are client-side.", "",
              "Revisions: " + ", ".join(f"{k} `{v}`" for k, v in plan["revisions"].items())]
@@ -322,6 +348,7 @@ def peak(directory, plan, rows, winners, grpc, payload):
     if grpc:
         title = "Peak gRPC payload bandwidth" if payload >= GRPC_BANDWIDTH_BYTES else "Peak gRPC throughput"
     lines = [f"# {title}", "",
+             *archived_infrastructure(directory),
              f"{settings['runner']} / {payload} B / unpaced / workers per endpoint: "
              + ", ".join(map(str, settings["thread_counts"])), "",
              "Revisions: " + ", ".join(f"{k} `{v}`" for k, v in plan["revisions"].items()), "",

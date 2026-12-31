@@ -75,7 +75,11 @@ def start(args, settings: Settings, points: list[BenchmarkPoint]):
         hosts["sha256"] = build(sorted({adapter(p).family for p in points}))
     plan = dict(schema_version=2, settings=settings.archive(), points=[p.archive() for p in points],
                 exclusions=[e.archive() for e in excluded], revisions=revisions)
+    # RTT is an observation, not part of the stable environment checked on resume.
+    rtt = hosts["vm2"].pop("network_rtt_us", None) if not args.local else None
     directory = writer.start(args.output, args.resume, plan, hosts)
+    if rtt and not args.resume:
+        save(directory / "network.json", {"icmp_median_us": rtt})
     print(f"Collection: {directory}", flush=True)
     return directory, plan, hosts, points
 

@@ -1458,6 +1458,43 @@ class BaselineTests(unittest.TestCase):
 
 
 class ArchiveTests(unittest.TestCase):
+    def test_azure_placement_is_stable_but_rtt_is_an_observation(self):
+        placement = dict(region="uksouth", topology="same-zone", server_zone="1", client_zone="1",
+                         ppg_alignment="Aligned")
+
+        def hosts(rtt):
+            return dict(azure=placement, vm1=dict(sku="server-size", sha256={"rdma-bench-server": "a"}),
+                        vm2=dict(sku="client-size", sha256={"rdma-bench-client": "b"},
+                                 network_rtt_us={"rdma": rtt, "data": 87}))
+
+        def measure(point, work):
+            collect.save(work / "bench-client.json", dict(
+                point.archive(), result_version=1, payload_bytes=64, duration_secs=3, total_requests=30,
+                throughput_rps=10, errors=0, cpu_us_per_op=1, peak_rss_kb=1024, latency_us=dict(p50=1, p99=2)))
+
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()) as log, \
+                patch.object(collect, "revision", return_value="test"), \
+                patch.object(collect.ssh_runner, "discover", side_effect=[hosts(r) for r in (40, 41, 42, 43, 44)]), \
+                patch.object(collect.ssh_runner, "launcher", return_value=measure):
+            args = ["sweep", "--profile", "smoke", "--flavor", "tcp", "--output", tmp]
+            cli.main([*args, "--preflight"])
+            self.assertIn("rdma 40 us", log.getvalue())
+            cli.main(args)
+            root, = Path(tmp).iterdir()
+            self.assertEqual(reader.read_environment(root)["azure"], placement)
+            cli.main([*args, "--resume", str(root)])
+            cli.main(["report", str(root)])
+            text = (root / "report.md").read_text()
+            self.assertIn("same-zone, shared PPG: Aligned", text)
+            self.assertIn("rdma 41 us", text)
+            cli.main(args)
+            current, = (path for path in Path(tmp).iterdir() if path != root)
+            cli.main(["report", str(current), "--baseline", str(root)])
+            self.assertIn("rdma 43 us", (current / "comparison.md").read_text())
+            placement.update(server_zone="2", client_zone="2")
+            with self.assertRaisesRegex(ValueError, "environment changed"):
+                cli.main([*args, "--resume", str(root)])
+
     def test_echo_diagnostics_validate_connections_and_aggregate_across_repeats(self):
         settings, (point,) = plan("--profile", "smoke", "--flavor", "tcp", "--echo-diagnostics",
                                   "--connections", "2", "--in-flight", "4", "--repeats", "2")

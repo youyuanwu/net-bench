@@ -153,6 +153,14 @@ the installed supervisor uses the same NIC checks and exclusive lock for
 [DPDK](../bench/dpdk_handoff.py) and [XDP](../bench/xdp_handoff.py). Redeploy with
 `just deploy-dpdk` or `just deploy-xdp` after updating these helpers.
 
+With a [generated Azure inventory](deployment.md#availability-zones-and-proximity-placement),
+discovery rechecks placement and shared PPG alignment using the controller's
+Azure CLI. Before launching endpoints or handing off NICs, the client sends
+five ICMP echoes to each configured private server address (`data_ip` and/or
+`rdma_ip`). All five replies are required. The median RTT is a Linux IP
+baseline, not an RDMA operation or application latency. `--preflight` prints
+the placement and RTT without creating an archive.
+
 ```sh
 just bench collect --profile smoke --preflight
 just bench sweep --preflight --flavor rdma-read,rdma-read-busy,rdma-read-fd \
@@ -426,7 +434,12 @@ Each timestamped directory under `build/bench` (or `--output`) contains:
 - `environment.json`: host details, device information and actual binary
   hashes. On Ubuntu MANA hosts this includes verbs package versions and the
   selected provider filename and SHA-256. RDMA runs record the probed limits.
-  Redeploy after updates.
+  Azure inventories also record the verified region, topology, endpoint zones
+  and shared PPG alignment. Redeploy after updates.
+- `network.json` (Azure): initial median ICMP RTT in microseconds per path.
+  Resume rechecks placement and connectivity but keeps the original RTT.
+  Regular, peak and baseline Markdown reports show these observations when
+  available. Older archives do not infer placement from the current hosts.
 - `results/` and `logs/`: validated per-repeat JSON and endpoint logs
   (successful `run` logs require `--save-logs`).
   Failed attempts go to `failures/` and never enter a median.
@@ -457,7 +470,8 @@ This offline command writes `comparison.md` and `comparison.csv` in the
 current archive only. It validates the raw samples and any shortlists in
 both archives, without reading or replacing their ordinary reports.
 Use two completed net-bench archives with the same runner, logging filter,
-hardware, runtime libraries and provider. Benchmark binary hashes and
+hardware, Azure placement (when recorded), runtime libraries and provider.
+RTT observations may differ. Benchmark binary hashes and
 repository revisions may differ. Both archives must include the endpoint
 hashes for measured families; changes to excluded benchmark executables
 do not affect comparison. Older local collections without a recorded

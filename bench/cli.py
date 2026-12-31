@@ -163,7 +163,9 @@ def main(argv=None):
         if args.preflight:
             if args.resume:
                 raise ValueError("--preflight cannot resume a collection")
-            _, points, excluded = collect.prepare(args, settings, points)
+            hosts, points, excluded = collect.prepare(args, settings, points)
+            if "azure" in hosts:
+                print(report.infrastructure(hosts, hosts["vm2"]["network_rtt_us"]))
             for item in excluded:
                 print(report.exclusion(item.archive()))
             print(f"{len(excluded)} excluded points")

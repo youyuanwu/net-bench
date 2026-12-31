@@ -15,6 +15,17 @@ param sshSource string
 param serverSize string
 param clientSize string = serverSize
 
+type availabilityZone = '' | '1' | '2' | '3'
+
+@description('Server availability zone. Set just one zone for both VMs, or leave both empty for regional placement.')
+param serverZone availabilityZone = ''
+
+@description('Client availability zone. Set a different zone from the server for cross-zone placement.')
+param clientZone availabilityZone = ''
+
+@description('Request a PPG for regional placement. Same-zone always uses one; cross-zone forbids one.')
+param usePpg bool = false
+
 @allowed([
   'rdma'
   'dpdk'
@@ -23,12 +34,26 @@ param clientSize string = serverSize
 param profile string = 'rdma'
 
 var sizes = [serverSize, clientSize]
+var zones = [
+  empty(serverZone) ? clientZone : serverZone
+  empty(clientZone) ? serverZone : clientZone
+]
+var placement = [for zone in zones: empty(zone) ? null : [zone]]
+var topology = empty(zones[0]) ? 'regional' : (zones[0] == zones[1] ? 'same-zone' : 'cross-zone')
+var sharedPpg = topology == 'same-zone' || usePpg
+var tags = {
+  workload: 'net-bench'
+  profile: profile
+  topology: topology
+  ppg: sharedPpg ? 'true' : 'false'
+}
 var dualNic = profile != 'rdma'
 var subnets = dualNic ? ['subnet', 'data'] : ['subnet']
 
 resource nsg 'Microsoft.Network/networkSecurityGroups@2024-05-01' = {
   name: '${namePrefix}-nsg'
   location: location
+  tags: tags
   properties: {
     securityRules: [
       {
@@ -51,6 +76,7 @@ resource nsg 'Microsoft.Network/networkSecurityGroups@2024-05-01' = {
 resource vnet 'Microsoft.Network/virtualNetworks@2024-05-01' = {
   name: '${namePrefix}-vnet'
   location: location
+  tags: tags
   properties: {
     addressSpace: {
       addressPrefixes: [
@@ -72,6 +98,8 @@ resource vnet 'Microsoft.Network/virtualNetworks@2024-05-01' = {
 resource publicIps 'Microsoft.Network/publicIPAddresses@2024-05-01' = [for (size, i) in sizes: {
   name: '${namePrefix}-pip-${i}'
   location: location
+  tags: tags
+  zones: placement[i]
   sku: {
     name: 'Standard'
   }
@@ -84,6 +112,7 @@ resource publicIps 'Microsoft.Network/publicIPAddresses@2024-05-01' = [for (size
 resource nics 'Microsoft.Network/networkInterfaces@2026-07-01' = [for (size, i) in sizes: {
   name: '${namePrefix}-nic-${i}'
   location: location
+  tags: tags
   properties: {
     enableAcceleratedNetworking: true
     enableGuestRdma: profile != 'dpdk'
@@ -107,6 +136,7 @@ resource nics 'Microsoft.Network/networkInterfaces@2026-07-01' = [for (size, i) 
 resource dataNics 'Microsoft.Network/networkInterfaces@2026-07-01' = [for (size, i) in sizes: if (dualNic) {
   name: '${namePrefix}-data-nic-${i}'
   location: location
+  tags: tags
   properties: {
     enableAcceleratedNetworking: true
     enableGuestRdma: false
@@ -124,10 +154,28 @@ resource dataNics 'Microsoft.Network/networkInterfaces@2026-07-01' = [for (size,
   }
 }]
 
+resource ppg 'Microsoft.Compute/proximityPlacementGroups@2024-07-01' = if (sharedPpg) {
+  name: '${namePrefix}-ppg'
+  location: location
+  tags: tags
+  zones: zones[0] == zones[1] ? placement[0] : fail('A proximity placement group cannot span availability zones.')
+  properties: {
+    proximityPlacementGroupType: 'Standard'
+    intent: {
+      vmSizes: union([serverSize], [clientSize])
+    }
+  }
+}
+
 resource vms 'Microsoft.Compute/virtualMachines@2024-07-01' = [for (size, i) in sizes: {
   name: '${namePrefix}-vm-${i}'
   location: location
+  tags: tags
+  zones: placement[i]
   properties: {
+    proximityPlacementGroup: sharedPpg ? {
+      id: ppg.id
+    } : null
     hardwareProfile: {
       vmSize: size
     }
@@ -178,4 +226,15 @@ resource vms 'Microsoft.Compute/virtualMachines@2024-07-01' = [for (size, i) in 
       ] : [])
     }
   }
+}]
+
+output deploymentTopology string = topology
+output deploymentProfile string = profile
+output proximityPlacementGroupId string? = sharedPpg ? ppg.id : null
+output endpoints array = [for (size, i) in sizes: {
+  role: i == 0 ? 'server' : 'client'
+  name: vms[i].name
+  region: location
+  zone: empty(zones[i]) ? null : zones[i]
+  vmSize: size
 }]

@@ -18,7 +18,7 @@
     - name: Install runtime dependencies
       become: true
       ansible.builtin.apt:
-        name: "{{ ['ibverbs-providers', 'ibverbs-utils', 'iproute2', 'librdmacm1', 'openssl']
+        name: "{{ ['ibverbs-providers', 'ibverbs-utils', 'iproute2', 'iputils-ping', 'librdmacm1', 'openssl']
                   + (['libfabric1', 'libfabric-bin'] if 'libfabric' in families else [])
                   + (['ethtool', 'libelf1t64', 'zlib1g'] if xdp_endpoint else []) }}"
         state: present

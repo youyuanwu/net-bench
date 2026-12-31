@@ -106,6 +106,43 @@ On Linux 7.0 the MANA driver exposes RDMA-CM only on port 1, even when
 port 2 reports an active RoCE link. Combined deployments use different NICs;
 the report records the distinct address selection.
 
+### Availability zones and proximity placement
+
+The optional second argument to `azure-validate` and `azure-deploy` selects
+placement independently of the NIC profile. Use the same arguments and
+environment for both commands.
+
+| Preset | Server / client zones | Shared PPG |
+|---|---|---|
+| `auto` (default) | Infer from `AZURE_SERVER_ZONE` and `AZURE_CLIENT_ZONE`; neither means regional, one sets both | Follows the resolved placement |
+| `regional` | Both unset; no zone guarantee | Optional (`AZURE_PPG=true`) |
+| `same-zone` | Both in zone 1 by default; either variable sets the common zone | Always |
+| `cross-zone` | Server 1, client 2 by default; overrides must be distinct | Never |
+
+A single zone can span multiple datacenters. Same-zone pairs always use one
+[proximity placement group](https://learn.microsoft.com/azure/virtual-machines/co-location),
+even with `AZURE_PPG=false`. The group requests both VM sizes in one
+datacenter but does not reserve capacity. Cross-zone rejects `AZURE_PPG=true`.
+Each VM's management public IP follows its zone.
+
+For example, after setting the group, location, SSH source and VM size:
+
+```sh
+just azure-validate combined same-zone
+AZURE_SERVER_ZONE=3 AZURE_CLIENT_ZONE=2 just azure-validate combined cross-zone
+```
+
+Choose logical zones `1`, `2` or `3` supported by the region and each VM
+size. Use a new pair to change placement, not an in-place redeployment.
+The template tags resources with `workload`, `profile`, `topology` and `ppg`.
+Deployment outputs include the profile, topology, PPG ID (if any) and each
+endpoint's role, name, region, zone and size. To inspect placement directly:
+
+```sh
+az vm list -g "$AZURE_RESOURCE_GROUP" \
+    --query '[].{VM:name,Region:location,Zone:zones[0],PPG:proximityPlacementGroup.id}' -o table
+```
+
 ### Azure Boost Guest RDMA
 
 For a new pair, install the Azure CLI with Bicep, sign in with `az login`,
@@ -149,8 +186,17 @@ For `rdma`, the [generator](../infra/azure/inventory.py) checks that `<prefix>-n
 each has one IP configuration. It maps VM 0 to `vm1` (server) and VM 1 to
 `vm2` (client), using the attached public IP for SSH and the private IP
 for benchmarks. It replaces the ignored inventory only after both checks
-succeed. Refresh after changing hosts. `ANSIBLE_INVENTORY` still overrides
+succeed. Refresh after changing hosts or upgrading an old inventory.
+`ANSIBLE_INVENTORY` still overrides
 the generated file for deployment, preparation, testing and benchmarks.
+
+Inventory refresh discovers actual VM placement rather than trusting tags.
+For a shared PPG the controller must have permission to read its colocation
+status. Both refresh and benchmark discovery require `Aligned`; unknown or
+misaligned status, mismatched groups and same-zone VMs without a PPG fail
+the check. Keep the controller signed in to the same Azure subscription.
+Discovery also measures [private-path RTT](usage.md#hardware-preflight).
+Custom inventories without Azure placement metadata skip these checks.
 
 `prepare-rdma` requires privilege escalation and hardware RDMA, not RXE.
 It raises the login's locked-memory limit to one eighth of RAM if lower,

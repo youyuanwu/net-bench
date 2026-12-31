@@ -1,12 +1,14 @@
 """Read-only benchmark host discovery. Ansible runs this file without the workspace."""
 
 import hashlib
+from ipaddress import IPv4Address
 import json
 import os
 from pathlib import Path
 import platform
 import re
 import shutil
+from statistics import median
 import subprocess
 import sys
 
@@ -125,6 +127,17 @@ def mana_provider(devices, role):
     return facts
 
 
+def network_rtt_us(address):
+    target = str(IPv4Address(address))
+    output = subprocess.check_output(
+        ["ping", "-n", "-c", "5", "-i", "0.2", "-W", "1", target],
+        text=True, timeout=8, env=dict(os.environ, LC_ALL="C"))
+    replies = re.findall(r"\btime=([0-9.]+) ms", output)
+    if len(replies) != 5:
+        raise ValueError(f"{target}: expected five timed ICMP replies, got {len(replies)}")
+    return round(median(float(ms) for ms in replies) * 1000, 3)
+
+
 def discover(env):
     cpus = os.sched_getaffinity(0)
     physical, nodes = topology(cpus, subprocess.check_output(["lscpu", "-p=cpu,core,socket,node"], text=True))
@@ -138,6 +151,10 @@ def discover(env):
         facts["rdma_ip"] = env["BENCH_RDMA_IP"]
     families = env["BENCH_FAMILIES"].split(",")
     role = env["BENCH_ROLE"]
+    if role == "client":
+        targets = {path: env.get(f"BENCH_RTT_{path.upper()}") for path in ("data", "rdma")}
+        if any(targets.values()):
+            facts["network_rtt_us"] = {path: network_rtt_us(ip) for path, ip in targets.items() if ip}
     if "xdp" in families or "dpdk" in families:
         facts.update(data_nics(families, json.loads(env["BENCH_DATA_PATH"]), cpus, physical, env["BENCH_DPDK_PAGES"]))
     for family in families:

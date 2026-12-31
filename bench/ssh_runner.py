@@ -33,7 +33,10 @@ def discover(inventory, families, rdma=True):
         extra = {"bench_facts_dir": tmp, "bench_families": families, "bench_rdma": rdma}
         subprocess.run(["ansible-playbook", "-i", inventory, PLAYBOOKS / "bench_facts.yml",
                         "-e", json.dumps(extra)], check=True, timeout=120)
-        return {host: json.loads((Path(tmp) / f"{host}.json").read_text()) for host in ("vm1", "vm2")}
+        hosts = {host: json.loads((Path(tmp) / f"{host}.json").read_text()) for host in ("vm1", "vm2")}
+        if "azure" in hosts["vm2"]:
+            hosts["azure"] = hosts["vm2"].pop("azure")
+        return hosts
 
 
 def ssh_command(host):
