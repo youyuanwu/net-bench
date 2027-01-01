@@ -23,7 +23,7 @@ Remove `--runner ansible` from older commands. Set `ansible_host` for SSH,
 `data_ip` for TCP, QUIC, DPDK and XDP,
 and `rdma_ip` for native RDMA, rsocket and libfabric. With just one private address
 all flavors use it; with neither the runner uses `ansible_host`. Allow
-port 50051 between the hosts, including UDP for `h3-quinn`. Reports distinguish different server addresses,
+port 50051 between the hosts, including UDP for all HTTP/3 flavors. Reports distinguish different server addresses,
 which can belong to the same interface in a custom inventory.
 
 ```sh
@@ -51,6 +51,12 @@ does not change NIC interrupt affinity.
 require structured server events and versioned client results. Run `just deploy`
 for TCP, HTTP/3, RDMA, rsocket and libfabric, `just deploy-dpdk` for DPDK, or `just deploy-xdp`
 for XDP. Existing archives remain readable without redeployment.
+
+`just deploy` includes all four HTTP/3 providers. Install the
+[HTTP/3 build dependencies](development.md#http3-providers) on the controller
+and configure Microsoft's Ubuntu apt feed on both VMs first. Deployment
+installs `libmsquic` and checks that both endpoints accept all four transports.
+Use `--flavor` to choose providers at benchmark time.
 
 ### Whole-trial MANA counters
 

@@ -143,6 +143,16 @@ class AzureInventoryTests(unittest.TestCase):
 
 
 class HostProbeTests(unittest.TestCase):
+    def test_cpu_quota_honors_ancestor_limit_and_rounds_down(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "parent/child").mkdir(parents=True)
+            (root / "membership").write_text("0::/parent/child\n")
+            (root / "cpu.max").write_text("max 100000\n")
+            (root / "parent/cpu.max").write_text("350000 100000\n")
+            (root / "parent/child/cpu.max").write_text("600000 100000\n")
+            self.assertEqual(host_probe.cpu_quota(root, root / "membership"), 3)
+
     def test_icmp_baseline_uses_median_and_rejects_missing_replies(self):
         output = "".join(f"icmp_seq={i} ttl=64 time={ms} ms\n"
                          for i, ms in enumerate(["0.141", "0.033", "0.051", "0.040", "3.210"], 1))

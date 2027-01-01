@@ -16,7 +16,7 @@ compare event-driven I/O with busy polling.
 | Transport | Project | Example flavors | Where to run |
 |---|---|---|---|
 | Kernel TCP | [Tokio](https://github.com/tokio-rs/tokio) | `tcp` | Local loopback or two hosts |
-| HTTP/3 over QUIC (gRPC only) | [tonic-h3](https://github.com/youyuanwu/tonic-h3) | `h3-quinn` | Local loopback or two hosts |
+| HTTP/3 over QUIC (gRPC only) | [tonic-h3](https://github.com/youyuanwu/tonic-h3) | `h3-quinn`, `h3-msquic`, `h3-s2n`, `h3-quiche` | Local loopback or two hosts |
 | Native Rust RDMA | [rdma-io](https://github.com/youyuanwu/rust-rdma-io) | `rdma-read`, `rdma-send` | Local software RDMA (RXE) or two RDMA hosts |
 | Libfabric verbs | [libfabric-io](https://github.com/youyuanwu/rust-libfabric-io) | `fabric-read`, `fabric-send` | RXE or two RDMA hosts |
 | Linux rsocket | [rdma-core](https://github.com/linux-rdma/rdma-core) via [rdma-io-rsocket](https://github.com/youyuanwu/rust-rdma-io/tree/main/rdma-io-rsocket) | `rsocket`, `rsocket-busy` | RXE or two RDMA hosts |
@@ -24,7 +24,7 @@ compare event-driven I/O with busy polling.
 | Userspace TCP over DPDK | [dpdk-net](https://github.com/youyuanwu/rust-dpdk-net) | `dpdk`, `dpdk-adaptive` | Two hosts with dedicated data NICs |
 | Userspace TCP over AF_XDP | [xdp-net](https://github.com/youyuanwu/rust-xdp-net) | `xdp`, `xdp-adaptive`, `xdp-interrupt` | Two hosts with dedicated data NICs |
 
-All flavors support TLS gRPC. All except `h3-quinn` also support echo. HTTP/1.1 over TLS is available on
+All flavors support TLS gRPC. All except HTTP/3 also support echo. HTTP/1.1 over TLS is available on
 kernel TCP and selected native RDMA flavors. See the
 [full transport and polling matrix](docs/transports.md).
 

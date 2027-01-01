@@ -209,7 +209,7 @@ print(json.dumps(mana_counters.snapshot(sys.argv[1])))
         self.inventory = json.dumps(hosts)
         self.measure = self.launcher()
         self.cfg, (self.point,) = grid.plan(cli.parser().parse_args(
-            ["sweep", "--profile", "smoke", "--workload", "grpc", "--flavor", "h3-quinn"]))
+            ["sweep", "--profile", "smoke", "--workload", "grpc", "--flavor", "h3-quiche"]))
         self.executable("server", """
             trap 'echo "{\\"event\\":\\"shutdown\\",\\"status\\":\\"ok\\"}"; exit 0' TERM
             echo '{"event":"ready","backend":"h3","address":"192.0.2.2:50051"}'
@@ -217,13 +217,14 @@ print(json.dumps(mana_counters.snapshot(sys.argv[1])))
         """, "h3")
         self.executable("client", """
             echo "$@" >client.args
-            echo '{"result_version":1,"backend":"h3","flavor":"h3-quinn","mode":"h3","transport":"quinn",
+            test "$SSL_CERT_FILE" = certs/cert.pem || exit 1
+            echo '{"result_version":1,"backend":"h3","flavor":"h3-quiche","mode":"h3","transport":"quiche",
                    "connections":1,"in_flight":1,"threads":1,"duration_secs":3,"payload_bytes":64,
                    "total_requests":30,"throughput_rps":10,"errors":0,"latency_us":{"p50":1,"p99":2},
                    "cpu_us_per_op":10,"peak_rss_kb":1024}'
         """, "h3")
         self.run_point()
-        self.assertIn("--connect 192.0.2.2:50051 --mode h3 --transport quinn", (self.root / "client.args").read_text())
+        self.assertIn("--connect 192.0.2.2:50051 --mode h3 --transport quiche", (self.root / "client.args").read_text())
 
     def test_valid_json_cannot_mask_either_endpoint_failing(self):
         for server, client in ((1, 0), (0, 2)):

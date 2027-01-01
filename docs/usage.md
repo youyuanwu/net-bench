@@ -110,7 +110,7 @@ Override timing with `--warmup`, `--duration` and `--repeats`.
 ### TLS gRPC
 
 `--workload grpc` runs the same unary [Greeter](../crates/bench-common/proto/greeter.proto)
-over HTTP/2 with OpenSSL or HTTP/3 with Quinn and rustls. `--payload` sets the number
+over HTTP/2 with OpenSSL or HTTP/3 with the selected QUIC provider. `--payload` sets the number
 of bytes in the request name; the reply prefixes it with `Hello `.
 `--in-flight` sets concurrent RPCs per connection, not the number of sockets.
 The client establishes TLS before warmup. TCP, native RDMA, rsocket and
@@ -118,7 +118,7 @@ libfabric use Tonic channels. DPDK and XDP use the same generated Tonic
 service and client with queue-local Hyper HTTP/2 connections so sockets
 never move between workers. No kernel TCP relay is involved.
 
-`h3-quinn` uses [HTTP/3](transports.md#http3-over-quic) over UDP. The
+The `h3-*` flavors use [HTTP/3](transports.md#http3-over-quic) over UDP. The
 client verifies a Greeter reply on each connection before timing, even
 with zero warmup. This is a different workload from the original tonic-h3
 byte-echo benchmark. Compare against `tcp` in the same sweep, not historical
@@ -130,7 +130,8 @@ use `peak --workload grpc` for unpaced peak discovery. `collect` remains echo-on
 ### Workers and local devices
 
 For `run`, `collect` and `sweep`, `--threads` is the worker count per endpoint,
-default 1. On a DPDK server each worker owns one hardware queue and runs on
+default 1, except for [MsQuic CPU budgets](#msquic-cpu-budgets).
+On a DPDK server each worker owns one hardware queue and runs on
 a separate physical core. Run each CPU budget separately. Locally the two processes get
 disjoint sets of that many physical cores. TCP-only runs use loopback;
 mixed runs use the selected RXE interface address. A local RDMA run needs
@@ -144,6 +145,44 @@ warmup and unrelated traffic). For libfabric, the throughput change uses
 the native median at the same load, transport and completion mode. Select
 both flavors explicitly, e.g. `rdma-read-busy,fabric-read-busy`.
 An absent or excluded native control yields `n/a`, not a different baseline.
+
+### MsQuic CPU budgets
+
+`h3-msquic` uses both Tokio application workers and a native QUIC worker
+pool. For this flavor `--threads` is the **total physical CPU budget per
+endpoint**, not the size of each pool. The controller resolves the split
+before launch. Other providers keep their existing scheduling.
+
+MsQuic-only `run` and `sweep` default to `--cpu-budget auto`. Local runs
+divide the allowed physical cores evenly between server and client, excluding
+SMT siblings. SSH uses the smaller host capacity with host-specific CPU IDs.
+Discovery respects the process affinity mask and visible cgroup v2 CPU quotas
+rounded down to whole cores. Mixed sweeps still default to one worker and
+`peak` still searches one and two workers. For a comparison including MsQuic,
+`--cpu-budget N` or `--cpu-budget auto` replaces `--threads` with a single
+budget for all selected TCP and HTTP/3 flavors.
+
+| `--cpu-policy` | MsQuic placement |
+|---|---|
+| `auto` (default) | Share one CPU. For larger budgets, dedicate up to half the CPUs (rounded down), at most one per connection, to QUIC. Give the remainder to Tokio. |
+| `shared` | Both pools use the same set, with one worker per pool per CPU. |
+| `dedicated` | Use disjoint CPU sets, half for QUIC rounded down and the rest for Tokio. Requires at least two CPUs. |
+
+```sh
+# Inspect the actual CPU IDs without running a benchmark.
+just bench run --local --workload grpc --flavor h3-msquic --preflight
+# Compare on two cores per endpoint, with one application and one native MsQuic worker.
+just bench sweep --local --profile smoke --workload grpc \
+    --flavor tcp,h3-quinn,h3-msquic --cpu-budget 2 --in-flight 32
+# Override the dedicated split.
+just bench run --local --workload grpc --flavor h3-msquic \
+    --cpu-budget 4 --app-workers 1 --quic-workers 3 --connections 4
+```
+
+Set both worker counts together. They must sum to the budget. The split
+stays fixed during each trial. `--dry-run` does not discover CPUs; use
+`--preflight` for resolved masks. Plans, samples and Markdown reports retain
+the placement. Client CPU measurements include native threads.
 
 ## Hardware preflight
 
@@ -408,7 +447,7 @@ just bench ab --bin-a build/before --bin-b build/after --workload grpc --repeats
 
 Each directory needs `rdma-bench-{server,client}` for TCP, native RDMA
 or rsocket, `libfabric-bench-{server,client}` for fabric flavors, or
-`h3-bench-{server,client}` for Quinn. Only RDMA, rsocket and libfabric
+`h3-bench-{server,client}` built with the selected HTTP/3 providers. Only RDMA, rsocket and libfabric
 require local RXE. Use `--bin-a DIR` alone with
 `--compare-echo-diagnostics` to use one custom build for both arms.
 With two builds, `--echo-diagnostics` enables it on both, while

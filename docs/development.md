@@ -22,9 +22,9 @@ All endpoint builds require `protoc` and OpenSSL development headers.
 Local runs use `taskset` from `util-linux` and need two physical cores per
 configured worker, one for each endpoint. TLS runs also use `openssl`.
 
-- **HTTP/3:** The Quinn backend uses rustls with AWS-LC. Install `build-essential`,
-  `cmake` and `pkg-config` in addition to `protobuf-compiler` and `libssl-dev`.
-  No RDMA libraries or system QUIC runtime are needed for a Quinn-only run.
+- **HTTP/3:** Install `build-essential`, `cmake`, `libclang-dev` and `pkg-config`
+  in addition to `protobuf-compiler` and `libssl-dev`. All HTTP/3 runs require
+  [MsQuic](#http3-providers), but no RDMA libraries.
 - **RXE:** Install `iproute2` for `rdma` and `ip`, and `ibverbs-utils` for
   `ibv_devinfo`. Configure an active software RDMA link before running.
   See [rdma-io](../rdma-io/README.md).
@@ -71,6 +71,48 @@ cargo build --locked --release -j 2 -p xdp-net-bench
 cargo test --locked --release -j 2 --workspace
 ```
 
+### HTTP/3 providers
+
+Every HTTP/3 build includes Quinn, MsQuic, s2n-quic and Quiche in the same
+client/server pair. Use `--flavor` at runtime to select the providers to measure.
+Quiche builds BoringSSL and needs CMake, a C++ compiler and libclang.
+
+Install Microsoft's `libmsquic` package on the build and execution hosts.
+On Ubuntu 24.04 or 26.04 amd64, register the Microsoft apt repository once
+if it isn't already configured, then install the version used in CI:
+
+```sh
+. /etc/os-release
+curl -fsSL "https://packages.microsoft.com/config/ubuntu/$VERSION_ID/packages-microsoft-prod.deb" \
+    -o packages-microsoft-prod.deb
+sudo dpkg -i packages-microsoft-prod.deb
+rm packages-microsoft-prod.deb
+sudo apt-get update
+sudo apt-get install libmsquic=2.5.8
+```
+
+On the build host only, if the package provides just the versioned library,
+give the linker an unversioned name in a local directory:
+
+```sh
+mkdir -p build/msquic/lib
+ln -sf /usr/lib/x86_64-linux-gnu/libmsquic.so.2 build/msquic/lib/libmsquic.so
+export LIBRARY_PATH="$PWD/build/msquic/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
+```
+
+For an extracted SDK, include the directory containing `libmsquic.so.2`
+in `LD_LIBRARY_PATH` too. Quiche clients require `SSL_CERT_FILE` to match `--cert`;
+the local runner and SSH supervisor set it for the client process.
+When invoking either MsQuic binary directly, supply `--app-cpus` and
+`--quic-cpus` as comma-separated logical CPU IDs. The sets must be identical
+or disjoint and their union must contain `--threads` CPUs. The controller
+[selects and supplies these masks](usage.md#msquic-cpu-budgets) automatically.
+
+```sh
+just bench sweep --local --profile smoke --workload grpc \
+    --flavor tcp,h3-quinn,h3-msquic,h3-s2n,h3-quiche --in-flight 1,32
+```
+
 ## Rust endpoints
 
 - [rdma-bench](../crates/rdma-bench) builds `rdma-bench-{client,server}` for
@@ -78,7 +120,7 @@ cargo test --locked --release -j 2 --workspace
 - [libfabric-bench](../crates/libfabric-bench) builds `libfabric-bench-{client,server}`
   for verbs streams with shared Tokio scheduling.
 - [h3-bench](../crates/h3-bench) builds `h3-bench-{client,server}` for
-  unary gRPC over HTTP/3 using Quinn.
+  unary gRPC over HTTP/3 using all four providers.
 - [dpdk-bench](../crates/dpdk-bench) builds `dpdk-bench-{client,server}` for
   userspace TCP over DPDK.
 - [xdp-bench](../crates/xdp-bench) builds `xdp-bench-{client,server}` for

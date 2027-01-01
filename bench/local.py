@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 
 import lifecycle
+from host_probe import cpu_quota
 import rdma_probe
 from backends import adapter
 from backends.verbs import local_fabric_facts
@@ -23,6 +24,11 @@ def environment(device, threads, rdma):
     for cpu in sorted(os.sched_getaffinity(0)):
         siblings = Path(f"/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list")
         cores.setdefault(siblings.read_text().strip(), cpu)
+    if threads is None:
+        quota = cpu_quota()
+        threads = (len(cores) if quota is None else min(len(cores), quota)) // 2
+        if not threads:
+            raise ValueError("auto CPU budget requires two available physical cores within the CPU quota")
     if len(cores) < 2 * threads:
         raise ValueError(f"need {2 * threads} physical cores in the allowed CPU set")
     cpus = list(cores.values())[-2 * threads:]
@@ -85,6 +91,8 @@ def launcher(binaries, env, rust_log):
             server = subprocess.Popen(command("server", bind), stdout=stdout, stderr=stderr, env=child_env)
             try:
                 addr = lifecycle.wait_ready(server, events, point.flavor.backend, bind, 10)
+                if point.flavor.name == "h3-quiche":
+                    child_env["SSL_CERT_FILE"] = str(cert)
                 with (directory / "bench-client.json").open("w") as output, (directory / "client.log").open("w") as errors:
                     subprocess.run(command("client", addr),
                                    stdout=output, stderr=errors, check=True, env=child_env,

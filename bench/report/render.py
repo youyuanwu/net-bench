@@ -32,6 +32,22 @@ def workload_label(point):
     return f"{point['workload']} / {point['case']}" if "case" in point else point["workload"]
 
 
+def msquic_placement(points):
+    allocations = defaultdict(set)
+    for p in points:
+        if "server_quic_cpus" in p:
+            row = (f"| {p['threads']} | {p['cpu_policy']} | {p['app_workers']} / {p['quic_workers']} | "
+                   f"`{p['server_app_cpus']}` / `{p['server_quic_cpus']}` | "
+                   f"`{p['client_app_cpus']}` / `{p['client_quic_cpus']}` |")
+            allocations[row].add(p["connections"])
+    if not allocations:
+        return []
+    return ["", "MsQuic placement (application / native QUIC). The CPU budget is per endpoint.", "",
+            "| Budget | Policy | Workers | Server CPUs | Client CPUs | Connections |",
+            "|---:|---|---|---|---|---|",
+            *(f"{row} {', '.join(map(str, sorted(counts)))} |" for row, counts in allocations.items()), ""]
+
+
 def infrastructure(hosts, rtt):
     placement = hosts["azure"]
     endpoints = []
@@ -126,6 +142,7 @@ def paired(directory, plan, rows, pairs):
     lines = ["# Local A/B benchmark", "",
              f"{settings['repeats']} pairs per load, alternating AB and BA. "
              f"Warmup {settings['warmup']} s, measured {settings['duration']} s."]
+    lines.extend(msquic_placement(plan["points"]))
     for arm in "AB":
         diagnostics = plan["points"][0].get("diagnostics") or (arm == "B" and settings["compare_echo_diagnostics"])
         lines.append(f"- {arm}: `{plan['binaries'][arm]}`, echo diagnostics {'on' if diagnostics else 'off'}.")
@@ -169,6 +186,7 @@ def comparison(directory, baseline, plan, previous, rows):
         revisions = ", ".join(f"{k} `{v}`" for k, v in archive["revisions"].items())
         lines.append(f"- {label}: `{path.name}`, {archive['settings']['repeats']} repeat(s). {revisions}")
         lines.extend(archived_infrastructure(path))
+    lines.extend(msquic_placement(plan["points"]))
     if private_mana(plan):
         lines.append("- Both collections used the private MANA CQ rearm backport (`2e9811b6`).")
         if any(p["backend"] == "rsocket" for p in plan["points"]):
@@ -222,6 +240,7 @@ def summary(directory, plan, rows):
              f"{settings['profile']} / {settings['runner']} / {settings['threads']} worker(s) per endpoint / "
              f"median of {settings['repeats']} run(s). CPU and RSS are client-side.", "",
              "Revisions: " + ", ".join(f"{k} `{v}`" for k, v in plan["revisions"].items())]
+    lines.extend(msquic_placement(points))
     thresholds = defaultdict(set)
     if plan.get("schema_version") == 2:
         for point in points:
@@ -361,6 +380,7 @@ def peak(directory, plan, rows, winners, grpc, payload):
     if grpc:
         lines.extend(["Unary gRPC over TLS. Payload Gbit/s and CPU s/GiB count the request name once per "
                       "completed RPC, excluding the reply and protocol overhead. This is not wire bandwidth.", ""])
+    lines.extend(msquic_placement(plan["points"]))
     rate = "RPC/s" if grpc else "Req/s"
     extra = " Payload Gbit/s | CPU s/GiB |" if grpc else ""
     lines.extend([f"| Backend | Flavor | Workers | Connections | In-flight | {rate} | p99 us | CPU us/op |" + extra,

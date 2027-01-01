@@ -21,12 +21,12 @@ import preflight
 import rdma_probe
 import report
 from archive import reader, writer
-from backends import adapter
+from backends import adapter, msquic
 from experiment.execute import run_trials
 from experiment.schedule import repeated
 from model import Nic
 
-ECHO_FLAVORS = [name for name in grid.FLAVORS if name != "h3-quinn"]
+ECHO_FLAVORS = [name for name, flavor in grid.FLAVORS.items() if flavor.backend != "h3"]
 
 
 def plan(*args):
@@ -265,14 +265,73 @@ class FlavorTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "h3-quinn does not support"):
                     cli.main([*cmd, "--flavor", "h3-quinn", "--preflight"])
             prepare.assert_not_called()
-        args = cli.parser().parse_args(["peak", "--workload", "grpc", "--local", "--flavor", "h3-quinn",
+        names = "h3-quinn,h3-msquic,h3-s2n,h3-quiche"
+        args = cli.parser().parse_args(["peak", "--workload", "grpc", "--local", "--flavor", names,
                                         "--connections", "2", "--in-flight", "4", "--threads", "1"])
         settings, points = peak.plan(args)
-        with patch.object(local, "discover", return_value={}) as discover:
-            _, (point,), excluded = collect.prepare(args, settings, points)
+        with patch.object(local, "discover", return_value=dict(server_cpus=[2], client_cpus=[6])) as discover, \
+                patch.object(msquic, "cpu_quota", return_value=None):
+            _, points, excluded = collect.prepare(args, settings, points)
         self.assertFalse(excluded)
         discover.assert_called_once_with(None, 1, False, ["h3"])
-        self.assertEqual(point.archive()["transport"], "quinn")
+        self.assertEqual([p.archive()["transport"] for p in points], ["quinn", "msquic", "s2n", "quiche"])
+        self.assertEqual(points[1].msquic_cpu.masks("client"), ("6", "6"))
+        self.assertTrue(all(p.msquic_cpu is None for p in points if p.flavor.transport != "msquic"))
+
+    def test_msquic_automatic_budget_uses_smaller_host_and_records_both_masks(self):
+        hosts = {"vm1": {"msquic_cpus": [0, 2, 4, 6, 8]}, "vm2": {"msquic_cpus": [3, 5, 7, 9]}}
+        argv = ["sweep", "--profile", "smoke", "--workload", "grpc", "--flavor", "h3-msquic",
+                "--cpu-budget", "auto", "--connections", "1,4"]
+        with patch.object(collect.ssh_runner, "discover", return_value=hosts), \
+                patch.object(collect, "revision", return_value="test"), tempfile.TemporaryDirectory() as tmp, \
+                contextlib.redirect_stdout(io.StringIO()):
+            args = cli.parser().parse_args([*argv, "--output", tmp])
+            msquic.configure(args)
+            directory, saved, _, (one, four) = collect.start(args, *grid.plan(args))
+            self.assertEqual(reader.read_plan(directory), saved)
+            self.assertEqual(saved["settings"]["threads"], 4)
+            self.assertEqual(one.msquic_cpu.masks("server"), ("2,4,6", "8"))
+            self.assertEqual(four.archive()["client_quic_cpus"], "7,9")
+            for role, app, quic in (("client", "3,5", "7,9"), ("server", "2,4", "6,8")):
+                spec = adapter(four).endpoint(four, role, "192.0.2.1:50051")
+                flags = dict(zip(spec.arguments[::2], spec.arguments[1::2], strict=True))
+                self.assertEqual((flags["--app-cpus"], flags["--quic-cpus"]), (app, quic))
+
+    def test_msquic_shared_dedicated_and_custom_cpu_budgets(self):
+        argv = ["run", "--local", "--workload", "grpc", "--flavor", "h3-msquic", "--connections", "4"]
+        for options, split in [
+            (["--cpu-budget", "3"], ("dedicated", 2, 1)),
+            (["--threads", "2", "--cpu-policy", "shared"], ("shared", 2, 2)),
+            (["--cpu-budget", "4", "--app-workers", "1", "--quic-workers", "3"], ("dedicated", 1, 3)),
+        ]:
+            with self.subTest(options=options), contextlib.redirect_stdout(io.StringIO()) as preview:
+                cli.main([*argv, *options, "--dry-run"])
+                policy, app, native = split
+                self.assertIn(f"cpu_policy={policy} app_workers={app} quic_workers={native}", preview.getvalue())
+        with patch.object(collect, "prepare") as prepare:
+            for options in (["--threads", "1", "--cpu-policy", "dedicated"], ["--app-workers", "1"],
+                            ["--cpu-budget", "2", "--app-workers", "2", "--quic-workers", "1"],
+                            ["--flavor", "h3-quinn", "--cpu-policy", "dedicated"]):
+                with self.subTest(options=options), self.assertRaises(ValueError):
+                    cli.main([*argv, *options, "--preflight"])
+            prepare.assert_not_called()
+
+    def test_msquic_alone_auto_detects_without_expanding_a_mixed_run(self):
+        argv = ["sweep", "--profile", "smoke", "--workload", "grpc", "--flavor"]
+        with contextlib.redirect_stdout(io.StringIO()) as preview:
+            cli.main([*argv, "h3-msquic", "--dry-run"])
+        self.assertIn("threads=auto cpu_policy=auto", preview.getvalue())
+        with contextlib.redirect_stdout(io.StringIO()) as preview:
+            cli.main([*argv, "tcp,h3-msquic", "--dry-run"])
+        self.assertIn("threads=1 cpu_policy=shared", preview.getvalue())
+
+    def test_msquic_auto_local_budget_splits_quota_and_excludes_smt_siblings(self):
+        with patch("os.sched_getaffinity", return_value=set(range(12))), \
+                patch.object(Path, "read_text", side_effect=[str(i // 2) for i in range(12)]), \
+                patch.object(local, "cpu_quota", return_value=5):
+            env = local.environment(None, None, False)
+        self.assertEqual(env["server_cpus"], [4, 8])
+        self.assertEqual(env["client_cpus"], [6, 10])
 
     def test_default_tls_comparisons_and_http_depth(self):
         _, points = plan("--workload", "grpc,http1", "--connections", "1", "--payload", "64")

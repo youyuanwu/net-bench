@@ -125,6 +125,26 @@ class ManaFix:
 
 
 @dataclass(frozen=True)
+class MsQuicCpu:
+    policy: str
+    app_workers: int
+    quic_workers: int
+    server: tuple[int, ...] = ()
+    client: tuple[int, ...] = ()
+
+    def masks(self, role: Role) -> tuple[str, str]:
+        cpus = self.server if role == "server" else self.client
+        return cpu_list(cpus[:self.app_workers]), cpu_list(cpus[-self.quic_workers:])
+
+    def archive(self) -> dict:
+        data = dict(cpu_policy=self.policy, app_workers=self.app_workers, quic_workers=self.quic_workers)
+        if self.server:
+            for role in ("server", "client"):
+                data[f"{role}_app_cpus"], data[f"{role}_quic_cpus"] = self.masks(role)
+        return data
+
+
+@dataclass(frozen=True)
 class BenchmarkPoint:
     load: Load
     flavor: Flavor
@@ -141,6 +161,7 @@ class BenchmarkPoint:
     ring_recv_window: int = 0
     mana_counters: bool = False
     dpdk_compact: bool = False
+    msquic_cpu: MsQuicCpu | None = None
 
     def nic(self, role: Role) -> Nic:
         binding = self.server if role == "server" else self.client
@@ -199,6 +220,8 @@ class BenchmarkPoint:
             data["mana_counters"] = "port-1"
         if self.dpdk_compact:
             data["dpdk_compact"] = COMPACT_BELOW
+        if self.msquic_cpu:
+            data.update(self.msquic_cpu.archive())
         for role, binding in (("server", self.server), ("client", self.client)):
             if isinstance(binding, Nic):
                 prefix = ("" if role == "server" else "client_") + f.backend + "_"

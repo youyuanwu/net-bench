@@ -17,7 +17,10 @@ path = "src/server.rs"
 [dependencies]
 bench-common.workspace = true
 clap.workspace = true
+h3.workspace = true
+h3-util.workspace = true
 http.workspace = true
+nix.workspace = true
 quinn.workspace = true
 rustls.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "signal"] }

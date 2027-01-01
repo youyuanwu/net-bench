@@ -14,9 +14,10 @@ LATENCY_FLAVORS = {
     "latency-busy": ("rdma-read-busy", "fabric-read-busy", "rsocket-busy", "dpdk", "xdp"),
 }
 PRIMARY = (*REGULAR, "dpdk", "xdp")
+H3_TRANSPORTS = ("quinn", "msquic", "s2n", "quiche")
 FLAVORS = {f.name: f for f in (
     Flavor("tcp", "tcp", "tcp", None),
-    Flavor("h3-quinn", "h3", "quinn", None),
+    *(Flavor(f"h3-{transport}", "h3", transport, None) for transport in H3_TRANSPORTS),
     Flavor("rsocket", "rsocket", "rsocket", "blocking", "blocking"),
     Flavor("rsocket-busy", "rsocket", "rsocket", "busy-poll"),
     Flavor("xdp", "xdp", "tcp", "busy", "queue"),
@@ -60,7 +61,7 @@ def settings_for(args) -> Settings:
     defaults = PROFILES[args.profile]
     settings = Settings(
         profile="single" if single else args.profile, runner="local" if args.local else "ssh",
-        threads=args.threads,
+        threads=args.threads or 1,
         warmup=defaults["warmup"] if args.warmup is None else args.warmup,
         duration=args.duration or defaults["duration"], repeats=args.repeats or defaults["repeats"],
         rates=tuple(args.rate or ()),

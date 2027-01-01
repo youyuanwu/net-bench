@@ -27,6 +27,24 @@ def topology(cpus, text):
     return list(physical.values()), len(nodes)
 
 
+def cpu_quota(root=Path("/sys/fs/cgroup"), membership=Path("/proc/self/cgroup")):
+    """Whole cores permitted by the tightest visible cgroup v2 CPU limit."""
+    entry = next((s[3:] for s in membership.read_text().splitlines() if s.startswith("0::")), None)
+    if entry is None:
+        return None
+    limit = None
+    group = root / os.path.normpath(entry).lstrip("/")
+    while group.is_relative_to(root):
+        path = group / "cpu.max"
+        if path.is_file():
+            quota, period = path.read_text().split()
+            if quota != "max":
+                count = int(quota) // int(period)
+                limit = count if limit is None else min(count, limit)
+        group = group.parent
+    return limit
+
+
 def digest(path):
     sha = hashlib.sha256()
     with path.open("rb") as binary:
@@ -150,6 +168,8 @@ def discover(env):
     if env["BENCH_RDMA_IP"] and env["BENCH_RDMA_IP"] != facts["address"]:
         facts["rdma_ip"] = env["BENCH_RDMA_IP"]
     families = env["BENCH_FAMILIES"].split(",")
+    if "h3" in families:
+        facts["msquic_cpus"] = physical[:cpu_quota()]
     role = env["BENCH_ROLE"]
     if role == "client":
         targets = {path: env.get(f"BENCH_RTT_{path.upper()}") for path in ("data", "rdma")}

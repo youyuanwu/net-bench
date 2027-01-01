@@ -66,6 +66,11 @@ class Backend:
         if flavor.completion:
             args.extend(["--completion-mode", flavor.completion])
         args.extend(["--threads", str(load.threads), *load_args(load)])
+        if point.msquic_cpu:
+            app, quic = point.msquic_cpu.masks(role)
+            if not app or not quic:
+                raise ValueError(f"missing {role} MsQuic CPU placement")
+            args.extend(["--app-cpus", app, "--quic-cpus", quic])
         if point.ring_queue_depth:
             args.extend(["--ring-max-msg", str(point.ring_max_msg), "--ring-queue-depth", str(point.ring_queue_depth)])
         if point.ring_capacity:

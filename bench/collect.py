@@ -7,7 +7,7 @@ import subprocess
 
 from archive import writer
 from archive.writer import save as save
-from backends import NIC_BACKENDS, adapter
+from backends import NIC_BACKENDS, adapter, msquic
 from experiment.execute import run_trials
 from experiment.schedule import repeated
 import local
@@ -53,9 +53,11 @@ def prepare(args, settings: Settings, points: list[BenchmarkPoint]):
     families = sorted({adapter(p).family for p in points})
     rdma = any(adapter(p).uses_rdma for p in points)
     if args.local:
-        hosts = local.discover(args.device, settings.threads, rdma, families)
+        threads = None if args.cpu_budget == "auto" else settings.threads
+        hosts = local.discover(args.device, threads, rdma, families)
     else:
         hosts = ssh_runner.discover(args.inventory, families, rdma=rdma)
+    points = msquic.resolve(args, points, hosts)
     eligible, excluded = preflight.partition(points, hosts, args.local, args.server_device, args.client_device)
     return hosts, eligible, excluded
 
@@ -69,6 +71,9 @@ def start(args, settings: Settings, points: list[BenchmarkPoint]):
         if any(p.flavor.backend == backend for p in points):
             revisions[f"{backend}-net"] = revision(ROOT / f"{backend}-net")
     hosts, points, excluded = prepare(args, settings, points)
+    if args.cpu_budget == "auto":
+        threads = points[0].load.threads
+        settings = replace(settings, threads=threads, thread_counts=(threads,) if settings.thread_counts else ())
     if not args.local and hosts["vm1"].get("rdma_ip"):
         settings = replace(settings, split_networks=True)
     for item in excluded:

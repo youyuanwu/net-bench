@@ -13,7 +13,7 @@ import collect
 import grid
 import peak
 import report
-from backends import adapter
+from backends import adapter, msquic
 from backends.base import STREAM_MODES
 
 
@@ -44,12 +44,22 @@ def load_options(p, *, single=False, named=False, search=False, paired=False):
                                  help="echo only: disable diagnostics for A and enable them for B")
     p.add_argument("--flavor", type=axis(grid.FLAVORS), default=["rdma-read"] if single else None,
                    help=("one of: " if single else "comma-separated: ") + ", ".join(grid.FLAVORS))
+    workers = p.add_mutually_exclusive_group()
+    if not named and not paired:
+        workers.add_argument("--cpu-budget", type=lambda v: v if v == "auto" else number(v),
+                             help="MsQuic comparison: CPUs per endpoint, or auto for the available physical cores")
+        p.add_argument("--cpu-policy", choices=("auto", "shared", "dedicated"),
+                       help="MsQuic application/native CPU placement (default: auto)")
+        p.add_argument("--app-workers", type=number, help="explicit MsQuic application worker count")
+        p.add_argument("--quic-workers", type=number, help="explicit MsQuic native worker count")
+    else:
+        p.set_defaults(cpu_budget=None, cpu_policy=None, app_workers=None, quic_workers=None)
     if search:
         p.add_argument("--workload", choices=("echo", "grpc"), default="echo", help="one workload (default: echo)")
         p.add_argument("--payload", type=number, default=64, help="one payload in bytes (default: 64; use 65536 for bandwidth)")
         p.add_argument("--connections", type=axis(), help="total connection counts (default depends on workload and payload)")
         p.add_argument("--in-flight", type=axis(), help="per-connection depths (default depends on workload and payload)")
-        p.add_argument("--threads", type=axis(), default=(1, 2), help="worker counts per endpoint (default: 1,2)")
+        workers.add_argument("--threads", type=axis(), default=(1, 2), help="worker counts per endpoint (default: 1,2)")
     elif named:
         p.add_argument("--case", type=axis(grid.CASES),
                        help="comma-separated echo cases: " + ", ".join(grid.CASES) +
@@ -62,7 +72,7 @@ def load_options(p, *, single=False, named=False, search=False, paired=False):
         rate_help = "total target req/s" if single else "one total target req/s or a comma-separated rate sweep"
         p.add_argument("--rate", type=axis(), help=rate_help)
     if not search:
-        p.add_argument("--threads", type=number, default=1, help="workers per endpoint")
+        workers.add_argument("--threads", type=number, help="workers per endpoint (CPU budget for MsQuic)")
         p.add_argument("--warmup", type=lambda value: number(value, 0))
         p.add_argument("--duration", type=number)
     if not paired:
@@ -92,7 +102,7 @@ def load_options(p, *, single=False, named=False, search=False, paired=False):
 def parser():
     root = argparse.ArgumentParser(prog="just bench", description=__doc__)
     commands = root.add_subparsers(dest="command", required=True)
-    commands.add_parser("build", help="build both release binary pairs from the locked workspace")
+    commands.add_parser("build", help="build RDMA, libfabric and HTTP/3 release binaries")
     render = commands.add_parser("report", help="regenerate reports or compare two archives offline")
     render.add_argument("directory", type=Path)
     render.add_argument("--baseline", type=Path, help="compare against a previous collection with the same environment and loads")
@@ -144,7 +154,10 @@ def main(argv=None):
         paired = args.command == "ab"
         if paired:
             ab.validate_options(args)
+        msquic.configure(args)
         settings, points = peak.plan(args) if search else grid.plan(args)
+        if args.dry_run:
+            points = msquic.resolve(args, points)
         if not paired and args.mana_counters:
             if args.local or not all(adapter(p).uses_rdma for p in points):
                 raise ValueError("--mana-counters requires SSH and RDMA-only flavors")
@@ -173,9 +186,17 @@ def main(argv=None):
             records = [point.archive() for point in points]
             if search:
                 records, summary = peak.preview(settings, records)
+            if args.dry_run and args.cpu_budget == "auto":
+                for record in records:
+                    record["threads"] = "auto"
+                    if record["flavor"] == "h3-msquic":
+                        record["cpu_policy"] = args.cpu_policy or "auto"
+                        if args.app_workers:
+                            record.update(app_workers=args.app_workers, quic_workers=args.quic_workers)
             fields = ("flavor", "workload", "case", "payload", "connections", "in_flight", "threads", "target_rps",
                       "diagnostics", "completion_mode", "mana_provider", "mana_counters", "poll_mode", "idle_poll_threshold",
-                      "dpdk_compact", "dpdk_cores", "client_dpdk_cores", "xdp_mode",
+                      "cpu_policy", "app_workers", "quic_workers", "server_app_cpus", "server_quic_cpus",
+                      "client_app_cpus", "client_quic_cpus", "dpdk_compact", "dpdk_cores", "client_dpdk_cores", "xdp_mode",
                       "xdp_io", "xdp_cores", "xdp_vf", "client_xdp_vf")
             for p in records:
                 print(" ".join(f"{k}={p[k]}" for k in fields if k in p))

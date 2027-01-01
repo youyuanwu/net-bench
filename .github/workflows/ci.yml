@@ -24,12 +24,16 @@ jobs:
 
       - name: Install system dependencies
         run: |
+          curl -fsSL https://packages.microsoft.com/config/ubuntu/26.04/packages-microsoft-prod.deb -o "$RUNNER_TEMP/microsoft-prod.deb"
+          echo "b2e7c6b9328e0c6a68bfe5d0045be90ceb192b32e0ca906c6c529b9012726f39  $RUNNER_TEMP/microsoft-prod.deb" | sha256sum -c -
+          sudo dpkg -i "$RUNNER_TEMP/microsoft-prod.deb"
           sudo apt-get update
           sudo apt-get install -y \
             libibverbs-dev \
             librdmacm-dev \
             libfabric-dev \
             clang \
+            cmake \
             libclang-dev \
             libelf-dev \
             m4 \
@@ -37,7 +41,10 @@ jobs:
             libdpdk-dev \
             libjitterentropy3-dev \
             libssl-dev \
+            libmsquic=2.5.8 \
             pkgconf
+          ln -s /usr/lib/x86_64-linux-gnu/libmsquic.so.2 "$RUNNER_TEMP/libmsquic.so"
+          echo "LIBRARY_PATH=$RUNNER_TEMP" >> "$GITHUB_ENV"
 
       - uses: taiki-e/install-action@protoc
 
@@ -60,5 +67,7 @@ jobs:
       - name: TCP echo smoke test
         run: python3 bench/cli.py run --local --flavor tcp --warmup 0 --duration 1
 
-      - name: HTTP/3 gRPC smoke test
-        run: python3 bench/cli.py run --local --workload grpc --flavor h3-quinn --connections 2 --in-flight 4 --warmup 0 --duration 1
+      - name: Smoke test all HTTP/3 providers
+        run: |
+          python3 bench/cli.py sweep --local --profile smoke --workload grpc \
+            --flavor h3-quinn,h3-msquic,h3-s2n,h3-quiche --connections 2 --in-flight 32 --warmup 0 --duration 1

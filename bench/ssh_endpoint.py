@@ -83,6 +83,8 @@ def main():
     fabric = family == "libfabric"
     if fabric:
         os.environ.setdefault("FI_MR_CACHE_MONITOR", "disabled")
+    if family == "h3" and role == "client" and args[args.index("--transport") + 1] == "quiche":
+        os.environ["SSL_CERT_FILE"] = args[args.index("--cert") + 1]
     timeout = int(timeout)
     memory = Path("/proc/meminfo").read_text().splitlines()
     available = next(int(line.split()[1]) // 1024 for line in memory if line.startswith("MemAvailable:"))

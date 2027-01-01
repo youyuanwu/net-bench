@@ -18,6 +18,8 @@ ctrlc = { version = "3", features = ["termination"] }
 dpdk-net = { path = "dpdk-net/dpdk-net" }
 dpdk-net-util = { path = "dpdk-net/dpdk-net-util" }
 futures-util = { version = "0.3", features = ["io"] }
+h3 = "0.0.8"
+h3-util = { path = "tonic-h3/h3-util" }
 hdrhistogram = "7"
 http = "1"
 http-body-util = "0.1"
@@ -39,7 +41,7 @@ tokio = { version = "1", features = ["io-util", "macros", "rt", "time"] }
 tokio-openssl = "0.6"
 tokio-util = { version = "0.7", features = ["compat"] }
 tonic = { version = "0.14", default-features = false, features = ["codegen", "channel"] }
-tonic-h3 = { path = "tonic-h3/tonic-h3", features = ["quinn"] }
+tonic-h3 = { path = "tonic-h3/tonic-h3", features = ["quinn", "msquic", "s2n-quic", "quiche"] }
 tonic-prost = "0.14"
 tonic-prost-build = "0.14"
 tonic-tls = { version = "0.7", features = ["openssl"] }
