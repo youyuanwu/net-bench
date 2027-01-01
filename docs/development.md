@@ -58,9 +58,19 @@ virtual-ring and XDP tests plus TCP and HTTP/3 loopback smoke tests. These tests
 physical NIC or hugepages.
 
 Full workspace builds and tests require every backend's development libraries.
-For benchmark measurements, build one package at a time to avoid enabling the
-other backend's dependency features. Only the selected backend needs its native
-development libraries.
+Build `h3-io-bench` separately, as CI does. A single `--workspace` invocation
+unifies the `tonic-h3` features and brings Quiche's BoringSSL into the DPDK
+endpoints, where it can shadow system OpenSSL at link time.
+
+```sh
+cargo build --locked --release -j 2 --workspace --exclude h3-io-bench
+cargo build --locked --release -j 2 -p h3-io-bench
+cargo test --locked --release -j 2 --workspace --exclude h3-io-bench
+cargo test --locked --release -j 2 -p h3-io-bench
+```
+
+For benchmark measurements, build one package at a time. Only the selected
+backend needs its native development libraries.
 
 ```sh
 cargo build --locked --release -j 2 -p rdma-io-bench
@@ -68,7 +78,6 @@ cargo build --locked --release -j 2 -p libfabric-io-bench
 cargo build --locked --release -j 2 -p h3-io-bench
 cargo build --locked --release -j 2 -p dpdk-net-bench
 cargo build --locked --release -j 2 -p xdp-net-bench
-cargo test --locked --release -j 2 --workspace
 ```
 
 ### HTTP/3 providers
