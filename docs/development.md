@@ -80,6 +80,8 @@ The separate `dpdk-net-bench` build includes `h3-quinn-dpdk` without requiring
 MsQuic. Both pairs share [HTTP/3 setup and connection checks](../crates/h3-common).
 
 Install Microsoft's `libmsquic` package on the build and execution hosts.
+CI reuses the runner's Microsoft Ubuntu 26.04 production feed if enabled;
+otherwise it verifies and installs the repository bootstrap package.
 On Ubuntu 24.04 or 26.04 amd64, register the Microsoft apt repository once
 if it isn't already configured, then install the version used in CI:
 

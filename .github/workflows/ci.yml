@@ -24,9 +24,13 @@ jobs:
 
       - name: Install system dependencies
         run: |
-          curl -fsSL https://packages.microsoft.com/config/ubuntu/26.04/packages-microsoft-prod.deb -o "$RUNNER_TEMP/microsoft-prod.deb"
-          echo "b2e7c6b9328e0c6a68bfe5d0045be90ceb192b32e0ca906c6c529b9012726f39  $RUNNER_TEMP/microsoft-prod.deb" | sha256sum -c -
-          sudo dpkg -i "$RUNNER_TEMP/microsoft-prod.deb"
+          ms_index=https://packages.microsoft.com/ubuntu/26.04/prod/dists/resolute/main/binary-amd64/Packages
+          ms_feed=$(apt-get indextargets --no-release-info "URI: $ms_index")
+          if [ -z "$ms_feed" ]; then
+            curl -fsSL https://packages.microsoft.com/config/ubuntu/26.04/packages-microsoft-prod.deb -o "$RUNNER_TEMP/microsoft-prod.deb"
+            echo "b2e7c6b9328e0c6a68bfe5d0045be90ceb192b32e0ca906c6c529b9012726f39  $RUNNER_TEMP/microsoft-prod.deb" | sha256sum -c -
+            sudo dpkg -i "$RUNNER_TEMP/microsoft-prod.deb"
+          fi
           sudo apt-get update
           sudo apt-get install -y \
             libibverbs-dev \
