@@ -31,7 +31,14 @@ kernel TCP and selected native RDMA flavors. See the
 
 ## Benchmark results
 
-The [Azure MANA campaign](docs/bench/azure-mana-f2als-v7/current/README.md)
+The [January HTTP/3 comparison](docs/bench/azure-mana-f2als-v7/current/http3.md)
+used two physical cores per host on a same-zone Azure MANA pair.
+Adaptive DPDK Quinn reached **153,294 RPC/s** at 64 B, kernel Quinn
+150,591 and HTTP/2 TCP 138,851 at their independently tuned loads.
+TCP led 64 KiB request bandwidth at **6.383 Gbit/s**, versus 4.677 for
+adaptive DPDK Quinn. Quiche completed latency tests but not the loaded runs.
+
+The separate [December Azure MANA campaign](docs/bench/azure-mana-f2als-v7/current/README.md)
 tested 18 flavors on two `Standard_F2als_v7` VMs. Each flavor was tuned
 independently for peak throughput. Each peak is the median of three
 confirmation runs at that flavor's best tested load.

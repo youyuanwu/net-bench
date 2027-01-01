@@ -1,6 +1,7 @@
 # Azure MANA on Standard_F2als_v7
 
-- [Current campaign](current/README.md): new echo and TLS gRPC measurements.
+- [HTTP/3 on a same-zone PPG pair](current/http3.md): QUIC providers, adaptive DPDK Quinn and HTTP/2 TCP.
+- [Current campaigns](current/README.md): echo and TLS gRPC measurements.
 - [Investigations](investigations/README.md): transport experiments, failures
   and recovery procedures.
 - [December 24-29, 2026 archive](archive/2026-12-29/README.md): results,
