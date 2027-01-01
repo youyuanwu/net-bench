@@ -1,6 +1,10 @@
 # Current Azure MANA campaign
 
-All six phases ran on December 29-30, 2026. Across 2,056 attempts,
+The [January 1, 2027 HTTP/3 comparison](http3.md) measured five QUIC
+flavors against a fresh HTTP/2 TCP baseline on a same-zone PPG pair.
+Its results and attempt counts are separate from the December campaign.
+
+All six phases of the December campaign ran on December 29-30, 2026. Across 2,056 attempts,
 2,045 accepted measurements recorded 1,718,203,909 echoes and 218,800,082
 RPCs with zero client request errors. These counts include discovery
 probes, not just ranked results. The reports retain all 11 failed attempts.
@@ -8,6 +12,7 @@ Only reference `rsocket-busy` in the 64-byte echo search remains unranked.
 
 | Date (UTC) | Case | Coverage |
 |---|---|---|
+| 2027-01-01 | [gRPC over HTTP/3](http3.md) | Five QUIC flavors and TCP; latency, matched loads, fixed-rate CPU, scaling, peaks and exclusions |
 | 2026-12-30 | [Peak TLS gRPC bandwidth](grpc-peak-bandwidth.md) | 64 KiB request names, 356 attempts, 18 confirmed flavors |
 | 2026-12-30 | [Peak echo bandwidth](peak-bandwidth.md) | 64 KiB echo, 362 attempts, 18 confirmed flavors |
 | 2026-12-30 | [Peak TLS gRPC throughput](grpc-peak-throughput.md) | 64-byte request names, 335 attempts, 18 confirmed flavors |

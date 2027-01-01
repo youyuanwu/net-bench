@@ -20,9 +20,47 @@ Busy-poll modes check for completions continuously.
 | Libfabric read-ring | — | `fabric-read` | `fabric-read-busy` |
 | Libfabric SEND/RECV | — | `fabric-send` | `fabric-send-busy` |
 
-All flavors support echo and TLS gRPC. HTTP/1.1 is limited to kernel TCP
+All flavors support TLS gRPC. All except HTTP/3 support echo. HTTP/1.1 is limited to kernel TCP
 and native RDMA FD and SharedFd. Libfabric's shared Tokio scheduling is
 distinct from native SharedFd.
+
+## HTTP/3 over QUIC
+
+All four providers are built together. Select `--workload grpc` and the
+desired flavors at runtime. The
+[HTTP/3 endpoints](../h3/h3-bench) use [tonic-h3](../tonic-h3) with
+TLS 1.3, ALPN `h3` and the benchmark server certificate.
+
+| Flavor | QUIC implementation | Upstream status |
+|---|---|---|
+| `h3-quinn` | Quinn | Production |
+| `h3-msquic` | MsQuic | Experimental |
+| `h3-s2n` | s2n-quic | Experimental |
+| `h3-quiche` | Quiche via tokio-quiche | Experimental |
+| `h3-quinn-dpdk` | Quinn via [dpdk-net-quinn](../dpdk-net/dpdk-net-quinn) | Experimental, dedicated NICs only |
+
+Each connection gets an independent HTTP/3 channel. RPCs on a channel
+use separate bidirectional streams. The server grants at least 100
+stream slots or twice the requested depth, whichever is larger, so retiring
+streams can await acknowledgements without consuming the whole window.
+The client still limits outstanding RPCs to `--in-flight` per connection.
+An unexpected reconnect invalidates the run. One-worker kernel UDP runs use
+Tokio's current-thread runtime; larger counts use its multithreaded runtime.
+MsQuic creates its own native worker pool. The controller assigns
+[application and QUIC CPU sets](usage.md#msquic-cpu-budgets) and the endpoint
+configures the native pool before registration. Startup fails if the actual
+thread affinity masks do not match the assignment.
+The kernel UDP binaries require `libmsquic.so.2` even when measuring another HTTP/3
+provider. See [provider prerequisites](development.md#http3-providers).
+
+`h3-quinn-dpdk` instead uses the [DPDK endpoints](../crates/dpdk-bench).
+One core polls one RX/TX queue, arming RX interrupts after eight consecutive
+idle reactor turns. A separate pinned core runs Quinn,
+HTTP/3 and the application together on a current-thread Tokio runtime.
+The bridge copies datagrams between the two threads without a kernel UDP
+socket. All connections share the same Quinn endpoint. Process CPU includes
+both threads. The archive records the polling CPU in `dpdk_cores` and the
+application CPU in `dpdk_quinn_core` (with `client_` prefixes on the client).
 
 ## RDMA and libfabric streams
 

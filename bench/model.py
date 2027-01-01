@@ -108,6 +108,7 @@ class Nic:
     cores: tuple[int, ...] = ()
     vf: str | None = None
     rss: str | None = None
+    quinn_core: int | None = None
 
     def archive(self) -> dict:
         data = asdict(self)
@@ -122,6 +123,26 @@ class Nic:
 class ManaFix:
     provider_sha256: str
     rsocket_sha256: str
+
+
+@dataclass(frozen=True)
+class MsQuicCpu:
+    policy: str
+    app_workers: int
+    quic_workers: int
+    server: tuple[int, ...] = ()
+    client: tuple[int, ...] = ()
+
+    def masks(self, role: Role) -> tuple[str, str]:
+        cpus = self.server if role == "server" else self.client
+        return cpu_list(cpus[:self.app_workers]), cpu_list(cpus[-self.quic_workers:])
+
+    def archive(self) -> dict:
+        data = dict(cpu_policy=self.policy, app_workers=self.app_workers, quic_workers=self.quic_workers)
+        if self.server:
+            for role in ("server", "client"):
+                data[f"{role}_app_cpus"], data[f"{role}_quic_cpus"] = self.masks(role)
+        return data
 
 
 @dataclass(frozen=True)
@@ -141,6 +162,7 @@ class BenchmarkPoint:
     ring_recv_window: int = 0
     mana_counters: bool = False
     dpdk_compact: bool = False
+    msquic_cpu: MsQuicCpu | None = None
 
     def nic(self, role: Role) -> Nic:
         binding = self.server if role == "server" else self.client
@@ -176,7 +198,7 @@ class BenchmarkPoint:
         if f.transport == "rrsocket":
             data.update(rrsocket_send_depth=self.rrsocket_send_depth, rrsocket_recv_window=self.rrsocket_recv_window)
         if f.completion:
-            data["poll_mode" if f.transport == "tcp" else "completion_mode"] = f.completion
+            data["poll_mode" if f.backend in ("dpdk", "xdp") else "completion_mode"] = f.completion
         if f.idle_poll_threshold is not None:
             data["idle_poll_threshold"] = f.idle_poll_threshold
         if f.backend == "xdp":
@@ -199,6 +221,8 @@ class BenchmarkPoint:
             data["mana_counters"] = "port-1"
         if self.dpdk_compact:
             data["dpdk_compact"] = COMPACT_BELOW
+        if self.msquic_cpu:
+            data.update(self.msquic_cpu.archive())
         for role, binding in (("server", self.server), ("client", self.client)):
             if isinstance(binding, Nic):
                 prefix = ("" if role == "server" else "client_") + f.backend + "_"

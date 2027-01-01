@@ -1,10 +1,11 @@
 """Write CSV and Markdown from benchmark rows, without reading raw samples."""
 
 import csv
+import json
 from collections import defaultdict
 
 import mana_counters
-from archive.reader import private_mana
+from archive.reader import private_mana, read_environment
 from archive.validation import METRICS
 from backends import RDMA_BACKENDS
 from model import GRPC_BANDWIDTH_BYTES, RXE_COUNTERS
@@ -29,6 +30,45 @@ def write_markdown(path, lines):
 
 def workload_label(point):
     return f"{point['workload']} / {point['case']}" if "case" in point else point["workload"]
+
+
+def msquic_placement(points):
+    allocations = defaultdict(set)
+    for p in points:
+        if "server_quic_cpus" in p:
+            row = (f"| {p['threads']} | {p['cpu_policy']} | {p['app_workers']} / {p['quic_workers']} | "
+                   f"`{p['server_app_cpus']}` / `{p['server_quic_cpus']}` | "
+                   f"`{p['client_app_cpus']}` / `{p['client_quic_cpus']}` |")
+            allocations[row].add(p["connections"])
+    if not allocations:
+        return []
+    return ["", "MsQuic placement (application / native QUIC). The CPU budget is per endpoint.", "",
+            "| Budget | Policy | Workers | Server CPUs | Client CPUs | Connections |",
+            "|---:|---|---|---|---|---|",
+            *(f"{row} {', '.join(map(str, sorted(counts)))} |" for row, counts in allocations.items()), ""]
+
+
+def infrastructure(hosts, rtt):
+    placement = hosts["azure"]
+    endpoints = []
+    for vm, role in (("vm1", "server"), ("vm2", "client")):
+        zone = placement[f"{role}_zone"]
+        location = f"zone {zone}" if zone else "regional"
+        endpoints.append(f"{role} {hosts[vm]['sku']} ({location})")
+    times = ", ".join(f"{path} {value:g} us" for path, value in rtt.items())
+    return (f"Azure: {placement['region']} / {placement['topology']}, "
+            f"shared PPG: {placement['ppg_alignment'] or 'none'}. {'; '.join(endpoints)}. "
+            f"Client-to-server ICMP median (5 probes per path): {times}.")
+
+
+def archived_infrastructure(directory):
+    if not (directory / "environment.json").is_file():
+        return []
+    hosts = read_environment(directory)
+    if "azure" not in hosts:
+        return []
+    network = json.loads((directory / "network.json").read_text())
+    return [infrastructure(hosts, network["icmp_median_us"]), ""]
 
 
 def echo_table(rows):
@@ -102,6 +142,7 @@ def paired(directory, plan, rows, pairs):
     lines = ["# Local A/B benchmark", "",
              f"{settings['repeats']} pairs per load, alternating AB and BA. "
              f"Warmup {settings['warmup']} s, measured {settings['duration']} s."]
+    lines.extend(msquic_placement(plan["points"]))
     for arm in "AB":
         diagnostics = plan["points"][0].get("diagnostics") or (arm == "B" and settings["compare_echo_diagnostics"])
         lines.append(f"- {arm}: `{plan['binaries'][arm]}`, echo diagnostics {'on' if diagnostics else 'off'}.")
@@ -144,6 +185,8 @@ def comparison(directory, baseline, plan, previous, rows):
     for label, path, archive in (("Baseline", baseline, previous), ("Current", directory, plan)):
         revisions = ", ".join(f"{k} `{v}`" for k, v in archive["revisions"].items())
         lines.append(f"- {label}: `{path.name}`, {archive['settings']['repeats']} repeat(s). {revisions}")
+        lines.extend(archived_infrastructure(path))
+    lines.extend(msquic_placement(plan["points"]))
     if private_mana(plan):
         lines.append("- Both collections used the private MANA CQ rearm backport (`2e9811b6`).")
         if any(p["backend"] == "rsocket" for p in plan["points"]):
@@ -178,6 +221,17 @@ def compaction_note(points):
     return []
 
 
+def dpdk_quinn_placement(points):
+    for point in points:
+        if point["flavor"] == "h3-quinn-dpdk":
+            threshold = point.get("idle_poll_threshold")
+            polling = (f"arms RX interrupts after {threshold} consecutive idle turns"
+                       if threshold is not None else "uses busy polling")
+            return [f"`h3-quinn-dpdk` uses one DPDK queue and one separate Quinn/Tokio core per host. "
+                    f"The queue {polling}."]
+    return []
+
+
 def summary(directory, plan, rows):
     settings = plan["settings"]
     points = plan["points"]
@@ -193,19 +247,25 @@ def summary(directory, plan, rows):
             groups[workload_label(row), row["payload"], row["connections"], row["in_flight"]].append(row)
 
     lines = ["# Dedicated FD vs SharedFd" if paired else "# Network benchmark", "",
+             *archived_infrastructure(directory),
              f"{settings['profile']} / {settings['runner']} / {settings['threads']} worker(s) per endpoint / "
              f"median of {settings['repeats']} run(s). CPU and RSS are client-side.", "",
              "Revisions: " + ", ".join(f"{k} `{v}`" for k, v in plan["revisions"].items())]
+    lines.extend(msquic_placement(points))
     thresholds = defaultdict(set)
     if plan.get("schema_version") == 2:
         for point in points:
             if "idle_poll_threshold" in point:
-                thresholds[point["backend"]].add(point["idle_poll_threshold"])
+                thresholds[point["flavor"]].add(point["idle_poll_threshold"])
     if any(p["backend"] == "dpdk" for p in points):
         pairing = ("DPDK runs on both hosts." if plan.get("schema_version") == 2 else
                    "Only `dpdk-both` uses DPDK on both hosts; other DPDK flavors use the kernel TCP client.")
-        lines.extend(["", f"{pairing} Each DPDK worker owns one hardware queue."])
-        for threshold in sorted(thresholds["dpdk"]):
+        quinn = dpdk_quinn_placement(points)
+        if quinn:
+            lines.extend(["", pairing, *quinn])
+        else:
+            lines.extend(["", f"{pairing} Each DPDK worker owns one hardware queue."])
+        for threshold in sorted(thresholds["dpdk-adaptive"]):
             lines.append(f"`dpdk-adaptive` arms RX interrupts after {threshold} consecutive idle turns.")
         lines.extend(compaction_note(points))
     if any(p["backend"] == "xdp" for p in points):
@@ -215,7 +275,7 @@ def summary(directory, plan, rows):
                    "`xdp` uses the kernel TCP client; `xdp-both` uses AF_XDP on both hosts.")
         lines.extend(["", f"XDP uses native attachment, AF_XDP copy mode and {settings['threads']} "
                       f"queue(s) per XDP endpoint. {placement} {pairing}"])
-        for threshold in sorted(thresholds["xdp"]):
+        for threshold in sorted(thresholds["xdp-adaptive"]):
             lines.append(f"`xdp-adaptive` waits for AF_XDP socket readiness after {threshold} consecutive idle rounds.")
         if any(p["backend"] == "xdp" and p.get("poll_mode") == "interrupt" for p in points):
             lines.append("`xdp-interrupt` waits for AF_XDP socket readiness after the first idle round.")
@@ -226,7 +286,7 @@ def summary(directory, plan, rows):
         lines.extend(["", "Native RDMA completion: " + ", ".join(modes) + "."])
     if settings.get("split_networks"):
         lines.extend(["", "The server inventory specifies different addresses for RDMA transports "
-                      "(`rdma_ip`) versus TCP, DPDK and XDP (`data_ip`)."])
+                      "(`rdma_ip`) versus TCP, QUIC, DPDK and XDP (`data_ip`)."])
     if private_mana(plan) and any(p["backend"] in RDMA_BACKENDS for p in points):
         lines.extend(["", "RDMA endpoints used the private MANA CQ rearm backport "
                       "(`2e9811b6`), not the system provider."])
@@ -322,6 +382,7 @@ def peak(directory, plan, rows, winners, grpc, payload):
     if grpc:
         title = "Peak gRPC payload bandwidth" if payload >= GRPC_BANDWIDTH_BYTES else "Peak gRPC throughput"
     lines = [f"# {title}", "",
+             *archived_infrastructure(directory),
              f"{settings['runner']} / {payload} B / unpaced / workers per endpoint: "
              + ", ".join(map(str, settings["thread_counts"])), "",
              "Revisions: " + ", ".join(f"{k} `{v}`" for k, v in plan["revisions"].items()), "",
@@ -334,6 +395,9 @@ def peak(directory, plan, rows, winners, grpc, payload):
     if grpc:
         lines.extend(["Unary gRPC over TLS. Payload Gbit/s and CPU s/GiB count the request name once per "
                       "completed RPC, excluding the reply and protocol overhead. This is not wire bandwidth.", ""])
+    lines.extend(msquic_placement(plan["points"]))
+    if quinn := dpdk_quinn_placement(plan["points"]):
+        lines.extend([*quinn, ""])
     rate = "RPC/s" if grpc else "Req/s"
     extra = " Payload Gbit/s | CPU s/GiB |" if grpc else ""
     lines.extend([f"| Backend | Flavor | Workers | Connections | In-flight | {rate} | p99 us | CPU us/op |" + extra,
@@ -351,7 +415,7 @@ def peak(directory, plan, rows, winners, grpc, payload):
         lines.extend(mana_table(rows))
     lines.extend(compaction_note(plan["points"]))
     if settings.get("split_networks"):
-        lines.extend(["", "RDMA uses the primary network; TCP, DPDK and XDP use the secondary data network."])
+        lines.extend(["", "RDMA uses the primary network; TCP, QUIC, DPDK and XDP use the secondary data network."])
     if private_mana(plan):
         lines.extend(["", "MANA RDMA paths used the private CQ rearm backport (`2e9811b6`)."])
         if any(row["backend"] == "rsocket" for row in winners):

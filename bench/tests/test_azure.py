@@ -21,6 +21,7 @@ from infra.azure import inventory
 class AzureInventoryTests(unittest.TestCase):
     def setUp(self):
         self.group = "/subscriptions/test/resourceGroups/pair"
+        self.machines = [dict(name=f"test-vm-{i}", region="uksouth", zones=None, ppg=None) for i in (1, 0)]
         self.nics = {}
         for i in range(2):
             self.nics[f"test-nic-{i}"] = dict(
@@ -33,6 +34,8 @@ class AzureInventoryTests(unittest.TestCase):
     def query(self, *args):
         if args[0] == "group":
             return self.group
+        if args[0] == "vm":
+            return self.machines
         if args[0] == "rest":
             url = args[args.index("--url") + 1]
             name = url.split("?")[0].split("/")[-1]
@@ -43,6 +46,42 @@ class AzureInventoryTests(unittest.TestCase):
     def resolve(self, profile="rdma"):
         with patch.object(inventory, "az", side_effect=self.query):
             return inventory.inventory("pair", "test", "login", Path("/keys/test"), profile)["vms"]["hosts"]
+
+    def test_regional_and_cross_zone_placement_follow_vm_names(self):
+        with patch.object(inventory, "az", side_effect=self.query):
+            self.assertEqual(inventory.placement("pair", "test"), dict(
+                region="uksouth", topology="regional", server_zone=None, client_zone=None, ppg_alignment=None))
+            self.machines[0]["zones"] = ["2"]
+            with self.assertRaisesRegex(ValueError, "two zonal"):
+                inventory.placement("pair", "test")
+            self.machines[1]["zones"] = ["3"]
+            pair = inventory.inventory("pair", "test", "login", Path("/keys/test"))
+            self.assertEqual(pair["vms"]["vars"]["azure_placement"], dict(
+                region="uksouth", topology="cross-zone", server_zone="3", client_zone="2", ppg_alignment=None))
+
+    def test_same_zone_requires_one_aligned_group(self):
+        for vm in self.machines:
+            vm["zones"] = ["1"]
+        with patch.object(inventory, "az", side_effect=self.query):
+            with self.assertRaisesRegex(ValueError, "share one PPG"):
+                inventory.placement("pair", "test")
+            self.machines[0]["ppg"] = "/id/a"
+            self.machines[1]["ppg"] = "/id/b"
+            with self.assertRaisesRegex(ValueError, "share one PPG"):
+                inventory.placement("pair", "test")
+        self.machines[1]["ppg"] = "/ID/A"
+        for status in (None, {"code": "Unknown"}, {"code": "NotAligned"}):
+            with patch.object(inventory, "az", side_effect=[self.machines, {"colocationStatus": status}]), \
+                    self.assertRaisesRegex(ValueError, "not confirmed aligned"):
+                inventory.placement("pair", "test")
+        for zone, topology in ((["1"], "same-zone"), (None, "regional")):
+            for vm in self.machines:
+                vm["zones"] = zone
+            with patch.object(inventory, "az", side_effect=[
+                    self.machines, {"colocationStatus": {"code": "ColocationStatus/Aligned"}}]) as query:
+                pair = inventory.placement("pair", "test")
+                self.assertEqual((pair["topology"], pair["ppg_alignment"]), (topology, "Aligned"))
+                self.assertIn("--include-colocation-status", query.call_args.args)
 
     def dual_nics(self, rdma=False):
         for i in range(2):
@@ -104,6 +143,24 @@ class AzureInventoryTests(unittest.TestCase):
 
 
 class HostProbeTests(unittest.TestCase):
+    def test_cpu_quota_honors_ancestor_limit_and_rounds_down(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "parent/child").mkdir(parents=True)
+            (root / "membership").write_text("0::/parent/child\n")
+            (root / "cpu.max").write_text("max 100000\n")
+            (root / "parent/cpu.max").write_text("350000 100000\n")
+            (root / "parent/child/cpu.max").write_text("600000 100000\n")
+            self.assertEqual(host_probe.cpu_quota(root, root / "membership"), 3)
+
+    def test_icmp_baseline_uses_median_and_rejects_missing_replies(self):
+        output = "".join(f"icmp_seq={i} ttl=64 time={ms} ms\n"
+                         for i, ms in enumerate(["0.141", "0.033", "0.051", "0.040", "3.210"], 1))
+        with patch.object(subprocess, "check_output", side_effect=[output, output.split("\n", 1)[1]]):
+            self.assertEqual(host_probe.network_rtt_us("10.0.1.4"), 51)
+            with self.assertRaisesRegex(ValueError, "five timed ICMP replies"):
+                host_probe.network_rtt_us("10.0.1.4")
+
     def test_combined_probe_distinguishes_physical_cores_and_logical_affinity(self):
         cpus = {1, 2, 3, 4}
         physical, nodes = host_probe.topology(cpus, "# CPU,Core,Socket,Node\n"

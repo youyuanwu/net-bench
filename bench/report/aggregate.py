@@ -6,6 +6,7 @@ from collections import defaultdict
 import mana_counters
 from archive import reader, sample_path, validation
 from archive.validation import METRICS
+from backends import RDMA_BACKENDS
 from model import RXE_COUNTERS
 
 LOAD = ("workload", "payload", "connections", "in_flight", "threads", "flavor")
@@ -188,7 +189,7 @@ def summarize(directory, *, plan=None, compare_rates=False):
             row.update(stage="confirmed" if confirmed else "discovery", samples=len(samples))
         if rates:
             rate_metrics(row, samples, point["target_rps"], matched or compare_rates)
-        if rxe and point["backend"] != "tcp":
+        if rxe and point["backend"] in RDMA_BACKENDS:
             rxe_metrics(row, samples)
         rows.append(row)
     if not rows and not plan.get("exclusions"):

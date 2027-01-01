@@ -20,10 +20,10 @@ Without `--local`, `run`, `collect`, `sweep` and `peak` use prepared Linux hosts
 Python 3.10+ and Linux `pidfd_open` on the hosts. The controller needs
 `ansible-core` for inventory and hardware discovery, not sample execution.
 Remove `--runner ansible` from older commands. Set `ansible_host` for SSH,
-`data_ip` for TCP, DPDK and XDP,
+`data_ip` for TCP, QUIC, DPDK and XDP,
 and `rdma_ip` for native RDMA, rsocket and libfabric. With just one private address
 all flavors use it; with neither the runner uses `ansible_host`. Allow
-port 50051 between the hosts. Reports distinguish different server addresses,
+port 50051 between the hosts, including UDP for all HTTP/3 flavors. Reports distinguish different server addresses,
 which can belong to the same interface in a custom inventory.
 
 ```sh
@@ -49,8 +49,14 @@ does not change NIC interrupt affinity.
 
 **Redeploy both endpoints before collecting new samples.** The runners now
 require structured server events and versioned client results. Run `just deploy`
-for TCP, RDMA, rsocket and libfabric, `just deploy-dpdk` for DPDK, or `just deploy-xdp`
+for TCP, HTTP/3, RDMA, rsocket and libfabric, `just deploy-dpdk` for DPDK, or `just deploy-xdp`
 for XDP. Existing archives remain readable without redeployment.
+
+`just deploy` includes all four HTTP/3 providers. Install the
+[HTTP/3 build dependencies](development.md#http3-providers) on the controller
+and configure Microsoft's Ubuntu apt feed on both VMs first. Deployment
+installs `libmsquic` and checks that both endpoints accept all four transports.
+Use `--flavor` to choose providers at benchmark time.
 
 ### Whole-trial MANA counters
 
@@ -96,7 +102,7 @@ change the profile of an existing deployment.
 |---|---:|---|---|
 | `rdma` | 1 | Primary private IP | Primary NIC |
 | `dpdk` | 2 | Private secondary NIC | Disabled |
-| `combined` | 2 | Primary private IP for RDMA; secondary for TCP/DPDK/XDP | Primary NIC |
+| `combined` | 2 | Primary private IP for RDMA; secondary for TCP/QUIC/DPDK/XDP | Primary NIC |
 
 Both dual-NIC profiles require VM sizes supporting two accelerated NICs.
 `combined` also requires Guest RDMA support. The primary NIC carries SSH on
@@ -105,6 +111,43 @@ Both dual-NIC profiles require VM sizes supporting two accelerated NICs.
 On Linux 7.0 the MANA driver exposes RDMA-CM only on port 1, even when
 port 2 reports an active RoCE link. Combined deployments use different NICs;
 the report records the distinct address selection.
+
+### Availability zones and proximity placement
+
+The optional second argument to `azure-validate` and `azure-deploy` selects
+placement independently of the NIC profile. Use the same arguments and
+environment for both commands.
+
+| Preset | Server / client zones | Shared PPG |
+|---|---|---|
+| `auto` (default) | Infer from `AZURE_SERVER_ZONE` and `AZURE_CLIENT_ZONE`; neither means regional, one sets both | Follows the resolved placement |
+| `regional` | Both unset; no zone guarantee | Optional (`AZURE_PPG=true`) |
+| `same-zone` | Both in zone 1 by default; either variable sets the common zone | Always |
+| `cross-zone` | Server 1, client 2 by default; overrides must be distinct | Never |
+
+A single zone can span multiple datacenters. Same-zone pairs always use one
+[proximity placement group](https://learn.microsoft.com/azure/virtual-machines/co-location),
+even with `AZURE_PPG=false`. The group requests both VM sizes in one
+datacenter but does not reserve capacity. Cross-zone rejects `AZURE_PPG=true`.
+Each VM's management public IP follows its zone.
+
+For example, after setting the group, location, SSH source and VM size:
+
+```sh
+just azure-validate combined same-zone
+AZURE_SERVER_ZONE=3 AZURE_CLIENT_ZONE=2 just azure-validate combined cross-zone
+```
+
+Choose logical zones `1`, `2` or `3` supported by the region and each VM
+size. Use a new pair to change placement, not an in-place redeployment.
+The template tags resources with `workload`, `profile`, `topology` and `ppg`.
+Deployment outputs include the profile, topology, PPG ID (if any) and each
+endpoint's role, name, region, zone and size. To inspect placement directly:
+
+```sh
+az vm list -g "$AZURE_RESOURCE_GROUP" \
+    --query '[].{VM:name,Region:location,Zone:zones[0],PPG:proximityPlacementGroup.id}' -o table
+```
 
 ### Azure Boost Guest RDMA
 
@@ -149,8 +192,17 @@ For `rdma`, the [generator](../infra/azure/inventory.py) checks that `<prefix>-n
 each has one IP configuration. It maps VM 0 to `vm1` (server) and VM 1 to
 `vm2` (client), using the attached public IP for SSH and the private IP
 for benchmarks. It replaces the ignored inventory only after both checks
-succeed. Refresh after changing hosts. `ANSIBLE_INVENTORY` still overrides
+succeed. Refresh after changing hosts or upgrading an old inventory.
+`ANSIBLE_INVENTORY` still overrides
 the generated file for deployment, preparation, testing and benchmarks.
+
+Inventory refresh discovers actual VM placement rather than trusting tags.
+For a shared PPG the controller must have permission to read its colocation
+status. Both refresh and benchmark discovery require `Aligned`; unknown or
+misaligned status, mismatched groups and same-zone VMs without a PPG fail
+the check. Keep the controller signed in to the same Azure subscription.
+Discovery also measures [private-path RTT](usage.md#hardware-preflight).
+Custom inventories without Azure placement metadata skip these checks.
 
 `prepare-rdma` requires privilege escalation and hardware RDMA, not RXE.
 It raises the login's locked-memory limit to one eighth of RAM if lower,
@@ -280,6 +332,18 @@ The login must already have noninteractive sudo access for the installed
 supervisor on each DPDK host. Deployment does not change sudo policy.
 Kernel TCP clients still run unprivileged. For libfabric comparisons on a
 `combined` pair also run `just deploy`.
+
+For `h3-quinn-dpdk`, redeploy both DPDK endpoints with `just deploy-dpdk`.
+This flavor now uses adaptive RX polling on both hosts and requires DPDK
+25.11.3 on MANA. Earlier busy-poll archives retain their original polling mode.
+Allow private UDP traffic from client port 50052 to server port 50051 and
+the return traffic. Each host needs two physical cores but only one NIC
+queue. To compare with `h3-quinn` also deploy the kernel UDP endpoints
+with `just deploy`. Check the placement before running:
+
+```sh
+just bench run --workload grpc --flavor h3-quinn-dpdk --threads 2 --preflight
+```
 
 On dedicated MANA hosts, `--dpdk-compact` opts into [conditional memory
 compaction](dpdk.md#conditional-memory-compaction) before each NIC

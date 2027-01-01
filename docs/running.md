@@ -29,6 +29,14 @@ Use `summary.csv` for analysis or `results/` for individual samples.
 
 ## Compare transports at the same load
 
+Compare the same unary Greeter RPC over HTTP/2 (TCP) and HTTP/3 (Quinn)
+without RDMA hardware:
+
+```sh
+python3 bench/cli.py sweep --local --profile smoke --workload grpc \
+    --flavor tcp,h3-quinn --connections 1 --in-flight 1,32
+```
+
 Preview TCP and native RDMA side by side. This tests echo and TLS gRPC with
 two connections, each allowing 4 or 32 outstanding requests: eight samples
 in total. To run it, replace `rxe0` with your active software RDMA (RXE)

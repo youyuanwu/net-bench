@@ -1,8 +1,9 @@
 # Development
 
 The [Python CLI](../bench/cli.py) plans runs and builds reports. The
-[Rust workspace](../Cargo.toml) provides four client/server pairs that share
-workloads and measurement code. For running a benchmark rather than building
+[core](../Cargo.toml) and [HTTP/3](../h3/Cargo.toml) Rust workspaces provide
+five client/server pairs that share workloads and measurement code.
+For running a benchmark rather than building
 the individual crates, see the [quick start](running.md#tcp-quick-start).
 
 ## Build prerequisites
@@ -22,6 +23,9 @@ All endpoint builds require `protoc` and OpenSSL development headers.
 Local runs use `taskset` from `util-linux` and need two physical cores per
 configured worker, one for each endpoint. TLS runs also use `openssl`.
 
+- **HTTP/3:** Install `build-essential`, `cmake`, `libclang-dev` and `pkg-config`
+  in addition to `protobuf-compiler` and `libssl-dev`. Kernel UDP HTTP/3 runs require
+  [MsQuic](#http3-providers), but no RDMA libraries.
 - **RXE:** Install `iproute2` for `rdma` and `ip`, and `ibverbs-utils` for
   `ibv_devinfo`. Configure an active software RDMA link before running.
   See [rdma-io](../rdma-io/README.md).
@@ -37,34 +41,93 @@ Run these recipes from the repository root:
 ```sh
 just init    # git submodule update --init --recursive
 just test    # offline Python tests, including SSH supervisor process tests
-just build   # RDMA and libfabric release binaries
+just build   # RDMA, libfabric and HTTP/3 release binaries
 ```
 
-`just build` builds the RDMA and libfabric pairs under `build/target/release`
-from the root [Cargo.lock](../Cargo.lock). `just build-dpdk` and `just build-xdp`
-build the DPDK and AF_XDP pairs respectively.
+`just build` builds the RDMA, libfabric and HTTP/3 pairs under `build/target/release`.
+`just build-dpdk` and `just build-xdp` build the DPDK and AF_XDP pairs respectively.
+Both workspaces use the [same target directory](../.cargo/config.toml) but
+resolve dependencies independently with [Cargo.lock](../Cargo.lock) and
+[h3/Cargo.lock](../h3/Cargo.lock).
 Local collection builds only the required pairs, except `ab`, which uses
 prebuilt binaries.
 
 Local builds with rustup and CI use the Rust version pinned in
 [rust-toolchain.toml](../rust-toolchain.toml).
 
-[CI](../.github/workflows/ci.yml) builds the entire workspace in release mode on
-Ubuntu 26.04, runs Clippy with warnings denied, and runs shared echo and TLS gRPC, DPDK
-virtual-ring and XDP tests plus a one-second TCP loopback smoke test. These tests require no
-physical NIC or hugepages.
+[CI](../.github/workflows/ci.yml) builds and lints each workspace in its own
+Ubuntu 26.04 job with a separate cache. The core job runs shared echo and TLS
+gRPC, DPDK virtual-ring and XDP tests plus a TCP loopback smoke test. The
+HTTP/3 job installs MsQuic and smoke-tests all four providers on loopback.
+Neither job needs a physical NIC or hugepages.
 
-Full workspace builds and tests require every backend's development libraries.
-For benchmark measurements, build one package at a time to avoid enabling the
-other backend's dependency features. Only the selected backend needs its native
-development libraries.
+The core workspace uses Quinn for DPDK but does not enable Quiche or MsQuic.
+Keeping the all-provider binaries in a separate workspace prevents Cargo
+from enabling Quiche's BoringSSL in DPDK endpoints that link system OpenSSL.
+Run the following from the repository root for both workspaces:
+
+```sh
+cargo build --locked --release -j 2 --workspace
+cargo build --locked --release -j 2 --workspace --manifest-path h3/Cargo.toml
+cargo test --locked --release -j 2 --workspace
+cargo test --locked --release -j 2 --workspace --manifest-path h3/Cargo.toml
+```
+
+For benchmark measurements, build one package at a time. Only the selected
+backend needs its native development libraries.
 
 ```sh
 cargo build --locked --release -j 2 -p rdma-io-bench
 cargo build --locked --release -j 2 -p libfabric-io-bench
+cargo build --locked --release -j 2 --manifest-path h3/Cargo.toml -p h3-io-bench
 cargo build --locked --release -j 2 -p dpdk-net-bench
 cargo build --locked --release -j 2 -p xdp-net-bench
-cargo test --locked --release -j 2 --workspace
+```
+
+### HTTP/3 providers
+
+Every `h3-io-bench` build includes Quinn, MsQuic, s2n-quic and Quiche in the same
+client/server pair. Use `--flavor` at runtime to select the providers to measure.
+Quiche builds BoringSSL and needs CMake, a C++ compiler and libclang.
+The separate `dpdk-net-bench` build includes `h3-quinn-dpdk` without requiring
+MsQuic. Both pairs share [HTTP/3 setup and connection checks](../crates/h3-common).
+
+Install Microsoft's `libmsquic` package on the build and execution hosts.
+CI reuses the runner's Microsoft Ubuntu 26.04 production feed if enabled;
+otherwise it verifies and installs the repository bootstrap package.
+On Ubuntu 24.04 or 26.04 amd64, register the Microsoft apt repository once
+if it isn't already configured, then install the version used in CI:
+
+```sh
+. /etc/os-release
+curl -fsSL "https://packages.microsoft.com/config/ubuntu/$VERSION_ID/packages-microsoft-prod.deb" \
+    -o packages-microsoft-prod.deb
+sudo dpkg -i packages-microsoft-prod.deb
+rm packages-microsoft-prod.deb
+sudo apt-get update
+sudo apt-get install libmsquic=2.5.8
+```
+
+On the build host only, if the package provides just the versioned library,
+give the linker an unversioned name in a local directory:
+
+```sh
+mkdir -p build/msquic/lib
+ln -sf /usr/lib/x86_64-linux-gnu/libmsquic.so.2 build/msquic/lib/libmsquic.so
+export LIBRARY_PATH="$PWD/build/msquic/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
+```
+
+For an extracted SDK, include the directory containing `libmsquic.so.2`
+in `LD_LIBRARY_PATH` too. Quiche clients require `SSL_CERT_FILE` to match `--cert`;
+the local runner and SSH supervisor set it for the client process.
+When invoking either MsQuic binary directly, supply `--app-cpus` and
+`--quic-cpus` as comma-separated logical CPU IDs. The sets must be identical
+or disjoint and their union must contain `--threads` CPUs. The controller
+[selects and supplies these masks](usage.md#msquic-cpu-budgets) automatically.
+
+```sh
+just bench sweep --local --profile smoke --workload grpc \
+    --flavor tcp,h3-quinn,h3-msquic,h3-s2n,h3-quiche --in-flight 1,32
 ```
 
 ## Rust endpoints
@@ -73,8 +136,10 @@ cargo test --locked --release -j 2 --workspace
   native RDMA, TCP and rsocket.
 - [libfabric-bench](../crates/libfabric-bench) builds `libfabric-bench-{client,server}`
   for verbs streams with shared Tokio scheduling.
+- [h3-bench](../h3/h3-bench) builds `h3-bench-{client,server}` for
+  unary gRPC over HTTP/3 using all four providers.
 - [dpdk-bench](../crates/dpdk-bench) builds `dpdk-bench-{client,server}` for
-  userspace TCP over DPDK.
+  userspace TCP and Quinn over DPDK.
 - [xdp-bench](../crates/xdp-bench) builds `xdp-bench-{client,server}` for
   userspace TCP over AF_XDP.
 - [bench-common](../crates/bench-common) shares the stream echo and TLS gRPC loops, request
@@ -95,7 +160,7 @@ The endpoint sources were imported from the MIT-licensed
 [RDMA](https://github.com/youyuanwu/rust-rdma-io/tree/a90e8dfdb736e3ffe2620202bc7a1f02f21c03bf/tests/rdma-io-bench)
 and [libfabric](https://github.com/youyuanwu/rust-libfabric-io/tree/9fc09d8aca1aa96907c58a82be426f9d84941a89/libfabric-io-bench)
 benchmarks. Updating a submodule now updates its library, not the workload.
-Redeploy after changing endpoints, the workspace lockfile or library pins.
+Redeploy after changing endpoints, their workspace lockfile or library pins.
 
 ## Endpoint lifecycle and results
 

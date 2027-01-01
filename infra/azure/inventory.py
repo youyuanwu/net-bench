@@ -14,6 +14,45 @@ def az(*args):
     return json.loads(subprocess.check_output(["az", *args, "-o", "json"], text=True, timeout=60))
 
 
+def placement(group, prefix):
+    machines = az("vm", "list", "--resource-group", group, "--query",
+                  "[].{name:name,region:location,zones:zones,ppg:proximityPlacementGroup.id}")
+    by_name = {vm["name"].lower(): vm for vm in machines}
+    zones = []
+    groups = []
+    regions = set()
+    for i in range(2):
+        name = f"{prefix}-vm-{i}"
+        vm = by_name.get(name.lower())
+        if not vm or not vm.get("region"):
+            raise ValueError(f"missing Azure VM or region for {name}")
+        regions.add(vm["region"])
+        assigned = vm.get("zones") or []
+        if not isinstance(assigned, list) or len(assigned) > 1 or any(z not in ("1", "2", "3") for z in assigned):
+            raise ValueError(f"{name}: unexpected availability zones {assigned}")
+        zones.append(assigned[0] if assigned else None)
+        groups.append(vm.get("ppg") or "")
+    if len(regions) != 1 or bool(zones[0]) != bool(zones[1]):
+        raise ValueError("expected one Azure region and either two zonal or two regional VMs")
+    topology = "regional"
+    if zones[0]:
+        topology = "same-zone" if zones[0] == zones[1] else "cross-zone"
+    if groups[0].lower() != groups[1].lower() or (topology == "same-zone" and not groups[0]):
+        raise ValueError("both VMs must share one PPG for same-zone or PPG-enabled placement")
+    if topology == "cross-zone" and groups[0]:
+        raise ValueError("cross-zone VMs cannot share a PPG")
+    alignment = None
+    if groups[0]:
+        ppg = az("ppg", "show", "--ids", groups[0], "--include-colocation-status", "true")
+        status = ppg.get("colocationStatus") or {}
+        code = status.get("code") or status.get("displayStatus")
+        if not code or code.split("/")[-1].lower() != "aligned":
+            raise ValueError(f"Azure PPG is not confirmed aligned: {code or 'unknown'}")
+        alignment = "Aligned"
+    return dict(region=regions.pop(), topology=topology, server_zone=zones[0], client_zone=zones[1],
+                ppg_alignment=alignment)
+
+
 def read_nic(group_id, vm, nic, *, rdma):
     # az network nic show can omit enableGuestRdma on older CLI profiles.
     url = f"{group_id}/providers/Microsoft.Network/networkInterfaces/{nic}?api-version=2026-07-01"
@@ -74,6 +113,7 @@ def inventory(group, prefix, user, key, profile="rdma"):
         if hosts["vm1"][field] == hosts["vm2"][field]:
             raise ValueError(f"both VMs have the same {field}")
     return {"vms": {"hosts": hosts, "vars": {
+        "azure_group": group, "azure_prefix": prefix, "azure_placement": placement(group, prefix),
         "ansible_user": user,
         "ansible_ssh_private_key_file": str(key.expanduser().resolve()),
         "ansible_ssh_common_args": "-o StrictHostKeyChecking=accept-new",
@@ -84,10 +124,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--group", required=True)
     parser.add_argument("--prefix", required=True)
-    parser.add_argument("--user", required=True)
-    parser.add_argument("--key", required=True, type=Path)
+    parser.add_argument("--placement-only", action="store_true")
+    parser.add_argument("--user")
+    parser.add_argument("--key", type=Path)
     parser.add_argument("--profile", choices=("rdma", "dpdk", "combined"), default="rdma")
     args = parser.parse_args()
+    if args.placement_only:
+        print(json.dumps(placement(args.group, args.prefix)))
+        return
+    if not args.user or not args.key:
+        parser.error("--user and --key are required to generate inventory")
     data = inventory(args.group, args.prefix, args.user, args.key, args.profile)
     dest = Path(__file__).resolve().parents[2] / "build/inventory.json"
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -96,7 +142,7 @@ def main():
         path.touch(mode=0o600)
         path.write_text(json.dumps(data, indent=2) + "\n")
         path.replace(dest)
-    print(f"Wrote {dest} for vm1 (server) and vm2 (client)")
+    print(f"Wrote {dest} for vm1 (server) and vm2 (client): {json.dumps(data['vms']['vars']['azure_placement'])}")
 
 
 if __name__ == "__main__":

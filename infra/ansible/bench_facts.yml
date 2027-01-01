@@ -3,6 +3,29 @@
   hosts: vm1:vm2
   gather_facts: false
   tasks:
+    - name: Recheck Azure placement and PPG alignment on the controller
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python }}"
+          - "{{ playbook_dir }}/../azure/inventory.py"
+          - --placement-only
+          - --group
+          - "{{ azure_group }}"
+          - --prefix
+          - "{{ azure_prefix }}"
+      delegate_to: localhost
+      run_once: true
+      when: azure_placement is defined
+      register: placement
+      changed_when: false
+
+    - name: Require the inventoried Azure topology
+      ansible.builtin.assert:
+        that: (placement.stdout | from_json) == azure_placement
+        fail_msg: Azure placement changed; refresh the inventory before benchmarking.
+      run_once: true
+      when: azure_placement is defined
+
     - name: Validate the dedicated data network
       ansible.builtin.import_tasks: probe_nic.yml
       vars:
@@ -20,6 +43,8 @@
         BENCH_ROLE: "{{ 'server' if inventory_hostname == 'vm1' else 'client' }}"
         BENCH_ADDRESS: "{{ data_ip | default(rdma_ip | default(ansible_host)) }}"
         BENCH_RDMA_IP: "{{ rdma_ip | default('') }}"
+        BENCH_RTT_DATA: "{{ hostvars['vm1'].data_ip | default('') if azure_placement is defined else '' }}"
+        BENCH_RTT_RDMA: "{{ hostvars['vm1'].rdma_ip | default('') if azure_placement is defined else '' }}"
         LIBFABRIC_DEVICE: "{{ libfabric_device | default('') }}"
         BENCH_RDMA: "{{ (bench_rdma | default(false) | bool) | ternary('1', '0') }}"
       register: hardware
@@ -56,7 +81,7 @@
           {{ hardware.stdout | from_json | combine({
             'sku': bench_sku | default(azure.content | default('unknown')),
             'limits': limits.stdout | default('{}') | from_json
-          }) | to_json }}
+          }) | combine({'azure': azure_placement} if azure_placement is defined and inventory_hostname == 'vm2' else {}) | to_json }}
         dest: "{{ bench_facts_dir }}/{{ inventory_hostname }}.json"
         mode: '0600'
       delegate_to: localhost

@@ -78,10 +78,13 @@ def main():
                     or hashlib.sha256(library.read_bytes()).hexdigest() != expected):
                 sys.exit("MANA rsocket library changed after discovery")
             os.environ["LD_LIBRARY_PATH"] = str(library.parent)
-    fabric = not nic and args[:1] == ["--libfabric"]
+    if not nic:
+        family = args.pop(0)[2:] if args[:1] in (["--libfabric"], ["--h3"]) else "rdma"
+    fabric = family == "libfabric"
     if fabric:
-        args.pop(0)
         os.environ.setdefault("FI_MR_CACHE_MONITOR", "disabled")
+    if family == "h3" and role == "client" and args[args.index("--transport") + 1] == "quiche":
+        os.environ["SSL_CERT_FILE"] = args[args.index("--cert") + 1]
     timeout = int(timeout)
     memory = Path("/proc/meminfo").read_text().splitlines()
     available = next(int(line.split()[1]) // 1024 for line in memory if line.startswith("MemAvailable:"))
@@ -94,8 +97,7 @@ def main():
     if nic:
         cmd = [Path(__file__).with_name(f"{family}-bench-{role}"), *args]
     else:
-        prefix = "libfabric-bench" if fabric else "rdma-bench"
-        cmd = [f"bin/{prefix}-{role}", *args]
+        cmd = [f"bin/{family}-bench-{role}", *args]
     with notice as interrupted:
         with handoff as config:
             check_interrupted(interrupted)

@@ -1,0 +1,17 @@
+[package]
+name = "h3-common"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+bench-common.workspace = true
+h3-util.workspace = true
+http.workspace = true
+quinn.workspace = true
+rustls.workspace = true
+tokio = { workspace = true, features = ["signal"] }
+tonic = { workspace = true, features = ["router"] }
+tonic-h3.workspace = true

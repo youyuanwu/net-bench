@@ -3,6 +3,10 @@
 See the deployment guide for [Azure host preparation](deployment.md#azure-dpdk-host-preparation)
 and [deployment and collection](deployment.md#dpdk-tcp-echo).
 `dpdk` and `dpdk-adaptive` run remote TCP echo or TLS gRPC with a DPDK client and server.
+[`h3-quinn-dpdk`](transports.md#http3-over-quic) uses the same DPDK pair for
+gRPC over HTTP/3. Its two-core budget covers one adaptively polled queue and one
+Quinn/Tokio thread. Like `dpdk-adaptive`, it arms RX interrupts after eight
+consecutive idle turns. It does not use the TCP multi-queue steering described below.
 
 ## DPDK client
 
@@ -35,7 +39,7 @@ throughput; do not use these runs for performance comparisons.
 
 ## Azure MANA
 
-Use a power-of-two `--threads` count for both DPDK flavors.
+Use a power-of-two `--threads` count for both DPDK TCP flavors.
 [Preflight](../bench/preflight.py) checks available cores, RX/TX queues and
 hugepages on each DPDK endpoint. It does not reduce the requested worker count.
 **Counts above two are unverified on hardware.** Check both TCP reply

@@ -110,13 +110,30 @@ Override timing with `--warmup`, `--duration` and `--repeats`.
 ### TLS gRPC
 
 `--workload grpc` runs the same unary [Greeter](../crates/bench-common/proto/greeter.proto)
-over OpenSSL TLS and HTTP/2 on both endpoints. `--payload` sets the number
+over HTTP/2 with OpenSSL or HTTP/3 with the selected QUIC provider. `--payload` sets the number
 of bytes in the request name; the reply prefixes it with `Hello `.
 `--in-flight` sets concurrent RPCs per connection, not the number of sockets.
 The client establishes TLS before warmup. TCP, native RDMA, rsocket and
-libfabric use Tonic channels. DPDK and XDP use the same generated Tonic
+libfabric use Tonic channels. DPDK TCP and XDP use the same generated Tonic
 service and client with queue-local Hyper HTTP/2 connections so sockets
 never move between workers. No kernel TCP relay is involved.
+
+The `h3-*` flavors use [HTTP/3](transports.md#http3-over-quic) over UDP. The
+client verifies a Greeter reply on each connection before timing, even
+with zero warmup. This is a different workload from the original tonic-h3
+byte-echo benchmark. Compare against `tcp` in the same sweep, not historical
+byte-echo results.
+
+`h3-quinn-dpdk` runs Quinn on [DPDK UDP](transports.md#http3-over-quic)
+on both hosts. It requires SSH and exactly two physical cores per endpoint.
+Selecting it defaults the entire comparison to `--threads 2`, including `peak`.
+After [deploying both endpoint pairs](deployment.md#dpdk-tcp-echo), compare
+kernel UDP with DPDK UDP at the same load:
+
+```sh
+just bench sweep --profile smoke --workload grpc --flavor h3-quinn,h3-quinn-dpdk \
+    --threads 2 --connections 4 --in-flight 8 --preflight
+```
 
 Use `run` or `sweep` with an optional [fixed rate](#fixed-rates-and-loaded-latency);
 use `peak --workload grpc` for unpaced peak discovery. `collect` remains echo-only.
@@ -124,7 +141,8 @@ use `peak --workload grpc` for unpaced peak discovery. `collect` remains echo-on
 ### Workers and local devices
 
 For `run`, `collect` and `sweep`, `--threads` is the worker count per endpoint,
-default 1. On a DPDK server each worker owns one hardware queue and runs on
+default 1, except for `h3-quinn-dpdk` and [MsQuic CPU budgets](#msquic-cpu-budgets).
+On a DPDK TCP server each worker owns one hardware queue and runs on
 a separate physical core. Run each CPU budget separately. Locally the two processes get
 disjoint sets of that many physical cores. TCP-only runs use loopback;
 mixed runs use the selected RXE interface address. A local RDMA run needs
@@ -138,6 +156,44 @@ warmup and unrelated traffic). For libfabric, the throughput change uses
 the native median at the same load, transport and completion mode. Select
 both flavors explicitly, e.g. `rdma-read-busy,fabric-read-busy`.
 An absent or excluded native control yields `n/a`, not a different baseline.
+
+### MsQuic CPU budgets
+
+`h3-msquic` uses both Tokio application workers and a native QUIC worker
+pool. For this flavor `--threads` is the **total physical CPU budget per
+endpoint**, not the size of each pool. The controller resolves the split
+before launch. Other providers keep their existing scheduling.
+
+MsQuic-only `run` and `sweep` default to `--cpu-budget auto`. Local runs
+divide the allowed physical cores evenly between server and client, excluding
+SMT siblings. SSH uses the smaller host capacity with host-specific CPU IDs.
+Discovery respects the process affinity mask and visible cgroup v2 CPU quotas
+rounded down to whole cores. Mixed sweeps still default to one worker and
+`peak` still searches one and two workers. For a comparison including MsQuic,
+`--cpu-budget N` or `--cpu-budget auto` replaces `--threads` with a single
+budget for all selected TCP and HTTP/3 flavors.
+
+| `--cpu-policy` | MsQuic placement |
+|---|---|
+| `auto` (default) | Share one CPU. For larger budgets, dedicate up to half the CPUs (rounded down), at most one per connection, to QUIC. Give the remainder to Tokio. |
+| `shared` | Both pools use the same set, with one worker per pool per CPU. |
+| `dedicated` | Use disjoint CPU sets, half for QUIC rounded down and the rest for Tokio. Requires at least two CPUs. |
+
+```sh
+# Inspect the actual CPU IDs without running a benchmark.
+just bench run --local --workload grpc --flavor h3-msquic --preflight
+# Compare on two cores per endpoint, with one application and one native MsQuic worker.
+just bench sweep --local --profile smoke --workload grpc \
+    --flavor tcp,h3-quinn,h3-msquic --cpu-budget 2 --in-flight 32
+# Override the dedicated split.
+just bench run --local --workload grpc --flavor h3-msquic \
+    --cpu-budget 4 --app-workers 1 --quic-workers 3 --connections 4
+```
+
+Set both worker counts together. They must sum to the budget. The split
+stays fixed during each trial. `--dry-run` does not discover CPUs; use
+`--preflight` for resolved masks. Plans, samples and Markdown reports retain
+the placement. Client CPU measurements include native threads.
 
 ## Hardware preflight
 
@@ -153,6 +209,14 @@ the installed supervisor uses the same NIC checks and exclusive lock for
 [DPDK](../bench/dpdk_handoff.py) and [XDP](../bench/xdp_handoff.py). Redeploy with
 `just deploy-dpdk` or `just deploy-xdp` after updating these helpers.
 
+With a [generated Azure inventory](deployment.md#availability-zones-and-proximity-placement),
+discovery rechecks placement and shared PPG alignment using the controller's
+Azure CLI. Before launching endpoints or handing off NICs, the client sends
+five ICMP echoes to each configured private server address (`data_ip` and/or
+`rdma_ip`). All five replies are required. The median RTT is a Linux IP
+baseline, not an RDMA operation or application latency. `--preflight` prints
+the placement and RTT without creating an archive.
+
 ```sh
 just bench collect --profile smoke --preflight
 just bench sweep --preflight --flavor rdma-read,rdma-read-busy,rdma-read-fd \
@@ -164,7 +228,7 @@ Collections apply the same checks automatically. The planner checks both
 endpoints for active devices, QP and CQ capacity, READ support, registered
 memory and memlock limits, and requested libfabric capabilities. Local
 endpoints share NIC resources but have separate process memlock limits.
-TCP, DPDK and XDP plans do not probe RDMA limits unless an RDMA flavor is also
+TCP, QUIC, DPDK and XDP plans do not probe RDMA limits unless an RDMA flavor is also
 selected. For DPDK, discovery verifies both data routes and each DPDK endpoint's
 VF, DPDK version and hugepage mount. Insufficient queues, physical cores or free
 hugepages exclude DPDK points without dropping matching TCP controls.
@@ -232,7 +296,7 @@ omit XDP explicitly, for example with
 `--flavor tcp,rdma-read-busy,rdma-read-fd,fabric-read-busy,fabric-read,rsocket-busy,dpdk`.
 
 `--payload` defaults to 64 bytes and `--threads` to 1 and 2 workers per
-endpoint. gRPC uses smaller grids to bound HTTP/2 concurrency and memory.
+endpoint. gRPC uses smaller grids to bound stream concurrency and memory.
 Override either axis independently with a comma-separated list.
 
 | Workload | `--connections` (total) | `--in-flight` (per connection) | Remote discovery samples |
@@ -263,7 +327,7 @@ are archived for `--resume`; they are not hardware exclusions.
 For gRPC, both CSVs retain `throughput_rps` (completed RPC/s) and add
 `payload_gbps` (`RPC/s * payload bytes * 8 / 1e9`) and `cpu_s_per_gib`
 (client CPU seconds per GiB of request payload). Count the request name
-once per completed RPC, not the reply, protobuf framing, HTTP/2 or TLS
+once per completed RPC, not the reply, protobuf framing, HTTP or TLS
 overhead. This is application payload bandwidth, not wire bandwidth.
 With a fixed payload, the RPC/s and bandwidth rankings are identical.
 
@@ -309,7 +373,7 @@ instead of the profile's depth sweep. Override it with `--in-flight` to
 fit the expected per-connection rate times latency. HTTP/1.1 stays at
 depth one. A low capacity can limit achieved throughput.
 
-For gRPC, concurrent HTTP/2 streams on a connection share one schedule
+For gRPC, concurrent streams on a connection share one schedule
 across warmup and measurement. Neither depth nor worker count multiplies
 the target. Only replies completed during measurement count, including
 late warmup replies. RPCs still outstanding at the cutoff drain without
@@ -393,8 +457,9 @@ just bench ab --bin-a build/before --bin-b build/after --workload grpc --repeats
 ```
 
 Each directory needs `rdma-bench-{server,client}` for TCP, native RDMA
-or rsocket, and `libfabric-bench-{server,client}` for fabric flavors.
-Non-TCP flavors require local RXE. Use `--bin-a DIR` alone with
+or rsocket, `libfabric-bench-{server,client}` for fabric flavors, or
+`h3-bench-{server,client}` built with the selected HTTP/3 providers. Only RDMA, rsocket and libfabric
+require local RXE. Use `--bin-a DIR` alone with
 `--compare-echo-diagnostics` to use one custom build for both arms.
 With two builds, `--echo-diagnostics` enables it on both, while
 `--compare-echo-diagnostics` enables it on B only. Changing both binaries
@@ -426,7 +491,12 @@ Each timestamped directory under `build/bench` (or `--output`) contains:
 - `environment.json`: host details, device information and actual binary
   hashes. On Ubuntu MANA hosts this includes verbs package versions and the
   selected provider filename and SHA-256. RDMA runs record the probed limits.
-  Redeploy after updates.
+  Azure inventories also record the verified region, topology, endpoint zones
+  and shared PPG alignment. Redeploy after updates.
+- `network.json` (Azure): initial median ICMP RTT in microseconds per path.
+  Resume rechecks placement and connectivity but keeps the original RTT.
+  Regular, peak and baseline Markdown reports show these observations when
+  available. Older archives do not infer placement from the current hosts.
 - `results/` and `logs/`: validated per-repeat JSON and endpoint logs
   (successful `run` logs require `--save-logs`).
   Failed attempts go to `failures/` and never enter a median.
@@ -457,7 +527,8 @@ This offline command writes `comparison.md` and `comparison.csv` in the
 current archive only. It validates the raw samples and any shortlists in
 both archives, without reading or replacing their ordinary reports.
 Use two completed net-bench archives with the same runner, logging filter,
-hardware, runtime libraries and provider. Benchmark binary hashes and
+hardware, Azure placement (when recorded), runtime libraries and provider.
+RTT observations may differ. Benchmark binary hashes and
 repository revisions may differ. Both archives must include the endpoint
 hashes for measured families; changes to excluded benchmark executables
 do not affect comparison. Older local collections without a recorded

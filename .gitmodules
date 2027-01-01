@@ -10,3 +10,6 @@
 [submodule "xdp-net"]
 	path = xdp-net
 	url = https://github.com/youyuanwu/rust-xdp-net.git
+[submodule "tonic-h3"]
+	path = tonic-h3
+	url = https://github.com/youyuanwu/tonic-h3.git

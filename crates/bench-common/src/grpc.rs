@@ -1,10 +1,11 @@
-//! The same TLS Greeter RPC on shared Tokio channels and queue-local TCP streams.
+//! The same Greeter RPC on HTTP/2 and HTTP/3 channels and queue-local TCP streams.
 
 use crate::load::{RateSchedule, per_conn_rate};
 use crate::{ConnectionMeasurement, Measurement, RunMeasurement, spawn_resource_sampler};
 use greeter::greeter_client::GreeterClient;
 use greeter::greeter_server::{Greeter, GreeterServer};
 use greeter::{HelloReply, HelloRequest};
+use hyper::body::{Body as HttpBody, Bytes};
 use hyper::client::conn::http2;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::service::TowerToHyperService;
@@ -197,15 +198,22 @@ pub async fn channels(
     Ok(Channels { clients, tasks })
 }
 
-pub async fn measure(
-    clients: Vec<GreeterClient<Channel>>,
+pub async fn measure<T>(
+    clients: Vec<GreeterClient<T>>,
     payload: usize,
     depth: usize,
     warmup: u64,
     duration: u64,
     target_rps: Option<u64>,
     fail_fast: bool,
-) -> io::Result<Measurement> {
+) -> io::Result<Measurement>
+where
+    T: GrpcService<Body> + Clone + Send + 'static,
+    T::Future: Send,
+    T::Error: Into<tonic::codegen::StdError> + Send,
+    T::ResponseBody: HttpBody<Data = Bytes> + Send + 'static,
+    <T::ResponseBody as HttpBody>::Error: Into<tonic::codegen::StdError> + Send,
+{
     let origin = Instant::now();
     let schedule = per_conn_rate(target_rps, clients.len()).map(|r| RateSchedule::new(r, origin));
     let start = origin + Duration::from_secs(warmup);
@@ -231,9 +239,11 @@ async fn run<T>(
     fail_fast: bool,
 ) -> io::Result<RunMeasurement>
 where
-    T: GrpcService<Body, ResponseBody = Body> + Clone + Send + 'static,
+    T: GrpcService<Body> + Clone + Send + 'static,
     T::Future: Send,
     T::Error: Into<tonic::codegen::StdError> + Send,
+    T::ResponseBody: HttpBody<Data = Bytes> + Send + 'static,
+    <T::ResponseBody as HttpBody>::Error: Into<tonic::codegen::StdError> + Send,
 {
     let payload = "x".repeat(payload);
     // Paced RPCs use one continuous schedule across warmup and measurement.
@@ -270,7 +280,7 @@ where
         .collect();
     let mut tasks = JoinSet::new();
     for (conn, (client, slots)) in clients.into_iter().zip(slots).enumerate() {
-        // Each free HTTP/2 slot claims the next time on this connection.
+        // Each free RPC slot claims the next time on this connection.
         // Never hold the schedule lock while sleeping or executing the RPC.
         let schedule = schedule.clone().map(|s| Arc::new(Mutex::new(s)));
         for mut sample in slots {

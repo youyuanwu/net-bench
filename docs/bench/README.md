@@ -7,8 +7,12 @@ Their commands and defaults are not instructions for the standalone runner.
 
 ## Current results
 
+- [gRPC over HTTP/3 on Azure MANA](azure-mana-f2als-v7/current/http3.md):
+  January 1, 2027 same-zone PPG comparison of TCP, Quinn, MsQuic, s2n-quic,
+  Quiche and adaptive DPDK Quinn. Includes matched loads, fixed-rate CPU,
+  one- versus two-core results, confirmed peaks and failures.
 - [Azure MANA on Standard_F2als_v7](azure-mana-f2als-v7/README.md):
-  [current campaign](azure-mana-f2als-v7/current/README.md) covering
+  [December 2026 campaign](azure-mana-f2als-v7/current/README.md) covering
   [single-request latency](azure-mana-f2als-v7/current/latency.md),
   [matched throughput](azure-mana-f2als-v7/current/matched-throughput.md),
   [matched bandwidth](azure-mana-f2als-v7/current/matched-bandwidth.md) and

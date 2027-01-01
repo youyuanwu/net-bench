@@ -9,7 +9,7 @@
     nic_family: "{{ 'xdp' if xdp_endpoint else 'dpdk' }}"
     libexec: /usr/local/libexec/net-bench
     cert_dirs: "{{ ['~/certs'] + ([libexec] if xdp_endpoint or deploy_dpdk | default(false) | bool else []) }}"
-    families: "{{ ['rdma'] if xdp_endpoint or deploy_dpdk | default(false) | bool else ['rdma', 'libfabric'] }}"
+    families: "{{ ['rdma'] if xdp_endpoint or deploy_dpdk | default(false) | bool else ['rdma', 'libfabric', 'h3'] }}"
   tasks:
     - name: Require dedicated data NICs before DPDK deployment
       ansible.builtin.import_tasks: probe_nic.yml
@@ -18,8 +18,9 @@
     - name: Install runtime dependencies
       become: true
       ansible.builtin.apt:
-        name: "{{ ['ibverbs-providers', 'ibverbs-utils', 'iproute2', 'librdmacm1', 'openssl']
+        name: "{{ ['ibverbs-providers', 'ibverbs-utils', 'iproute2', 'iputils-ping', 'librdmacm1', 'openssl']
                   + (['libfabric1', 'libfabric-bin'] if 'libfabric' in families else [])
+                  + (['libmsquic'] if 'h3' in families else [])
                   + (['ethtool', 'libelf1t64', 'zlib1g'] if xdp_endpoint else []) }}"
         state: present
         update_cache: true
@@ -46,6 +47,13 @@
       ansible.builtin.command:
         argv: ["~/bin/{{ item }}-bench-{{ endpoint }}", --help]
       loop: "{{ families }}"
+      changed_when: false
+
+    - name: Check all HTTP/3 transports are compiled into the endpoint
+      ansible.builtin.command:
+        argv: ["~/bin/h3-bench-{{ endpoint }}", --transport, "{{ item }}", --help]
+      loop: [quinn, msquic, s2n, quiche]
+      when: "'h3' in families"
       changed_when: false
 
     - name: Detect provider requirements for the RDMA deployment

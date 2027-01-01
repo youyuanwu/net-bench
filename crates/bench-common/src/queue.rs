@@ -31,9 +31,9 @@ pub struct ServerArgs {
     #[arg(long, value_enum, default_value = "echo")]
     mode: Mode,
     #[arg(long, default_value = "build/certs/cert.pem")]
-    cert: PathBuf,
+    pub cert: PathBuf,
     #[arg(long, default_value = "build/certs/key.pem")]
-    key: PathBuf,
+    pub key: PathBuf,
 }
 
 impl ServerArgs {

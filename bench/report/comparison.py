@@ -60,7 +60,7 @@ def comparison_input(directory):
         host = env if runner == "local" else env.get(name)
         if not isinstance(host, dict) or not isinstance(host.get("sha256"), dict):
             raise ValueError(f"{directory}: missing {role} environment or hashes")
-        for family in ("rdma", "libfabric", "dpdk", "xdp"):
+        for family in sorted({backend.family for backend in BACKENDS.values()}):
             binary = f"{family}-bench-{role}"
             digest = host["sha256"].pop(binary, None)
             if family in families and not digest:
