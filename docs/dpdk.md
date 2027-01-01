@@ -4,8 +4,9 @@ See the deployment guide for [Azure host preparation](deployment.md#azure-dpdk-h
 and [deployment and collection](deployment.md#dpdk-tcp-echo).
 `dpdk` and `dpdk-adaptive` run remote TCP echo or TLS gRPC with a DPDK client and server.
 [`h3-quinn-dpdk`](transports.md#http3-over-quic) uses the same DPDK pair for
-gRPC over HTTP/3. Its two-core budget covers one busy-polling queue and one
-Quinn/Tokio thread. It does not use the TCP multi-queue steering described below.
+gRPC over HTTP/3. Its two-core budget covers one adaptively polled queue and one
+Quinn/Tokio thread. Like `dpdk-adaptive`, it arms RX interrupts after eight
+consecutive idle turns. It does not use the TCP multi-queue steering described below.
 
 ## DPDK client
 

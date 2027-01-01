@@ -221,6 +221,17 @@ def compaction_note(points):
     return []
 
 
+def dpdk_quinn_placement(points):
+    for point in points:
+        if point["flavor"] == "h3-quinn-dpdk":
+            threshold = point.get("idle_poll_threshold")
+            polling = (f"arms RX interrupts after {threshold} consecutive idle turns"
+                       if threshold is not None else "uses busy polling")
+            return [f"`h3-quinn-dpdk` uses one DPDK queue and one separate Quinn/Tokio core per host. "
+                    f"The queue {polling}."]
+    return []
+
+
 def summary(directory, plan, rows):
     settings = plan["settings"]
     points = plan["points"]
@@ -245,16 +256,16 @@ def summary(directory, plan, rows):
     if plan.get("schema_version") == 2:
         for point in points:
             if "idle_poll_threshold" in point:
-                thresholds[point["backend"]].add(point["idle_poll_threshold"])
+                thresholds[point["flavor"]].add(point["idle_poll_threshold"])
     if any(p["backend"] == "dpdk" for p in points):
         pairing = ("DPDK runs on both hosts." if plan.get("schema_version") == 2 else
                    "Only `dpdk-both` uses DPDK on both hosts; other DPDK flavors use the kernel TCP client.")
-        if any(p["flavor"] == "h3-quinn-dpdk" for p in points):
-            lines.extend(["", pairing])
-            lines.append("`h3-quinn-dpdk` uses one busy-polling DPDK queue and one separate Quinn/Tokio core per host.")
+        quinn = dpdk_quinn_placement(points)
+        if quinn:
+            lines.extend(["", pairing, *quinn])
         else:
             lines.extend(["", f"{pairing} Each DPDK worker owns one hardware queue."])
-        for threshold in sorted(thresholds["dpdk"]):
+        for threshold in sorted(thresholds["dpdk-adaptive"]):
             lines.append(f"`dpdk-adaptive` arms RX interrupts after {threshold} consecutive idle turns.")
         lines.extend(compaction_note(points))
     if any(p["backend"] == "xdp" for p in points):
@@ -264,7 +275,7 @@ def summary(directory, plan, rows):
                    "`xdp` uses the kernel TCP client; `xdp-both` uses AF_XDP on both hosts.")
         lines.extend(["", f"XDP uses native attachment, AF_XDP copy mode and {settings['threads']} "
                       f"queue(s) per XDP endpoint. {placement} {pairing}"])
-        for threshold in sorted(thresholds["xdp"]):
+        for threshold in sorted(thresholds["xdp-adaptive"]):
             lines.append(f"`xdp-adaptive` waits for AF_XDP socket readiness after {threshold} consecutive idle rounds.")
         if any(p["backend"] == "xdp" and p.get("poll_mode") == "interrupt" for p in points):
             lines.append("`xdp-interrupt` waits for AF_XDP socket readiness after the first idle round.")
@@ -385,6 +396,8 @@ def peak(directory, plan, rows, winners, grpc, payload):
         lines.extend(["Unary gRPC over TLS. Payload Gbit/s and CPU s/GiB count the request name once per "
                       "completed RPC, excluding the reply and protocol overhead. This is not wire bandwidth.", ""])
     lines.extend(msquic_placement(plan["points"]))
+    if quinn := dpdk_quinn_placement(plan["points"]):
+        lines.extend([*quinn, ""])
     rate = "RPC/s" if grpc else "Req/s"
     extra = " Payload Gbit/s | CPU s/GiB |" if grpc else ""
     lines.extend([f"| Backend | Flavor | Workers | Connections | In-flight | {rate} | p99 us | CPU us/op |" + extra,

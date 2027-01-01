@@ -18,7 +18,7 @@ H3_TRANSPORTS = ("quinn", "msquic", "s2n", "quiche")
 FLAVORS = {f.name: f for f in (
     Flavor("tcp", "tcp", "tcp", None),
     *(Flavor(f"h3-{transport}", "h3", transport, None) for transport in H3_TRANSPORTS),
-    Flavor("h3-quinn-dpdk", "dpdk", "quinn", "busy", "bridge"),
+    Flavor("h3-quinn-dpdk", "dpdk", "quinn", "adaptive", "bridge", idle_poll_threshold=ADAPTIVE_IDLE_TURNS),
     Flavor("rsocket", "rsocket", "rsocket", "blocking", "blocking"),
     Flavor("rsocket-busy", "rsocket", "rsocket", "busy-poll"),
     Flavor("xdp", "xdp", "tcp", "busy", "queue"),

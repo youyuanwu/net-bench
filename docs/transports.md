@@ -54,7 +54,8 @@ The kernel UDP binaries require `libmsquic.so.2` even when measuring another HTT
 provider. See [provider prerequisites](development.md#http3-providers).
 
 `h3-quinn-dpdk` instead uses the [DPDK endpoints](../crates/dpdk-bench).
-One core busy-polls one RX/TX queue. A separate pinned core runs Quinn,
+One core polls one RX/TX queue, arming RX interrupts after eight consecutive
+idle reactor turns. A separate pinned core runs Quinn,
 HTTP/3 and the application together on a current-thread Tokio runtime.
 The bridge copies datagrams between the two threads without a kernel UDP
 socket. All connections share the same Quinn endpoint. Process CPU includes

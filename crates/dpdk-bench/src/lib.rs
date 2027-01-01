@@ -37,10 +37,10 @@ pub struct DeviceArgs {
     /// Comma-separated CPU IDs, one per RX/TX queue.
     #[arg(long, value_delimiter = ',', required = true)]
     pub cores: Vec<u16>,
-    /// Run gRPC over HTTP/3 on this CPU, with one separate busy-polling DPDK core.
-    #[arg(long, conflicts_with_all = ["mode", "idle_poll_threshold"], requires = "cert")]
+    /// Run gRPC over HTTP/3 on this CPU, with one separate adaptive DPDK core.
+    #[arg(long, conflicts_with = "mode", requires_all = ["cert", "idle_poll_threshold"])]
     pub quinn_core: Option<usize>,
-    /// Arm RX interrupts after this many consecutive idle turns. Omit to busy-poll.
+    /// Arm RX interrupts after this many consecutive idle turns. Required for Quinn; omit for busy-poll TCP.
     #[arg(long)]
     pub idle_poll_threshold: Option<NonZeroU32>,
 }

@@ -334,6 +334,8 @@ Kernel TCP clients still run unprivileged. For libfabric comparisons on a
 `combined` pair also run `just deploy`.
 
 For `h3-quinn-dpdk`, redeploy both DPDK endpoints with `just deploy-dpdk`.
+This flavor now uses adaptive RX polling on both hosts and requires DPDK
+25.11.3 on MANA. Earlier busy-poll archives retain their original polling mode.
 Allow private UDP traffic from client port 50052 to server port 50051 and
 the return traffic. Each host needs two physical cores but only one NIC
 queue. To compare with `h3-quinn` also deploy the kernel UDP endpoints

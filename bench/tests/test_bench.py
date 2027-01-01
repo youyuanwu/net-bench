@@ -658,25 +658,31 @@ class PreflightTests(unittest.TestCase):
             self.assertEqual([p.flavor.name for p in allowed], ["tcp", "tcp"])
 
     def test_dpdk_quinn_uses_one_queue_and_two_physical_cores_per_host(self):
-        args = ["--workload", "grpc", "--flavor", "h3-quinn-dpdk", "--in-flight", "8"]
+        args = ["--workload", "grpc", "--flavor", "h3-quinn-dpdk", "--in-flight", "32"]
         _, (point,) = plan("--profile", "smoke", *args)
         server = dict(interface="eth1", pci="c001:00:02.0", ip="10.0.2.4", mac="00:0d:3a:01:02:03",
                       gateway="10.0.2.1", cpus=[1, 4], queues=1, required_pages=512, free_pages=512,
-                      management_ip="10.0.1.4", peer="10.0.2.5", pmd="mana")
+                      management_ip="10.0.1.4", peer="10.0.2.5", pmd="mana", version="25.11.3")
         client = dict(server, cpus=[2, 7], ip=server["peer"], peer=server["ip"], management_ip="10.0.1.5")
         hosts = {"vm1": {"dpdk": server}, "vm2": {"dpdk": client}}
         (bound,), excluded = preflight.partition([point], hosts, False)
         self.assertFalse(excluded)
         record = bound.archive()
         self.assertEqual((record["mode"], record["transport"], record["threads"], record["poll_mode"]),
-                         ("h3", "quinn", 2, "busy"))
+                         ("h3", "quinn", 2, "adaptive"))
+        self.assertEqual(record["idle_poll_threshold"], 8)
         self.assertEqual((record["dpdk_quinn_core"], record["client_dpdk_quinn_core"]), (4, 7))
         for role, poll, app in (("server", "1", "4"), ("client", "2", "7")):
             spec = adapter(bound).endpoint(bound, role, "10.0.2.4:50051")
             self.assertEqual(spec.binary, f"dpdk-bench-{role}")
             self.assertEqual(spec.supervisor_args[:2], ("--dpdk", "--mana-handoff"))
             flags = dict(zip(spec.arguments[::2], spec.arguments[1::2], strict=True))
-            self.assertEqual((flags["--cores"], flags["--quinn-core"], flags["--in-flight"]), (poll, app, "8"))
+            self.assertEqual((flags["--cores"], flags["--quinn-core"], flags["--in-flight"]), (poll, app, "32"))
+            self.assertEqual(flags["--idle-poll-threshold"], "8")
+        with patch.dict(client, version="25.11.2"):
+            eligible, (skip,) = preflight.partition([point], hosts, False)
+            self.assertFalse(eligible)
+            self.assertIn("adaptive RX interrupts", skip.reason)
         with patch.dict(client, cpus=[2]):
             eligible, (skip,) = preflight.partition([point], hosts, False)
             self.assertFalse(eligible)

@@ -136,6 +136,7 @@ fn main() -> dpdk_net::Result<()> {
         );
         result.flavor = Some("h3-quinn-dpdk");
         result.threading = Some("bridge");
+        result.idle_poll_threshold = args.device.idle_poll_threshold;
         result.print(load.client.report)?;
         return Ok(());
     }
