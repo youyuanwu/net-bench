@@ -24,13 +24,6 @@ jobs:
 
       - name: Install system dependencies
         run: |
-          ms_index=https://packages.microsoft.com/ubuntu/26.04/prod/dists/resolute/main/binary-amd64/Packages
-          ms_feed=$(apt-get indextargets --no-release-info "URI: $ms_index")
-          if [ -z "$ms_feed" ]; then
-            curl -fsSL https://packages.microsoft.com/config/ubuntu/26.04/packages-microsoft-prod.deb -o "$RUNNER_TEMP/microsoft-prod.deb"
-            echo "b2e7c6b9328e0c6a68bfe5d0045be90ceb192b32e0ca906c6c529b9012726f39  $RUNNER_TEMP/microsoft-prod.deb" | sha256sum -c -
-            sudo dpkg -i "$RUNNER_TEMP/microsoft-prod.deb"
-          fi
           sudo apt-get update
           sudo apt-get install -y \
             libibverbs-dev \
@@ -45,8 +38,48 @@ jobs:
             libdpdk-dev \
             libjitterentropy3-dev \
             libssl-dev \
-            libmsquic=2.5.8 \
             pkgconf
+
+      - uses: taiki-e/install-action@protoc
+
+      - name: Set up Rust and Cargo cache
+        uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          components: clippy
+          cache: true
+          cache-workspaces: ". -> build/target"
+
+      - name: Build Rust workspace
+        run: cargo build --locked --release --workspace
+
+      - name: Clippy
+        run: cargo clippy --locked --release --workspace --all-targets -- -D warnings
+
+      - name: Shared echo and gRPC, DPDK virtual-ring and XDP tests
+        run: cargo test --locked --release -p bench-common -p dpdk-net-bench -p xdp-net-bench
+        timeout-minutes: 3
+
+      - name: TCP echo smoke test
+        run: python3 bench/cli.py run --local --flavor tcp --warmup 0 --duration 1
+
+  h3:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - name: Install HTTP/3 dependencies
+        run: |
+          ms_index=https://packages.microsoft.com/ubuntu/26.04/prod/dists/resolute/main/binary-amd64/Packages
+          ms_feed=$(apt-get indextargets --no-release-info "URI: $ms_index")
+          if [ -z "$ms_feed" ]; then
+            curl -fsSL https://packages.microsoft.com/config/ubuntu/26.04/packages-microsoft-prod.deb -o "$RUNNER_TEMP/microsoft-prod.deb"
+            echo "b2e7c6b9328e0c6a68bfe5d0045be90ceb192b32e0ca906c6c529b9012726f39  $RUNNER_TEMP/microsoft-prod.deb" | sha256sum -c -
+            sudo dpkg -i "$RUNNER_TEMP/microsoft-prod.deb"
+          fi
+          sudo apt-get update
+          sudo apt-get install -y clang cmake libclang-dev libssl-dev libmsquic=2.5.8 pkgconf
           ln -s /usr/lib/x86_64-linux-gnu/libmsquic.so.2 "$RUNNER_TEMP/libmsquic.so"
           echo "LIBRARY_PATH=$RUNNER_TEMP" >> "$GITHUB_ENV"
 
@@ -57,24 +90,15 @@ jobs:
         with:
           components: clippy
           cache: true
+          cache-workspaces: "h3 -> ../build/target"
 
-      - name: Build Rust workspace
-        # Avoid unifying Quiche's BoringSSL with the DPDK endpoints' system OpenSSL.
-        run: |
-          cargo build --locked --release --workspace --exclude h3-io-bench
-          cargo build --locked --release -p h3-io-bench
+      - name: Build HTTP/3 workspace
+        working-directory: h3
+        run: cargo build --locked --release --workspace
 
       - name: Clippy
-        run: |
-          cargo clippy --locked --release --workspace --exclude h3-io-bench --all-targets -- -D warnings
-          cargo clippy --locked --release -p h3-io-bench --all-targets -- -D warnings
-
-      - name: Shared echo and gRPC, DPDK virtual-ring and XDP tests
-        run: cargo test --locked --release -p bench-common -p dpdk-net-bench -p xdp-net-bench
-        timeout-minutes: 3
-
-      - name: TCP echo smoke test
-        run: python3 bench/cli.py run --local --flavor tcp --warmup 0 --duration 1
+        working-directory: h3
+        run: cargo clippy --locked --release --workspace --all-targets -- -D warnings
 
       - name: Smoke test all HTTP/3 providers
         run: |

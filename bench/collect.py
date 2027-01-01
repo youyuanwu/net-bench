@@ -27,8 +27,9 @@ def build(families):
     hashes = {}
     # Build separately so the selected workload mix cannot change Cargo features.
     for family in families:
+        workspace = ROOT / "h3" if family == "h3" else ROOT
         subprocess.run(["cargo", "build", "--locked", "--release", "-j", "2",
-                        "--target-dir", TARGET, "-p", f"{family}-io-bench"], cwd=ROOT, check=True)
+                        "--target-dir", TARGET, "-p", f"{family}-io-bench"], cwd=workspace, check=True)
         for role in ("server", "client"):
             path = TARGET / "release" / f"{family}-bench-{role}"
             hashes[path.name] = hashlib.sha256(path.read_bytes()).hexdigest()

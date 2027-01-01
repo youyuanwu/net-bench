@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
-members = ["crates/bench-common", "crates/rdma-bench", "crates/libfabric-bench", "crates/dpdk-bench", "crates/xdp-bench", "crates/h3-bench", "crates/h3-common"]
-exclude = ["rdma-io", "libfabric-io", "dpdk-net", "xdp-net", "tonic-h3"]
+members = ["crates/bench-common", "crates/rdma-bench", "crates/libfabric-bench", "crates/dpdk-bench", "crates/xdp-bench", "crates/h3-common"]
+exclude = ["rdma-io", "libfabric-io", "dpdk-net", "xdp-net", "tonic-h3", "h3"]
 
 [workspace.package]
 edition = "2024"
@@ -19,7 +19,6 @@ dpdk-net = { path = "dpdk-net/dpdk-net" }
 dpdk-net-quinn = { path = "dpdk-net/dpdk-net-quinn" }
 dpdk-net-util = { path = "dpdk-net/dpdk-net-util" }
 futures-util = { version = "0.3", features = ["io"] }
-h3 = "0.0.8"
 h3-common = { path = "crates/h3-common" }
 h3-util = { path = "tonic-h3/h3-util" }
 hdrhistogram = "7"

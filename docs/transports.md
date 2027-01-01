@@ -28,7 +28,7 @@ distinct from native SharedFd.
 
 All four providers are built together. Select `--workload grpc` and the
 desired flavors at runtime. The
-[HTTP/3 endpoints](../crates/h3-bench) use [tonic-h3](../tonic-h3) with
+[HTTP/3 endpoints](../h3/h3-bench) use [tonic-h3](../tonic-h3) with
 TLS 1.3, ALPN `h3` and the benchmark server certificate.
 
 | Flavor | QUIC implementation | Upstream status |

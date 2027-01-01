@@ -1,7 +1,9 @@
 version: 2
 updates:
   - package-ecosystem: "cargo"
-    directory: "/"
+    directories:
+      - "/"
+      - "/h3"
     schedule:
       interval: "weekly"
     groups:
