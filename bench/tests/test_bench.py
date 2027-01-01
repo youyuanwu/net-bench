@@ -26,7 +26,7 @@ from experiment.execute import run_trials
 from experiment.schedule import repeated
 from model import Nic
 
-ECHO_FLAVORS = [name for name, flavor in grid.FLAVORS.items() if flavor.backend != "h3"]
+ECHO_FLAVORS = [name for name in grid.FLAVORS if not name.startswith("h3-")]
 
 
 def plan(*args):
@@ -235,13 +235,15 @@ class FlavorTests(unittest.TestCase):
 
     def test_grpc_all_flavors_use_tls_on_both_endpoints(self):
         _, points = plan("--profile", "smoke", "--workload", "grpc", "--flavor", ",".join(grid.FLAVORS),
-                         "--connections", "2", "--in-flight", "4", "--rate", "5000")
+                         "--threads", "2", "--connections", "2", "--in-flight", "4", "--rate", "5000")
         self.assertEqual([p.flavor.name for p in points], list(grid.FLAVORS))
         for point in points:
             backend = adapter(point)
             if backend.privileged:
                 server = Nic("10.0.2.4", "10.0.2.5", "10.0.1.4", "10.0.2.1", "7870:00:00.0",
-                             "00:0d:3a:01:02:03", "mana", cores=(0,), vf="ens1d1")
+                             "00:0d:3a:01:02:03", "mana", cores=(0,) if point.mode == "h3" else (0, 1),
+                             vf="ens1d1", rss='{"rss-indirection-table":[0,1]}',
+                             quinn_core=1 if point.mode == "h3" else None)
                 point = replace(point, server=server, client=replace(server, ip=server.peer, peer=server.ip))
             for role in ("server", "client"):
                 with self.subTest(flavor=point.flavor.name, role=role):
@@ -253,7 +255,11 @@ class FlavorTests(unittest.TestCase):
                     self.assertEqual(args.get("--key"), f"{cert_dir}/key.pem" if role == "server" else None)
                     self.assertEqual(args.get("--target-rps"), "5000" if role == "client" else None)
                     expected = "rh2" if backend.uses_rdma else "tcp"
-                    self.assertEqual(args["--mode"], "h3" if point.flavor.backend == "h3" else expected)
+                    if point.flavor.name == "h3-quinn-dpdk":
+                        self.assertEqual(args["--quinn-core"], "1")
+                        self.assertNotIn("--mode", args)
+                    else:
+                        self.assertEqual(args["--mode"], "h3" if point.flavor.backend == "h3" else expected)
                     if role == "client":
                         self.assertEqual((args["--connections"], args["--in-flight"]), ("2", "4"))
                     if point.flavor.completion == "adaptive":
@@ -650,6 +656,39 @@ class PreflightTests(unittest.TestCase):
             allowed, (skip,) = preflight.partition(eligible, hosts, False)
             self.assertEqual(skip.role, "client")
             self.assertEqual([p.flavor.name for p in allowed], ["tcp", "tcp"])
+
+    def test_dpdk_quinn_uses_one_queue_and_two_physical_cores_per_host(self):
+        args = ["--workload", "grpc", "--flavor", "h3-quinn-dpdk", "--in-flight", "8"]
+        _, (point,) = plan("--profile", "smoke", *args)
+        server = dict(interface="eth1", pci="c001:00:02.0", ip="10.0.2.4", mac="00:0d:3a:01:02:03",
+                      gateway="10.0.2.1", cpus=[1, 4], queues=1, required_pages=512, free_pages=512,
+                      management_ip="10.0.1.4", peer="10.0.2.5", pmd="mana")
+        client = dict(server, cpus=[2, 7], ip=server["peer"], peer=server["ip"], management_ip="10.0.1.5")
+        hosts = {"vm1": {"dpdk": server}, "vm2": {"dpdk": client}}
+        (bound,), excluded = preflight.partition([point], hosts, False)
+        self.assertFalse(excluded)
+        record = bound.archive()
+        self.assertEqual((record["mode"], record["transport"], record["threads"], record["poll_mode"]),
+                         ("h3", "quinn", 2, "busy"))
+        self.assertEqual((record["dpdk_quinn_core"], record["client_dpdk_quinn_core"]), (4, 7))
+        for role, poll, app in (("server", "1", "4"), ("client", "2", "7")):
+            spec = adapter(bound).endpoint(bound, role, "10.0.2.4:50051")
+            self.assertEqual(spec.binary, f"dpdk-bench-{role}")
+            self.assertEqual(spec.supervisor_args[:2], ("--dpdk", "--mana-handoff"))
+            flags = dict(zip(spec.arguments[::2], spec.arguments[1::2], strict=True))
+            self.assertEqual((flags["--cores"], flags["--quinn-core"], flags["--in-flight"]), (poll, app, "8"))
+        with patch.dict(client, cpus=[2]):
+            eligible, (skip,) = preflight.partition([point], hosts, False)
+            self.assertFalse(eligible)
+            self.assertEqual(skip.role, "client")
+        settings, points = peak.plan(cli.parser().parse_args(["peak", *args]))
+        self.assertEqual(settings.thread_counts, (2,))
+        self.assertTrue(all(p.load.threads == 2 for p in points))
+        for invalid, message in ((["--threads", "1"], "requires --threads 2"),
+                                 (["--threads", "4"], "requires --threads 2"),
+                                 (["--local"], "dedicated data NICs"), (["--workload", "echo"], "does not support")):
+            with self.assertRaisesRegex(ValueError, message):
+                plan(*args, *invalid)
 
     def test_dpdk_only_probes_data_nics_and_excludes_insufficient_server_capacity(self):
         args = cli.parser().parse_args(["collect", "--profile", "smoke", "--threads", "2",

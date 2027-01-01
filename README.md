@@ -17,6 +17,7 @@ compare event-driven I/O with busy polling.
 |---|---|---|---|
 | Kernel TCP | [Tokio](https://github.com/tokio-rs/tokio) | `tcp` | Local loopback or two hosts |
 | HTTP/3 over QUIC (gRPC only) | [tonic-h3](https://github.com/youyuanwu/tonic-h3) | `h3-quinn`, `h3-msquic`, `h3-s2n`, `h3-quiche` | Local loopback or two hosts |
+| HTTP/3 over DPDK UDP (gRPC only) | [dpdk-net-quinn](dpdk-net/dpdk-net-quinn) | `h3-quinn-dpdk` | Two hosts with dedicated data NICs and two cores each |
 | Native Rust RDMA | [rdma-io](https://github.com/youyuanwu/rust-rdma-io) | `rdma-read`, `rdma-send` | Local software RDMA (RXE) or two RDMA hosts |
 | Libfabric verbs | [libfabric-io](https://github.com/youyuanwu/rust-libfabric-io) | `fabric-read`, `fabric-send` | RXE or two RDMA hosts |
 | Linux rsocket | [rdma-core](https://github.com/linux-rdma/rdma-core) via [rdma-io-rsocket](https://github.com/youyuanwu/rust-rdma-io/tree/main/rdma-io-rsocket) | `rsocket`, `rsocket-busy` | RXE or two RDMA hosts |

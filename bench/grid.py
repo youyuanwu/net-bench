@@ -18,6 +18,7 @@ H3_TRANSPORTS = ("quinn", "msquic", "s2n", "quiche")
 FLAVORS = {f.name: f for f in (
     Flavor("tcp", "tcp", "tcp", None),
     *(Flavor(f"h3-{transport}", "h3", transport, None) for transport in H3_TRANSPORTS),
+    Flavor("h3-quinn-dpdk", "dpdk", "quinn", "busy", "bridge"),
     Flavor("rsocket", "rsocket", "rsocket", "blocking", "blocking"),
     Flavor("rsocket-busy", "rsocket", "rsocket", "busy-poll"),
     Flavor("xdp", "xdp", "tcp", "busy", "queue"),
@@ -52,6 +53,14 @@ PROFILES = {
 }
 
 
+def worker_counts(args) -> tuple[int, ...]:
+    if args.threads is not None:
+        return tuple(args.threads) if args.command == "peak" else (args.threads,)
+    if "h3-quinn-dpdk" in (args.flavor or ()):
+        return (2,)
+    return (1, 2) if args.command == "peak" else (1,)
+
+
 def settings_for(args) -> Settings:
     single = args.command == "run"
     if single:
@@ -61,7 +70,7 @@ def settings_for(args) -> Settings:
     defaults = PROFILES[args.profile]
     settings = Settings(
         profile="single" if single else args.profile, runner="local" if args.local else "ssh",
-        threads=args.threads or 1,
+        threads=worker_counts(args)[0],
         warmup=defaults["warmup"] if args.warmup is None else args.warmup,
         duration=args.duration or defaults["duration"], repeats=args.repeats or defaults["repeats"],
         rates=tuple(args.rate or ()),

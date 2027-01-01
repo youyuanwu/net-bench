@@ -59,7 +59,7 @@ def load_options(p, *, single=False, named=False, search=False, paired=False):
         p.add_argument("--payload", type=number, default=64, help="one payload in bytes (default: 64; use 65536 for bandwidth)")
         p.add_argument("--connections", type=axis(), help="total connection counts (default depends on workload and payload)")
         p.add_argument("--in-flight", type=axis(), help="per-connection depths (default depends on workload and payload)")
-        workers.add_argument("--threads", type=axis(), default=(1, 2), help="worker counts per endpoint (default: 1,2)")
+        workers.add_argument("--threads", type=axis(), help="worker counts per endpoint (default: 1,2; DPDK Quinn: 2)")
     elif named:
         p.add_argument("--case", type=axis(grid.CASES),
                        help="comma-separated echo cases: " + ", ".join(grid.CASES) +
@@ -72,7 +72,7 @@ def load_options(p, *, single=False, named=False, search=False, paired=False):
         rate_help = "total target req/s" if single else "one total target req/s or a comma-separated rate sweep"
         p.add_argument("--rate", type=axis(), help=rate_help)
     if not search:
-        workers.add_argument("--threads", type=number, help="workers per endpoint (CPU budget for MsQuic)")
+        workers.add_argument("--threads", type=number, help="workers per endpoint (CPU budget for MsQuic; DPDK Quinn: 2)")
         p.add_argument("--warmup", type=lambda value: number(value, 0))
         p.add_argument("--duration", type=number)
     if not paired:
@@ -196,7 +196,8 @@ def main(argv=None):
             fields = ("flavor", "workload", "case", "payload", "connections", "in_flight", "threads", "target_rps",
                       "diagnostics", "completion_mode", "mana_provider", "mana_counters", "poll_mode", "idle_poll_threshold",
                       "cpu_policy", "app_workers", "quic_workers", "server_app_cpus", "server_quic_cpus",
-                      "client_app_cpus", "client_quic_cpus", "dpdk_compact", "dpdk_cores", "client_dpdk_cores", "xdp_mode",
+                      "client_app_cpus", "client_quic_cpus", "dpdk_compact", "dpdk_cores", "client_dpdk_cores",
+                      "dpdk_quinn_core", "client_dpdk_quinn_core", "xdp_mode",
                       "xdp_io", "xdp_cores", "xdp_vf", "client_xdp_vf")
             for p in records:
                 print(" ".join(f"{k}={p[k]}" for k in fields if k in p))

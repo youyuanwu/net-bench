@@ -23,7 +23,7 @@ Local runs use `taskset` from `util-linux` and need two physical cores per
 configured worker, one for each endpoint. TLS runs also use `openssl`.
 
 - **HTTP/3:** Install `build-essential`, `cmake`, `libclang-dev` and `pkg-config`
-  in addition to `protobuf-compiler` and `libssl-dev`. All HTTP/3 runs require
+  in addition to `protobuf-compiler` and `libssl-dev`. Kernel UDP HTTP/3 runs require
   [MsQuic](#http3-providers), but no RDMA libraries.
 - **RXE:** Install `iproute2` for `rdma` and `ip`, and `ibverbs-utils` for
   `ibv_devinfo`. Configure an active software RDMA link before running.
@@ -73,9 +73,11 @@ cargo test --locked --release -j 2 --workspace
 
 ### HTTP/3 providers
 
-Every HTTP/3 build includes Quinn, MsQuic, s2n-quic and Quiche in the same
+Every `h3-io-bench` build includes Quinn, MsQuic, s2n-quic and Quiche in the same
 client/server pair. Use `--flavor` at runtime to select the providers to measure.
 Quiche builds BoringSSL and needs CMake, a C++ compiler and libclang.
+The separate `dpdk-net-bench` build includes `h3-quinn-dpdk` without requiring
+MsQuic. Both pairs share [HTTP/3 setup and connection checks](../crates/h3-common).
 
 Install Microsoft's `libmsquic` package on the build and execution hosts.
 On Ubuntu 24.04 or 26.04 amd64, register the Microsoft apt repository once

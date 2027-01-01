@@ -18,12 +18,11 @@ path = "src/server.rs"
 bench-common.workspace = true
 clap.workspace = true
 h3.workspace = true
+h3-common.workspace = true
 h3-util.workspace = true
 http.workspace = true
 nix.workspace = true
 quinn.workspace = true
-rustls.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "signal"] }
-tonic = { workspace = true, features = ["router"] }
-tonic-h3.workspace = true
+tonic-h3 = { workspace = true, features = ["msquic", "s2n-quic", "quiche"] }
 tracing-subscriber.workspace = true

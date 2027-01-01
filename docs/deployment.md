@@ -333,6 +333,16 @@ supervisor on each DPDK host. Deployment does not change sudo policy.
 Kernel TCP clients still run unprivileged. For libfabric comparisons on a
 `combined` pair also run `just deploy`.
 
+For `h3-quinn-dpdk`, redeploy both DPDK endpoints with `just deploy-dpdk`.
+Allow private UDP traffic from client port 50052 to server port 50051 and
+the return traffic. Each host needs two physical cores but only one NIC
+queue. To compare with `h3-quinn` also deploy the kernel UDP endpoints
+with `just deploy`. Check the placement before running:
+
+```sh
+just bench run --workload grpc --flavor h3-quinn-dpdk --threads 2 --preflight
+```
+
 On dedicated MANA hosts, `--dpdk-compact` opts into [conditional memory
 compaction](dpdk.md#conditional-memory-compaction) before each NIC
 handoff. **This affects the whole host.** Update both installed supervisors

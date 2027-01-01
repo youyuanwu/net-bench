@@ -65,7 +65,7 @@ def prepare(args, settings: Settings, points: list[BenchmarkPoint]):
 def start(args, settings: Settings, points: list[BenchmarkPoint]):
     revisions = {"net-bench": revision(ROOT), "rdma-io": revision(ROOT / "rdma-io"),
                  "libfabric-io": revision(ROOT / "libfabric-io")}
-    if any(p.flavor.backend == "h3" for p in points):
+    if any(p.mode == "h3" for p in points):
         revisions["tonic-h3"] = revision(ROOT / "tonic-h3")
     for backend in sorted(NIC_BACKENDS):
         if any(p.flavor.backend == backend for p in points):

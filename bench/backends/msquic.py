@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 
+from grid import worker_counts
 from host_probe import cpu_quota
 from model import MsQuicCpu
 
@@ -18,6 +19,8 @@ def configure(args):
         raise ValueError("QUIC CPU options require --flavor h3-msquic")
     if args.cpu_budget and any(name != "tcp" and not name.startswith("h3-") for name in args.flavor):
         raise ValueError("--cpu-budget supports only HTTP/3 and TCP comparisons")
+    if args.cpu_budget == "auto" and "h3-quinn-dpdk" in args.flavor:
+        raise ValueError("h3-quinn-dpdk requires a fixed two-core budget")
     if bool(args.app_workers) != bool(args.quic_workers):
         raise ValueError("set --app-workers and --quic-workers together")
     if args.app_workers and args.cpu_policy == "shared":
@@ -27,7 +30,7 @@ def configure(args):
         count = 1 if args.cpu_budget == "auto" else args.cpu_budget
         args.threads = (count,) if args.command == "peak" else count
     if args.cpu_budget != "auto":
-        for budget in args.threads if args.command == "peak" else (args.threads or 1,):
+        for budget in worker_counts(args):
             allocation(budget, 1, args.cpu_policy or "auto", args.app_workers, args.quic_workers)
 
 

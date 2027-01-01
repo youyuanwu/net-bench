@@ -48,10 +48,8 @@ pub struct Options {
 }
 
 impl Options {
-    // Streams can still be awaiting ACKs after their RPC completes. Allow
-    // a second window for retiring streams and retain the small-load default.
     pub fn stream_credit(&self) -> u64 {
-        self.in_flight.get().saturating_mul(2).max(100) as u64
+        h3_common::stream_credit(self.in_flight.get())
     }
 
     pub fn msquic_settings(

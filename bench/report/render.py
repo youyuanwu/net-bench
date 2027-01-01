@@ -249,7 +249,11 @@ def summary(directory, plan, rows):
     if any(p["backend"] == "dpdk" for p in points):
         pairing = ("DPDK runs on both hosts." if plan.get("schema_version") == 2 else
                    "Only `dpdk-both` uses DPDK on both hosts; other DPDK flavors use the kernel TCP client.")
-        lines.extend(["", f"{pairing} Each DPDK worker owns one hardware queue."])
+        if any(p["flavor"] == "h3-quinn-dpdk" for p in points):
+            lines.extend(["", pairing])
+            lines.append("`h3-quinn-dpdk` uses one busy-polling DPDK queue and one separate Quinn/Tokio core per host.")
+        else:
+            lines.extend(["", f"{pairing} Each DPDK worker owns one hardware queue."])
         for threshold in sorted(thresholds["dpdk"]):
             lines.append(f"`dpdk-adaptive` arms RX interrupts after {threshold} consecutive idle turns.")
         lines.extend(compaction_note(points))

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/bench-common", "crates/rdma-bench", "crates/libfabric-bench", "crates/dpdk-bench", "crates/xdp-bench", "crates/h3-bench"]
+members = ["crates/bench-common", "crates/rdma-bench", "crates/libfabric-bench", "crates/dpdk-bench", "crates/xdp-bench", "crates/h3-bench", "crates/h3-common"]
 exclude = ["rdma-io", "libfabric-io", "dpdk-net", "xdp-net", "tonic-h3"]
 
 [workspace.package]
@@ -16,9 +16,11 @@ bytes = "1"
 clap = { version = "4", features = ["derive"] }
 ctrlc = { version = "3", features = ["termination"] }
 dpdk-net = { path = "dpdk-net/dpdk-net" }
+dpdk-net-quinn = { path = "dpdk-net/dpdk-net-quinn" }
 dpdk-net-util = { path = "dpdk-net/dpdk-net-util" }
 futures-util = { version = "0.3", features = ["io"] }
 h3 = "0.0.8"
+h3-common = { path = "crates/h3-common" }
 h3-util = { path = "tonic-h3/h3-util" }
 hdrhistogram = "7"
 http = "1"
@@ -41,7 +43,7 @@ tokio = { version = "1", features = ["io-util", "macros", "rt", "time"] }
 tokio-openssl = "0.6"
 tokio-util = { version = "0.7", features = ["compat"] }
 tonic = { version = "0.14", default-features = false, features = ["codegen", "channel"] }
-tonic-h3 = { path = "tonic-h3/tonic-h3", features = ["quinn", "msquic", "s2n-quic", "quiche"] }
+tonic-h3 = { path = "tonic-h3/tonic-h3", features = ["quinn"] }
 tonic-prost = "0.14"
 tonic-prost-build = "0.14"
 tonic-tls = { version = "0.7", features = ["openssl"] }

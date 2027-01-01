@@ -1,16 +1,13 @@
-use bench_common::grpc::greeter::{HelloRequest, greeter_client::GreeterClient};
 use bench_common::{BenchResult, ClientArgs, Measurement, grpc};
 use clap::Parser;
 use h3_io_bench::{Options, Transport};
 use h3_util::client::H3Connector;
 use http::Uri;
-use quinn::{ClientConfig, Endpoint, crypto::rustls::QuicClientConfig};
-use rustls::pki_types::{CertificateDer, pem::PemObject};
+use quinn::Endpoint;
 use std::net::SocketAddr;
 use std::num::NonZeroU64;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
-use tonic_h3::{Error, H3Channel, quinn::H3QuinnConnector};
+use std::sync::Arc;
+use tonic_h3::Error;
 
 #[derive(Parser)]
 struct Client {
@@ -24,29 +21,6 @@ struct Client {
     warmup: u64,
     #[arg(long)]
     duration: NonZeroU64,
-}
-
-// A channel normally reconnects after GOAWAY. Never replace a benchmark
-// connection during warmup or measurement, even through a cloned handle.
-#[derive(Clone)]
-struct Once<C>(Arc<Mutex<Option<C>>>);
-
-impl<C: H3Connector> H3Connector for Once<C> {
-    type CONN = C::CONN;
-    type OS = C::OS;
-    type SS = C::SS;
-    type RS = C::RS;
-    type BS = C::BS;
-
-    async fn connect(&self) -> Result<Self::CONN, Error> {
-        let connector = self
-            .0
-            .lock()
-            .expect("connector lock poisoned")
-            .take()
-            .ok_or("unexpected QUIC reconnect during benchmark")?;
-        connector.connect().await
-    }
 }
 
 fn main() -> Result<(), Error> {
@@ -70,40 +44,9 @@ fn main() -> Result<(), Error> {
 }
 
 impl Client {
-    fn tls(&self) -> Result<rustls::ClientConfig, Error> {
-        let mut roots = rustls::RootCertStore::empty();
-        roots.add(CertificateDer::from_pem_file(&self.options.cert)?)?;
-        let mut tls = rustls::ClientConfig::builder_with_provider(
-            rustls::crypto::aws_lc_rs::default_provider().into(),
-        )
-        .with_protocol_versions(&[&rustls::version::TLS13])?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-        tls.alpn_protocols = vec![b"h3".to_vec()];
-        Ok(tls)
-    }
-
     async fn measure<C: H3Connector>(&self, uri: Uri, connector: C) -> Result<Measurement, Error> {
         let opts = &self.options;
-        let mut clients = Vec::with_capacity(opts.connections.get());
-        // H3 channels connect lazily. Verify every channel before timing.
-        tokio::time::timeout(Duration::from_secs(15), async {
-            for _ in 0..opts.connections.get() {
-                let once = Once(Arc::new(Mutex::new(Some(connector.clone()))));
-                let mut client = GreeterClient::new(H3Channel::new(once, uri.clone(), None));
-                let reply = client
-                    .say_hello(HelloRequest {
-                        name: "probe".into(),
-                    })
-                    .await?;
-                if reply.into_inner().message != "Hello probe" {
-                    return Err("unexpected HTTP/3 Greeter response".into());
-                }
-                clients.push(client);
-            }
-            Ok::<_, Error>(())
-        })
-        .await??;
+        let clients = h3_common::connect(uri, connector, opts.connections.get()).await?;
         Ok(grpc::measure(
             clients,
             opts.payload,
@@ -126,18 +69,17 @@ impl Client {
         match self.options.transport {
             Transport::Quinn => {
                 let mut endpoint = Endpoint::client(bind.parse()?)?;
-                endpoint.set_default_client_config(ClientConfig::new(Arc::new(
-                    QuicClientConfig::try_from(self.tls()?)?,
-                )));
                 let connector =
-                    H3QuinnConnector::new(uri.clone(), "rdma-bench".into(), endpoint.clone());
+                    h3_common::quinn_connector(&mut endpoint, uri.clone(), &self.options.cert)?;
                 let result = self.measure(uri, connector).await;
                 endpoint.close(0u32.into(), b"client done");
                 result
             }
             Transport::S2n => {
                 use tonic_h3::s2n::{client::H3S2nConnector, s2n_quic};
-                let tls = s2n_quic::provider::tls::rustls::Client::from(self.tls()?);
+                let tls = s2n_quic::provider::tls::rustls::Client::from(h3_common::client_tls(
+                    &self.options.cert,
+                )?);
                 let limits = s2n_quic::provider::limits::Limits::new()
                     .with_max_open_local_bidirectional_streams(self.options.stream_credit())?;
                 let client = s2n_quic::Client::builder()

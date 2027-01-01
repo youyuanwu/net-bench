@@ -909,12 +909,26 @@ dependencies = [
  "clap",
  "ctrlc",
  "dpdk-net",
+ "dpdk-net-quinn",
  "dpdk-net-util",
+ "h3-common",
+ "http",
+ "nix 0.32.0",
+ "quinn",
  "tempfile",
  "tokio",
  "tokio-util",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "dpdk-net-quinn"
+version = "0.3.0"
+dependencies = [
+ "dpdk-net-util",
+ "quinn",
+ "tokio",
 ]
 
 [[package]]
@@ -1419,19 +1433,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "h3-common"
+version = "0.1.0"
+dependencies = [
+ "bench-common",
+ "h3-util",
+ "http",
+ "quinn",
+ "rustls",
+ "tokio",
+ "tonic",
+ "tonic-h3",
+]
+
+[[package]]
 name = "h3-io-bench"
 version = "0.1.0"
 dependencies = [
  "bench-common",
  "clap",
  "h3",
+ "h3-common",
  "h3-util",
  "http",
  "nix 0.32.0",
  "quinn",
- "rustls",
  "tokio",
- "tonic",
  "tonic-h3",
  "tracing-subscriber",
 ]
@@ -3303,6 +3330,7 @@ dependencies = [
  "aws-lc-rs",
  "log",
  "once_cell",
+ "ring",
  "rustls-pki-types",
  "rustls-webpki",
  "subtle",

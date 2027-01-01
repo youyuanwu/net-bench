@@ -1,4 +1,4 @@
-"""Dedicated-NIC TCP endpoints. The installed supervisor owns any privileged handoff."""
+"""Dedicated-NIC endpoints. The installed supervisor owns any privileged handoff."""
 
 from dataclasses import replace
 import json
@@ -52,7 +52,13 @@ class NicBackend(Backend):
         if role == "client" and (device.peer != server.ip or server.peer != device.ip):
             raise ValueError(f"{self.family.upper()} client and server data routes disagree")
         handoff, args = self.device_args(point, device, address if role == "server" else device.ip)
-        if point.load.workload == "grpc":
+        if point.mode == "h3":
+            if device.quinn_core is None or len(device.cores) != 1 or device.quinn_core in device.cores:
+                raise ValueError("DPDK Quinn requires separate polling and application CPUs")
+            args.extend(["--quinn-core", str(device.quinn_core), *tls_args(role, cert_dir)])
+            if role == "server":
+                args.extend(["--in-flight", str(point.load.in_flight)])
+        elif point.load.workload == "grpc":
             args.extend(["--mode", point.mode, *tls_args(role, cert_dir)])
         if point.flavor.idle_poll_threshold is not None:
             args.extend(["--idle-poll-threshold", str(point.flavor.idle_poll_threshold)])
@@ -64,31 +70,44 @@ class NicBackend(Backend):
 class Dpdk(NicBackend):
     family = "dpdk"
 
+    def supports(self, flavor: Flavor, workload: str) -> bool:
+        if flavor.transport == "quinn":
+            return workload == "grpc"
+        return super().supports(flavor, workload)
+
     def plan(self, flavor: Flavor, load: Load, settings: Settings) -> BenchmarkPoint:
+        point = super().plan(flavor, load, settings)
+        if flavor.transport == "quinn":
+            if load.threads != 2:
+                raise ValueError("h3-quinn-dpdk requires --threads 2 (one DPDK core and one Quinn core)")
+            return replace(point, mode="h3")
         if load.threads.bit_count() != 1:
             raise ValueError("dpdk requires --threads to be a power of two")
-        return super().plan(flavor, load, settings)
+        return point
 
     def bind(self, point, host: HostFacts, role, device) -> Nic:
         if not host.dpdk:
             raise ValueError(f"missing {role} DPDK facts")
         if point.dpdk_compact and host.dpdk.binding.pmd != "mana":
             raise ValueError(f"--dpdk-compact requires a MANA device on the {role}")
-        return replace(host.dpdk.binding, cores=host.dpdk.cpus[:point.load.threads])
+        cpus = host.dpdk.cpus
+        if point.mode == "h3":
+            return replace(host.dpdk.binding, cores=cpus[:1], quinn_core=cpus[1] if len(cpus) >= 2 else None)
+        return replace(host.dpdk.binding, cores=cpus[:point.load.threads])
 
     def check(self, point: BenchmarkPoint, host: HostFacts, role: Role, local: bool) -> Problem | None:
         nic = host.dpdk
         if not nic or nic.required_pages is None or nic.free_pages is None:
             raise ValueError(f"missing {role} DPDK hugepage information")
-        workers = point.load.threads
-        if role == "client" and workers > 1 and nic.binding.pmd != "mana":
+        queues = 1 if point.mode == "h3" else point.load.threads
+        if role == "client" and queues > 1 and nic.binding.pmd != "mana":
             return "compatibility", "Multi-queue DPDK clients require NetVSC/MANA reply steering"
         if nic.binding.pmd == "mana" and nic.version != "25.11.3":
             if point.flavor.completion == "adaptive":
                 return "compatibility", "MANA adaptive RX interrupts require DPDK 25.11.3"
-            if workers > 1:
+            if queues > 1:
                 return "compatibility", "MANA multi-queue RSS requires DPDK 25.11.3. Use --threads 1"
-        for resource, need, limit in (("queues", workers, nic.queues), ("cores", workers, len(nic.cpus)),
+        for resource, need, limit in (("queues", queues, nic.queues), ("cores", point.load.threads, len(set(nic.cpus))),
                                       ("free 2 MiB hugepages", nic.required_pages, nic.free_pages)):
             if need > limit:
                 return "capacity", f"{nic.interface} {resource}: need {need}, limit {limit}"

@@ -33,7 +33,7 @@ def plan(args):
     for flavor in flavors:
         if not BACKENDS[flavor.backend].supports(flavor, args.workload):
             raise ValueError(f"{flavor.name} does not support {args.workload}")
-    workers = tuple(sorted(args.threads))
+    workers = tuple(sorted(grid.worker_counts(args)))
     connections, depths = default_axes(args.workload, args.payload)
     if args.xdp_cores is not None and len(workers) != 1:
         raise ValueError("--xdp-cores requires a single --threads value for peak")

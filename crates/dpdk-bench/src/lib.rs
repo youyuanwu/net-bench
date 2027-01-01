@@ -1,11 +1,14 @@
-//! DPDK device setup, queue configuration and TCP serving for the benchmark endpoints.
+//! DPDK device setup, TCP serving and the Quinn UDP bridge.
 
 use bench_common::queue::Server;
 use dpdk_net::api::rte::eal::{Eal, EalBuilder};
 use dpdk_net::api::rte::eth::{EthDev, format_mac_addr, iter_all_ports, iter_ports};
 use dpdk_net::api::rte::lcore::Lcore;
 use dpdk_net::socket::TcpListener;
-use dpdk_net_util::{DeviceProfile, DpdkApp, PollMode, WorkerContext};
+use dpdk_net_quinn::DpdkQuinnRuntime;
+use dpdk_net_util::{DeviceProfile, DpdkApp, DpdkBridge, PollMode, WorkerContext};
+use nix::sched::{CpuSet, sched_getaffinity, sched_setaffinity};
+use nix::unistd::Pid;
 use std::ffi::CStr;
 use std::fs;
 use std::net::{Ipv4Addr, SocketAddrV4};
@@ -34,6 +37,9 @@ pub struct DeviceArgs {
     /// Comma-separated CPU IDs, one per RX/TX queue.
     #[arg(long, value_delimiter = ',', required = true)]
     pub cores: Vec<u16>,
+    /// Run gRPC over HTTP/3 on this CPU, with one separate busy-polling DPDK core.
+    #[arg(long, conflicts_with_all = ["mode", "idle_poll_threshold"], requires = "cert")]
+    pub quinn_core: Option<usize>,
     /// Arm RX interrupts after this many consecutive idle turns. Omit to busy-poll.
     #[arg(long)]
     pub idle_poll_threshold: Option<NonZeroU32>,
@@ -97,6 +103,18 @@ impl DeviceArgs {
     }
 
     pub fn init(&self, ip: Ipv4Addr) -> dpdk_net::Result<Port> {
+        if let Some(core) = self.quinn_core {
+            let [poll] = self.cores.as_slice() else {
+                return Err("DPDK Quinn requires exactly one polling core".into());
+            };
+            let allowed = sched_getaffinity(Pid::from_raw(0))?;
+            if core == usize::from(*poll)
+                || !allowed.is_set(core)?
+                || !allowed.is_set((*poll).into())?
+            {
+                return Err("DPDK Quinn requires two distinct available CPUs".into());
+            }
+        }
         tracing_subscriber::fmt()
             .with_ansi(false)
             .with_writer(std::io::stderr)
@@ -159,6 +177,53 @@ pub struct Port {
     pub app: DpdkApp,
     pub vf: Option<u16>,
     _eal: Eal,
+}
+
+pub fn run_quinn<T: Send, F: Future<Output = dpdk_net::Result<T>>>(
+    app: DpdkApp,
+    vf: Option<u16>,
+    core: usize,
+    run: impl FnOnce(DpdkQuinnRuntime) -> F + Send,
+) -> dpdk_net::Result<T> {
+    let (start, ready) =
+        std::sync::mpsc::channel::<(DpdkBridge, tokio::sync::oneshot::Sender<()>)>();
+    std::thread::scope(|scope| {
+        let task = scope.spawn(move || {
+            let (bridge, mut done) = ready.recv()?;
+            // EAL pins the calling thread. Restore only the assigned application CPU.
+            let mut mask = CpuSet::new();
+            mask.set(core)?;
+            sched_setaffinity(Pid::from_raw(0), &mask)?;
+            let result = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(async {
+                    tokio::select! {
+                        result = run(DpdkQuinnRuntime::new(bridge)) => result,
+                        _ = done.closed() => Err("DPDK queue stopped before Quinn".into()),
+                    }
+                })?;
+            done.send(())
+                .map_err(|_| "DPDK queue stopped before Quinn")?;
+            Ok(result)
+        });
+        app.run(move |ctx| {
+            let start = start.clone();
+            async move {
+                let (bridge, workers) = DpdkBridge::pair();
+                workers.spawn(&ctx.reactor);
+                let (done, finished) = tokio::sync::oneshot::channel();
+                start
+                    .send((bridge, done))
+                    .expect("Quinn thread exited before startup");
+                // Preserve the original application error if setup failed before any traffic.
+                if finished.await.is_ok() {
+                    check_vf(vf).expect("MANA VF counters");
+                }
+            }
+        });
+        task.join().expect("Quinn thread panicked")
+    })
 }
 
 pub fn check_vf(vf: Option<u16>) -> dpdk_net::Result<()> {

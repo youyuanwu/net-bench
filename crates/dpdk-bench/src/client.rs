@@ -4,7 +4,8 @@ use dpdk_net::api::Errno;
 use dpdk_net::api::rte::eth::{EthDev, RSS_KEY_40, rss_hf};
 use dpdk_net::runtime::{ReactorHandle, RssProfile, RssSnapshot};
 use dpdk_net::socket::TcpStream;
-use dpdk_net_bench::{DeviceArgs, check_vf};
+use dpdk_net_bench::{DeviceArgs, check_vf, run_quinn};
+use dpdk_net_quinn::DpdkQuinnRuntime;
 use dpdk_net_util::ArpQueue;
 use std::ffi::CStr;
 use std::net::Ipv4Addr;
@@ -13,7 +14,7 @@ use std::time::Duration;
 use tokio_util::compat::FuturesAsyncReadCompatExt;
 
 #[derive(Parser)]
-#[command(about = "DPDK TCP echo or TLS gRPC client for a dedicated Azure data NIC")]
+#[command(about = "DPDK TCP echo or TLS gRPC (HTTP/2 or Quinn HTTP/3) client")]
 struct Args {
     #[command(flatten)]
     device: DeviceArgs,
@@ -22,6 +23,32 @@ struct Args {
     bind: Ipv4Addr,
     #[command(flatten)]
     load: Load,
+}
+
+async fn measure_quinn(
+    runtime: DpdkQuinnRuntime,
+    load: &Load,
+) -> dpdk_net::Result<bench_common::Measurement> {
+    // The bridge binds a concrete port, not a kernel-assigned ephemeral port.
+    let mut endpoint = runtime
+        .endpoint(quinn::EndpointConfig::default(), None, 50052)
+        .await?;
+    let uri: http::Uri = format!("https://{}", load.connect).parse()?;
+    let connector = h3_common::quinn_connector(&mut endpoint, uri.clone(), &load.cert)?;
+    let clients = h3_common::connect(uri, connector, load.connections.get()).await?;
+    let result = bench_common::grpc::measure(
+        clients,
+        load.payload.get(),
+        load.in_flight.get(),
+        load.warmup,
+        load.duration.get(),
+        load.client.target_rps.map(|rate| rate.get()),
+        true,
+    )
+    .await;
+    endpoint.close(0u32.into(), b"client done");
+    endpoint.wait_idle().await;
+    Ok(result?)
 }
 
 async fn measure(handle: &ReactorHandle, group: &Group, queue: u16) -> dpdk_net::Result<Sample> {
@@ -91,6 +118,27 @@ fn main() -> dpdk_net::Result<()> {
     let args = Args::parse();
     let workers = args.device.cores.len();
     args.load.validate_peer(args.bind)?;
+    if let Some(core) = args.device.quinn_core {
+        let load = &args.load;
+        load.client.validate_workload(false)?;
+        let port = args.device.init(args.bind)?;
+        let measurement = run_quinn(port.app, port.vf, core, |runtime| {
+            measure_quinn(runtime, load)
+        })?;
+        let mut result = bench_common::BenchResult::<()>::new(
+            "dpdk",
+            "h3",
+            "quinn",
+            load.connections.get(),
+            2,
+            load.in_flight.get(),
+            measurement,
+        );
+        result.flavor = Some("h3-quinn-dpdk");
+        result.threading = Some("bridge");
+        result.print(load.client.report)?;
+        return Ok(());
+    }
     let port = args.device.init(args.bind)?;
     let vf = port.vf;
     let mut app = port.app.enable_time();
@@ -184,6 +232,8 @@ fn ring_client_measures_pipelined_echo_and_grpc() -> dpdk_net::Result<()> {
             "/CN=rdma-bench",
             "-addext",
             "subjectAltName=DNS:rdma-bench",
+            "-addext",
+            "basicConstraints=critical,CA:FALSE",
         ])
         .output()?;
     assert!(
@@ -191,12 +241,10 @@ fn ring_client_measures_pipelined_echo_and_grpc() -> dpdk_net::Result<()> {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let status = std::fs::read_to_string("/proc/thread-self/status")?;
-    let cpu = status
-        .lines()
-        .find_map(|line| line.strip_prefix("Cpus_allowed_list:"))
-        .and_then(|list| list.trim().split([',', '-']).next())
-        .ok_or("no CPU available")?;
+    let allowed = nix::sched::sched_getaffinity(nix::unistd::Pid::from_raw(0))?;
+    let mut cpus = (0..nix::sched::CpuSet::count()).filter(|&cpu| allowed.is_set(cpu).unwrap());
+    let cpu = cpus.next().ok_or("no CPU available")?;
+    let quinn_core = cpus.next().unwrap_or(cpu);
     let _eal = EalBuilder::new()
         .no_huge()
         .no_pci()
@@ -205,6 +253,7 @@ fn ring_client_measures_pipelined_echo_and_grpc() -> dpdk_net::Result<()> {
         .arg(format!("--lcores=0@{cpu}"))
         .vdev("net_ring0")
         .vdev("net_ring1")
+        .vdev("net_ring2")
         .init()?;
     let grpc = ServerArgs::try_parse_from([
         "server",
@@ -217,7 +266,39 @@ fn ring_client_measures_pipelined_echo_and_grpc() -> dpdk_net::Result<()> {
     ])?
     .server()?;
     ring_sample(0, Mode::Echo, Default::default(), Default::default())?;
-    ring_sample(1, Mode::Grpc, cert, grpc)
+    ring_sample(1, Mode::Grpc, cert.clone(), grpc)?;
+
+    let ip = Ipv4Addr::new(192, 0, 2, 4);
+    let app = dpdk_net_util::DpdkApp::new()
+        .eth_dev(2)
+        .ip(ip)
+        .gateway(Ipv4Addr::new(192, 0, 2, 1))
+        .mbufs_per_queue(1024)
+        .descriptors(128, 128);
+    run_quinn(app, None, quinn_core, |runtime| async move {
+        let mask = nix::sched::sched_getaffinity(nix::unistd::Pid::from_raw(0))?;
+        assert!(mask.is_set(quinn_core)?);
+        assert_eq!(mask.is_set(cpu)?, cpu == quinn_core);
+        let config = h3_common::quinn_server(&cert, &key, 4)?;
+        let server = runtime
+            .endpoint(quinn::EndpointConfig::default(), Some(config), 50051)
+            .await?;
+        let mut client = runtime
+            .endpoint(quinn::EndpointConfig::default(), None, 50052)
+            .await?;
+        let uri: http::Uri = format!("https://{ip}:50051").parse()?;
+        let connector = h3_common::quinn_connector(&mut client, uri.clone(), &cert)?;
+        tokio::select! {
+            result = h3_common::serve_quinn(server, "dpdk") => {
+                result?;
+                Err("Quinn server exited before the probes completed".into())
+            }
+            result = h3_common::connect(uri, connector, 2) => {
+                assert_eq!(result?.len(), 2);
+                Ok(())
+            }
+        }
+    })
 }
 
 #[cfg(test)]

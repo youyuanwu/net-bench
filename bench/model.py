@@ -108,6 +108,7 @@ class Nic:
     cores: tuple[int, ...] = ()
     vf: str | None = None
     rss: str | None = None
+    quinn_core: int | None = None
 
     def archive(self) -> dict:
         data = asdict(self)
@@ -197,7 +198,7 @@ class BenchmarkPoint:
         if f.transport == "rrsocket":
             data.update(rrsocket_send_depth=self.rrsocket_send_depth, rrsocket_recv_window=self.rrsocket_recv_window)
         if f.completion:
-            data["poll_mode" if f.transport == "tcp" else "completion_mode"] = f.completion
+            data["poll_mode" if f.backend in ("dpdk", "xdp") else "completion_mode"] = f.completion
         if f.idle_poll_threshold is not None:
             data["idle_poll_threshold"] = f.idle_poll_threshold
         if f.backend == "xdp":

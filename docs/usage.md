@@ -114,7 +114,7 @@ over HTTP/2 with OpenSSL or HTTP/3 with the selected QUIC provider. `--payload` 
 of bytes in the request name; the reply prefixes it with `Hello `.
 `--in-flight` sets concurrent RPCs per connection, not the number of sockets.
 The client establishes TLS before warmup. TCP, native RDMA, rsocket and
-libfabric use Tonic channels. DPDK and XDP use the same generated Tonic
+libfabric use Tonic channels. DPDK TCP and XDP use the same generated Tonic
 service and client with queue-local Hyper HTTP/2 connections so sockets
 never move between workers. No kernel TCP relay is involved.
 
@@ -124,14 +124,25 @@ with zero warmup. This is a different workload from the original tonic-h3
 byte-echo benchmark. Compare against `tcp` in the same sweep, not historical
 byte-echo results.
 
+`h3-quinn-dpdk` runs Quinn on [DPDK UDP](transports.md#http3-over-quic)
+on both hosts. It requires SSH and exactly two physical cores per endpoint.
+Selecting it defaults the entire comparison to `--threads 2`, including `peak`.
+After [deploying both endpoint pairs](deployment.md#dpdk-tcp-echo), compare
+kernel UDP with DPDK UDP at the same load:
+
+```sh
+just bench sweep --profile smoke --workload grpc --flavor h3-quinn,h3-quinn-dpdk \
+    --threads 2 --connections 4 --in-flight 8 --preflight
+```
+
 Use `run` or `sweep` with an optional [fixed rate](#fixed-rates-and-loaded-latency);
 use `peak --workload grpc` for unpaced peak discovery. `collect` remains echo-only.
 
 ### Workers and local devices
 
 For `run`, `collect` and `sweep`, `--threads` is the worker count per endpoint,
-default 1, except for [MsQuic CPU budgets](#msquic-cpu-budgets).
-On a DPDK server each worker owns one hardware queue and runs on
+default 1, except for `h3-quinn-dpdk` and [MsQuic CPU budgets](#msquic-cpu-budgets).
+On a DPDK TCP server each worker owns one hardware queue and runs on
 a separate physical core. Run each CPU budget separately. Locally the two processes get
 disjoint sets of that many physical cores. TCP-only runs use loopback;
 mixed runs use the selected RXE interface address. A local RDMA run needs
