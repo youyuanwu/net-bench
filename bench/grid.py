@@ -16,6 +16,7 @@ LATENCY_FLAVORS = {
 PRIMARY = (*REGULAR, "dpdk", "xdp")
 FLAVORS = {f.name: f for f in (
     Flavor("tcp", "tcp", "tcp", None),
+    Flavor("h3-quinn", "h3", "quinn", None),
     Flavor("rsocket", "rsocket", "rsocket", "blocking", "blocking"),
     Flavor("rsocket-busy", "rsocket", "rsocket", "busy-poll"),
     Flavor("xdp", "xdp", "tcp", "busy", "queue"),

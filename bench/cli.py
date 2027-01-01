@@ -127,7 +127,7 @@ def parser():
 def main(argv=None):
     args = parser().parse_args(argv)
     if args.command == "build":
-        collect.build(["rdma", "libfabric"])
+        collect.build(["rdma", "libfabric", "h3"])
     elif args.command == "report":
         if args.baseline:
             report.compare(args.directory, args.baseline)

@@ -59,3 +59,6 @@ jobs:
 
       - name: TCP echo smoke test
         run: python3 bench/cli.py run --local --flavor tcp --warmup 0 --duration 1
+
+      - name: HTTP/3 gRPC smoke test
+        run: python3 bench/cli.py run --local --workload grpc --flavor h3-quinn --connections 2 --in-flight 4 --warmup 0 --duration 1

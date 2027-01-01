@@ -26,6 +26,8 @@ from experiment.execute import run_trials
 from experiment.schedule import repeated
 from model import Nic
 
+ECHO_FLAVORS = [name for name in grid.FLAVORS if name != "h3-quinn"]
+
 
 def plan(*args):
     return grid.plan(cli.parser().parse_args(["sweep", *args]))
@@ -96,9 +98,9 @@ class FlavorTests(unittest.TestCase):
     def test_collect_selection_overrides_smoke_case_but_not_timing(self):
         settings, points = grid.plan(cli.parser().parse_args(
             ["collect", "--profile", "smoke", "--case", "efficiency,efficiency",
-             "--rate", "10000", "--flavor", ",".join(grid.FLAVORS)]))
+             "--rate", "10000", "--flavor", ",".join(ECHO_FLAVORS)]))
         self.assertEqual([(p.archive()["case"], p.flavor.name) for p in points],
-                         [("efficiency", flavor) for flavor in grid.FLAVORS])
+                         [("efficiency", flavor) for flavor in ECHO_FLAVORS])
         self.assertEqual((settings.warmup, settings.duration, settings.repeats), (1, 3, 1))
         with contextlib.redirect_stdout(io.StringIO()) as output:
             cli.main(["collect", "--profile", "smoke", "--flavor", "tcp", "--dry-run"])
@@ -213,7 +215,7 @@ class FlavorTests(unittest.TestCase):
                 plan("--workload", "http1", "--flavor", point.flavor.name)
 
     def test_echo_diagnostics_are_client_only_and_preserve_nic_option_pairs(self):
-        _, points = plan("--profile", "smoke", "--flavor", ",".join(grid.FLAVORS),
+        _, points = plan("--profile", "smoke", "--flavor", ",".join(ECHO_FLAVORS),
                          "--echo-diagnostics", "--rate", "1000")
         for point in points:
             backend = adapter(point)
@@ -250,11 +252,27 @@ class FlavorTests(unittest.TestCase):
                     self.assertEqual(args["--cert"], f"{cert_dir}/cert.pem")
                     self.assertEqual(args.get("--key"), f"{cert_dir}/key.pem" if role == "server" else None)
                     self.assertEqual(args.get("--target-rps"), "5000" if role == "client" else None)
-                    self.assertEqual(args["--mode"], "rh2" if backend.uses_rdma else "tcp")
+                    expected = "rh2" if backend.uses_rdma else "tcp"
+                    self.assertEqual(args["--mode"], "h3" if point.flavor.backend == "h3" else expected)
                     if role == "client":
                         self.assertEqual((args["--connections"], args["--in-flight"]), ("2", "4"))
                     if point.flavor.completion == "adaptive":
                         self.assertEqual(args["--idle-poll-threshold"], "8")
+
+    def test_h3_only_accepts_grpc_and_does_not_need_rdma(self):
+        with patch.object(collect, "prepare") as prepare:
+            for cmd in (["run"], ["collect"], ["sweep", "--workload", "http1"], ["peak"]):
+                with self.assertRaisesRegex(ValueError, "h3-quinn does not support"):
+                    cli.main([*cmd, "--flavor", "h3-quinn", "--preflight"])
+            prepare.assert_not_called()
+        args = cli.parser().parse_args(["peak", "--workload", "grpc", "--local", "--flavor", "h3-quinn",
+                                        "--connections", "2", "--in-flight", "4", "--threads", "1"])
+        settings, points = peak.plan(args)
+        with patch.object(local, "discover", return_value={}) as discover:
+            _, (point,), excluded = collect.prepare(args, settings, points)
+        self.assertFalse(excluded)
+        discover.assert_called_once_with(None, 1, False, ["h3"])
+        self.assertEqual(point.archive()["transport"], "quinn")
 
     def test_default_tls_comparisons_and_http_depth(self):
         _, points = plan("--workload", "grpc,http1", "--connections", "1", "--payload", "64")
@@ -323,7 +341,7 @@ class SingleRunTests(unittest.TestCase):
 
 class OfferedRateTests(unittest.TestCase):
     def test_efficiency_matches_fixed_depth_sweep_across_flavors(self):
-        flavors = ",".join(grid.FLAVORS)
+        flavors = ",".join(ECHO_FLAVORS)
         settings, points = grid.plan(cli.parser().parse_args(
             ["collect", "--case", "efficiency", "--flavor", flavors, "--rate", "100000"]))
         _, sweep = plan("--flavor", flavors, "--payload", "64", "--connections", "16",

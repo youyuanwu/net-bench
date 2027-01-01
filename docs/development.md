@@ -1,7 +1,7 @@
 # Development
 
 The [Python CLI](../bench/cli.py) plans runs and builds reports. The
-[Rust workspace](../Cargo.toml) provides four client/server pairs that share
+[Rust workspace](../Cargo.toml) provides five client/server pairs that share
 workloads and measurement code. For running a benchmark rather than building
 the individual crates, see the [quick start](running.md#tcp-quick-start).
 
@@ -22,6 +22,9 @@ All endpoint builds require `protoc` and OpenSSL development headers.
 Local runs use `taskset` from `util-linux` and need two physical cores per
 configured worker, one for each endpoint. TLS runs also use `openssl`.
 
+- **HTTP/3:** The Quinn backend uses rustls with AWS-LC. Install `build-essential`,
+  `cmake` and `pkg-config` in addition to `protobuf-compiler` and `libssl-dev`.
+  No RDMA libraries or system QUIC runtime are needed for a Quinn-only run.
 - **RXE:** Install `iproute2` for `rdma` and `ip`, and `ibverbs-utils` for
   `ibv_devinfo`. Configure an active software RDMA link before running.
   See [rdma-io](../rdma-io/README.md).
@@ -37,10 +40,10 @@ Run these recipes from the repository root:
 ```sh
 just init    # git submodule update --init --recursive
 just test    # offline Python tests, including SSH supervisor process tests
-just build   # RDMA and libfabric release binaries
+just build   # RDMA, libfabric and HTTP/3 release binaries
 ```
 
-`just build` builds the RDMA and libfabric pairs under `build/target/release`
+`just build` builds the RDMA, libfabric and HTTP/3 pairs under `build/target/release`
 from the root [Cargo.lock](../Cargo.lock). `just build-dpdk` and `just build-xdp`
 build the DPDK and AF_XDP pairs respectively.
 Local collection builds only the required pairs, except `ab`, which uses
@@ -51,7 +54,7 @@ Local builds with rustup and CI use the Rust version pinned in
 
 [CI](../.github/workflows/ci.yml) builds the entire workspace in release mode on
 Ubuntu 26.04, runs Clippy with warnings denied, and runs shared echo and TLS gRPC, DPDK
-virtual-ring and XDP tests plus a one-second TCP loopback smoke test. These tests require no
+virtual-ring and XDP tests plus TCP and HTTP/3 loopback smoke tests. These tests require no
 physical NIC or hugepages.
 
 Full workspace builds and tests require every backend's development libraries.
@@ -62,6 +65,7 @@ development libraries.
 ```sh
 cargo build --locked --release -j 2 -p rdma-io-bench
 cargo build --locked --release -j 2 -p libfabric-io-bench
+cargo build --locked --release -j 2 -p h3-io-bench
 cargo build --locked --release -j 2 -p dpdk-net-bench
 cargo build --locked --release -j 2 -p xdp-net-bench
 cargo test --locked --release -j 2 --workspace
@@ -73,6 +77,8 @@ cargo test --locked --release -j 2 --workspace
   native RDMA, TCP and rsocket.
 - [libfabric-bench](../crates/libfabric-bench) builds `libfabric-bench-{client,server}`
   for verbs streams with shared Tokio scheduling.
+- [h3-bench](../crates/h3-bench) builds `h3-bench-{client,server}` for
+  unary gRPC over HTTP/3 using Quinn.
 - [dpdk-bench](../crates/dpdk-bench) builds `dpdk-bench-{client,server}` for
   userspace TCP over DPDK.
 - [xdp-bench](../crates/xdp-bench) builds `xdp-bench-{client,server}` for

@@ -34,6 +34,7 @@ def server_address(ip: str) -> str:
 
 class Backend:
     family: str
+    supervisor_args: tuple[str, ...] = ()
     uses_rdma = False
     privileged = False
     drains = False
@@ -59,7 +60,7 @@ class Backend:
     def endpoint(self, point: BenchmarkPoint, role: Role, address: str, *,
                  local_device: str | None = None, cert_dir: str = "certs") -> EndpointSpec:
         load, flavor = point.load, point.flavor
-        supervisor = ("--mana-provider", point.mana.provider_sha256) if point.mana and self.uses_rdma else ()
+        supervisor = ("--mana-provider", point.mana.provider_sha256) if point.mana and self.uses_rdma else self.supervisor_args
         args = ["--bind" if role == "server" else "--connect", address,
                 "--mode", point.mode, "--transport", flavor.transport]
         if flavor.completion:
@@ -83,3 +84,14 @@ class Tcp(Backend):
 
     def supports(self, flavor: Flavor, workload: str) -> bool:
         return workload in TCP_MODES
+
+
+class H3(Backend):
+    family = "h3"
+    supervisor_args = ("--h3",)
+
+    def supports(self, flavor: Flavor, workload: str) -> bool:
+        return workload == "grpc"
+
+    def plan(self, flavor: Flavor, load: Load, settings: Settings) -> BenchmarkPoint:
+        return BenchmarkPoint(load, flavor, "h3")

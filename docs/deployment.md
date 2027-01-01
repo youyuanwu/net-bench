@@ -20,10 +20,10 @@ Without `--local`, `run`, `collect`, `sweep` and `peak` use prepared Linux hosts
 Python 3.10+ and Linux `pidfd_open` on the hosts. The controller needs
 `ansible-core` for inventory and hardware discovery, not sample execution.
 Remove `--runner ansible` from older commands. Set `ansible_host` for SSH,
-`data_ip` for TCP, DPDK and XDP,
+`data_ip` for TCP, QUIC, DPDK and XDP,
 and `rdma_ip` for native RDMA, rsocket and libfabric. With just one private address
 all flavors use it; with neither the runner uses `ansible_host`. Allow
-port 50051 between the hosts. Reports distinguish different server addresses,
+port 50051 between the hosts, including UDP for `h3-quinn`. Reports distinguish different server addresses,
 which can belong to the same interface in a custom inventory.
 
 ```sh
@@ -49,7 +49,7 @@ does not change NIC interrupt affinity.
 
 **Redeploy both endpoints before collecting new samples.** The runners now
 require structured server events and versioned client results. Run `just deploy`
-for TCP, RDMA, rsocket and libfabric, `just deploy-dpdk` for DPDK, or `just deploy-xdp`
+for TCP, HTTP/3, RDMA, rsocket and libfabric, `just deploy-dpdk` for DPDK, or `just deploy-xdp`
 for XDP. Existing archives remain readable without redeployment.
 
 ### Whole-trial MANA counters
@@ -96,7 +96,7 @@ change the profile of an existing deployment.
 |---|---:|---|---|
 | `rdma` | 1 | Primary private IP | Primary NIC |
 | `dpdk` | 2 | Private secondary NIC | Disabled |
-| `combined` | 2 | Primary private IP for RDMA; secondary for TCP/DPDK/XDP | Primary NIC |
+| `combined` | 2 | Primary private IP for RDMA; secondary for TCP/QUIC/DPDK/XDP | Primary NIC |
 
 Both dual-NIC profiles require VM sizes supporting two accelerated NICs.
 `combined` also requires Guest RDMA support. The primary NIC carries SSH on

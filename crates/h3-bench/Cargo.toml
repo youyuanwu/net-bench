@@ -1,0 +1,26 @@
+[package]
+name = "h3-io-bench"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "h3-bench-client"
+path = "src/client.rs"
+
+[[bin]]
+name = "h3-bench-server"
+path = "src/server.rs"
+
+[dependencies]
+bench-common.workspace = true
+clap.workspace = true
+http.workspace = true
+quinn.workspace = true
+rustls.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "signal"] }
+tonic = { workspace = true, features = ["router"] }
+tonic-h3.workspace = true
+tracing-subscriber.workspace = true

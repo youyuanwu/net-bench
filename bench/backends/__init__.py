@@ -1,12 +1,13 @@
 """Static selection of benchmark adapters, independent of the execution engine."""
 
 from model import BenchmarkPoint
-from .base import Backend, Tcp
+from .base import Backend, H3, Tcp
 from .nic import Dpdk, Xdp
 from .verbs import Libfabric, Rdma, Rsocket
 
 BACKENDS: dict[str, Backend] = {
     "tcp": Tcp(),
+    "h3": H3(),
     "rdma": Rdma(),
     "libfabric": Libfabric(),
     "rsocket": Rsocket(),

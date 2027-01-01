@@ -21,7 +21,7 @@ TARGET = ROOT / "build/target"
 
 
 def build(families):
-    for repo in (ROOT / "rdma-io", ROOT / "libfabric-io", ROOT / "dpdk-net", ROOT / "xdp-net"):
+    for repo in (ROOT / "rdma-io", ROOT / "libfabric-io", ROOT / "dpdk-net", ROOT / "xdp-net", ROOT / "tonic-h3"):
         if not (repo / "Cargo.toml").is_file():
             raise ValueError(f"missing {repo.name}; run git submodule update --init --recursive")
     hashes = {}
@@ -63,6 +63,8 @@ def prepare(args, settings: Settings, points: list[BenchmarkPoint]):
 def start(args, settings: Settings, points: list[BenchmarkPoint]):
     revisions = {"net-bench": revision(ROOT), "rdma-io": revision(ROOT / "rdma-io"),
                  "libfabric-io": revision(ROOT / "libfabric-io")}
+    if any(p.flavor.backend == "h3" for p in points):
+        revisions["tonic-h3"] = revision(ROOT / "tonic-h3")
     for backend in sorted(NIC_BACKENDS):
         if any(p.flavor.backend == backend for p in points):
             revisions[f"{backend}-net"] = revision(ROOT / f"{backend}-net")

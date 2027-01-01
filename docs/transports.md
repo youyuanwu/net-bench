@@ -20,9 +20,21 @@ Busy-poll modes check for completions continuously.
 | Libfabric read-ring | — | `fabric-read` | `fabric-read-busy` |
 | Libfabric SEND/RECV | — | `fabric-send` | `fabric-send-busy` |
 
-All flavors support echo and TLS gRPC. HTTP/1.1 is limited to kernel TCP
+All flavors support TLS gRPC. All except `h3-quinn` support echo. HTTP/1.1 is limited to kernel TCP
 and native RDMA FD and SharedFd. Libfabric's shared Tokio scheduling is
 distinct from native SharedFd.
+
+## HTTP/3 over QUIC
+
+Select `--workload grpc --flavor h3-quinn` explicitly. The
+[Quinn endpoints](../crates/h3-bench) use [tonic-h3](../tonic-h3) with
+TLS 1.3, ALPN `h3` and the benchmark server certificate. Each connection
+gets an independent HTTP/3 channel on a shared UDP endpoint. RPCs on a
+channel use separate bidirectional streams. The server grants at least 100
+stream slots or twice the requested depth, whichever is larger, so retiring
+streams can await acknowledgements without consuming the whole window.
+The client still limits outstanding RPCs to `--in-flight` per connection.
+An unexpected reconnect invalidates the run.
 
 ## RDMA and libfabric streams
 

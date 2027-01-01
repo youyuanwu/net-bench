@@ -30,6 +30,9 @@ def default_axes(workload, payload):
 def plan(args):
     names = args.flavor or [name for name in DEFAULTS if not args.local or grid.FLAVORS[name].backend not in NIC_BACKENDS]
     flavors = [grid.FLAVORS[name] for name in names]
+    for flavor in flavors:
+        if not BACKENDS[flavor.backend].supports(flavor, args.workload):
+            raise ValueError(f"{flavor.name} does not support {args.workload}")
     workers = tuple(sorted(args.threads))
     connections, depths = default_axes(args.workload, args.payload)
     if args.xdp_cores is not None and len(workers) != 1:

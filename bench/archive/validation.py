@@ -24,7 +24,9 @@ def sample(path, data, point, *, archived):
         expected.update(point)
     else:
         expected["backend"] = point["backend"]
-        if point["backend"] in NIC_BACKENDS:
+        if point["backend"] == "h3":
+            expected["flavor"] = point["flavor"]
+        elif point["backend"] in NIC_BACKENDS:
             expected["flavor"] = point["flavor"]
             expected["idle_poll_threshold"] = point.get("idle_poll_threshold")
         elif point["backend"] == "libfabric":

@@ -110,13 +110,19 @@ Override timing with `--warmup`, `--duration` and `--repeats`.
 ### TLS gRPC
 
 `--workload grpc` runs the same unary [Greeter](../crates/bench-common/proto/greeter.proto)
-over OpenSSL TLS and HTTP/2 on both endpoints. `--payload` sets the number
+over HTTP/2 with OpenSSL or HTTP/3 with Quinn and rustls. `--payload` sets the number
 of bytes in the request name; the reply prefixes it with `Hello `.
 `--in-flight` sets concurrent RPCs per connection, not the number of sockets.
 The client establishes TLS before warmup. TCP, native RDMA, rsocket and
 libfabric use Tonic channels. DPDK and XDP use the same generated Tonic
 service and client with queue-local Hyper HTTP/2 connections so sockets
 never move between workers. No kernel TCP relay is involved.
+
+`h3-quinn` uses [HTTP/3](transports.md#http3-over-quic) over UDP. The
+client verifies a Greeter reply on each connection before timing, even
+with zero warmup. This is a different workload from the original tonic-h3
+byte-echo benchmark. Compare against `tcp` in the same sweep, not historical
+byte-echo results.
 
 Use `run` or `sweep` with an optional [fixed rate](#fixed-rates-and-loaded-latency);
 use `peak --workload grpc` for unpaced peak discovery. `collect` remains echo-only.
@@ -172,7 +178,7 @@ Collections apply the same checks automatically. The planner checks both
 endpoints for active devices, QP and CQ capacity, READ support, registered
 memory and memlock limits, and requested libfabric capabilities. Local
 endpoints share NIC resources but have separate process memlock limits.
-TCP, DPDK and XDP plans do not probe RDMA limits unless an RDMA flavor is also
+TCP, QUIC, DPDK and XDP plans do not probe RDMA limits unless an RDMA flavor is also
 selected. For DPDK, discovery verifies both data routes and each DPDK endpoint's
 VF, DPDK version and hugepage mount. Insufficient queues, physical cores or free
 hugepages exclude DPDK points without dropping matching TCP controls.
@@ -240,7 +246,7 @@ omit XDP explicitly, for example with
 `--flavor tcp,rdma-read-busy,rdma-read-fd,fabric-read-busy,fabric-read,rsocket-busy,dpdk`.
 
 `--payload` defaults to 64 bytes and `--threads` to 1 and 2 workers per
-endpoint. gRPC uses smaller grids to bound HTTP/2 concurrency and memory.
+endpoint. gRPC uses smaller grids to bound stream concurrency and memory.
 Override either axis independently with a comma-separated list.
 
 | Workload | `--connections` (total) | `--in-flight` (per connection) | Remote discovery samples |
@@ -271,7 +277,7 @@ are archived for `--resume`; they are not hardware exclusions.
 For gRPC, both CSVs retain `throughput_rps` (completed RPC/s) and add
 `payload_gbps` (`RPC/s * payload bytes * 8 / 1e9`) and `cpu_s_per_gib`
 (client CPU seconds per GiB of request payload). Count the request name
-once per completed RPC, not the reply, protobuf framing, HTTP/2 or TLS
+once per completed RPC, not the reply, protobuf framing, HTTP or TLS
 overhead. This is application payload bandwidth, not wire bandwidth.
 With a fixed payload, the RPC/s and bandwidth rankings are identical.
 
@@ -317,7 +323,7 @@ instead of the profile's depth sweep. Override it with `--in-flight` to
 fit the expected per-connection rate times latency. HTTP/1.1 stays at
 depth one. A low capacity can limit achieved throughput.
 
-For gRPC, concurrent HTTP/2 streams on a connection share one schedule
+For gRPC, concurrent streams on a connection share one schedule
 across warmup and measurement. Neither depth nor worker count multiplies
 the target. Only replies completed during measurement count, including
 late warmup replies. RPCs still outstanding at the cutoff drain without
@@ -401,8 +407,9 @@ just bench ab --bin-a build/before --bin-b build/after --workload grpc --repeats
 ```
 
 Each directory needs `rdma-bench-{server,client}` for TCP, native RDMA
-or rsocket, and `libfabric-bench-{server,client}` for fabric flavors.
-Non-TCP flavors require local RXE. Use `--bin-a DIR` alone with
+or rsocket, `libfabric-bench-{server,client}` for fabric flavors, or
+`h3-bench-{server,client}` for Quinn. Only RDMA, rsocket and libfabric
+require local RXE. Use `--bin-a DIR` alone with
 `--compare-echo-diagnostics` to use one custom build for both arms.
 With two builds, `--echo-diagnostics` enables it on both, while
 `--compare-echo-diagnostics` enables it on B only. Changing both binaries

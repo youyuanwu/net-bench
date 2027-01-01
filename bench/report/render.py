@@ -252,7 +252,7 @@ def summary(directory, plan, rows):
         lines.extend(["", "Native RDMA completion: " + ", ".join(modes) + "."])
     if settings.get("split_networks"):
         lines.extend(["", "The server inventory specifies different addresses for RDMA transports "
-                      "(`rdma_ip`) versus TCP, DPDK and XDP (`data_ip`)."])
+                      "(`rdma_ip`) versus TCP, QUIC, DPDK and XDP (`data_ip`)."])
     if private_mana(plan) and any(p["backend"] in RDMA_BACKENDS for p in points):
         lines.extend(["", "RDMA endpoints used the private MANA CQ rearm backport "
                       "(`2e9811b6`), not the system provider."])
@@ -378,7 +378,7 @@ def peak(directory, plan, rows, winners, grpc, payload):
         lines.extend(mana_table(rows))
     lines.extend(compaction_note(plan["points"]))
     if settings.get("split_networks"):
-        lines.extend(["", "RDMA uses the primary network; TCP, DPDK and XDP use the secondary data network."])
+        lines.extend(["", "RDMA uses the primary network; TCP, QUIC, DPDK and XDP use the secondary data network."])
     if private_mana(plan):
         lines.extend(["", "MANA RDMA paths used the private CQ rearm backport (`2e9811b6`)."])
         if any(row["backend"] == "rsocket" for row in winners):

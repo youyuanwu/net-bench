@@ -9,7 +9,7 @@
     nic_family: "{{ 'xdp' if xdp_endpoint else 'dpdk' }}"
     libexec: /usr/local/libexec/net-bench
     cert_dirs: "{{ ['~/certs'] + ([libexec] if xdp_endpoint or deploy_dpdk | default(false) | bool else []) }}"
-    families: "{{ ['rdma'] if xdp_endpoint or deploy_dpdk | default(false) | bool else ['rdma', 'libfabric'] }}"
+    families: "{{ ['rdma'] if xdp_endpoint or deploy_dpdk | default(false) | bool else ['rdma', 'libfabric', 'h3'] }}"
   tasks:
     - name: Require dedicated data NICs before DPDK deployment
       ansible.builtin.import_tasks: probe_nic.yml
